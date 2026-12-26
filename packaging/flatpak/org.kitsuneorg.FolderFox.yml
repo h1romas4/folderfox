@@ -56,8 +56,8 @@ modules:
     sources:
       - type: git
         url: https://github.com/kitsuneorg/folderfox.git
-        tag: v0.8.0
-        commit: 0327136b7231ea5b828496900f80353cc82c0b29
+        tag: v0.9.0
+        commit: 50e6db07b70c9de99bae28cc49e2c6d4d766b3f8
       - cargo-sources-root.json
 
   # Separate standalone workspace with its own Cargo.lock; uses its own build
@@ -74,6 +74,6 @@ modules:
     sources:
       - type: git
         url: https://github.com/kitsuneorg/folderfox.git
-        tag: v0.8.0
-        commit: 0327136b7231ea5b828496900f80353cc82c0b29
+        tag: v0.9.0
+        commit: 50e6db07b70c9de99bae28cc49e2c6d4d766b3f8
       - cargo-sources-worker.json
