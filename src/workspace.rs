@@ -4735,6 +4735,7 @@ impl Workspace {
         };
         if let Some(job) = pending.filter(|_| claimed) {
             let name = job.asking.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            let deleting = job.delete_question.load(std::sync::atomic::Ordering::Acquire);
             // Read by the job's thread before it asked.
             let rows = job.asking_versions.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let job = job.clone();
@@ -4818,6 +4819,25 @@ impl Workspace {
                         window.close_dialog(cx);
                     })
                 };
+                if deleting {
+                    let skip_all = settle.clone();
+                    let on_esc = settle.clone();
+                    let on_close = settle.clone();
+                    return dialog.title(tr("Не удалось удалить объект"))
+                        .w(crate::ui::s(630.))
+                        .on_ok(|_, _, _| false)
+                        .on_cancel(move |_, _, _| { on_esc(None); true })
+                        .on_close(move |_, _, _| on_close(None))
+                        .child(div().id("delete-detail").max_h(crate::ui::s(180.)).overflow_y_scroll().child(name.clone()))
+                        .footer(h_flex().flex_wrap().gap_2()
+                            .child(cancel)
+                            .child(choice("delete-skip", tr("Пропустить"), ops::Conflict::Skip))
+                            .child(Button::new("delete-skip-all").small().label(tr("Пропустить все")).on_click(move |_, window, cx| {
+                                skip_all(Some((ops::Conflict::Skip, true)));
+                                window.close_dialog(cx);
+                            }))
+                            .child(choice("delete-retry", tr("Повторить попытку"), ops::Conflict::Replace)));
+                }
                 let toggle = {
                     let for_all = for_all.clone();
                     h_flex()
@@ -6628,16 +6648,34 @@ fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn present_user_window(window: &mut Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = crate::look::hwnd(window) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Restore only minimized windows, preserving the previous maximized state.
+        unsafe {
+            let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    window.activate_window();
+}
+
+pub(crate) fn show_existing_window(cx: &mut App) {
+    present_request_specs(Vec::new(), false, cx);
+}
+
 /// Opens resolved request targets, or brings the window forward when a plain
 /// second launch handed over nothing usable.
 fn present_request_specs(specs: Vec<TabSpec>, in_window: bool, cx: &mut App) {
+    cx.activate(true);
     crate::cancel_quit_wait();
     let main = Mains::latest(cx);
     if specs.is_empty() {
         // A plain second launch just brings the window forward.
         match main {
             Some((handle, _)) => {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let _ = handle.update(cx, |_, window, _| present_user_window(window));
             }
             None => {
                 open_window_tabs(Vec::new(), cx);
@@ -6654,7 +6692,7 @@ fn present_request_specs(specs: Vec<TabSpec>, in_window: bool, cx: &mut App) {
                         ws.open_spec(spec, window, cx);
                     }
                 });
-                window.activate_window();
+                present_user_window(window);
             })
             .is_ok();
         if done {
@@ -6842,7 +6880,7 @@ fn apply_api_open(spec: TabSpec, new_tab: bool, cx: &mut App) {
                     });
                 }
             });
-            window.activate_window();
+            present_user_window(window);
         });
         cx.activate(true);
     } else {

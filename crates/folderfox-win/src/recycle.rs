@@ -32,18 +32,20 @@ pub struct BinSummary {
 
 /// Queries total items and bytes in the Recycle Bin across all drives.
 pub fn summary() -> BinSummary {
+    try_summary().unwrap_or_default()
+}
+
+/// Distinguish an empty bin from a failed shell query.
+pub fn try_summary() -> Result<BinSummary, String> {
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() {
-        BinSummary {
-            items: info.i64NumItems.max(0) as u64,
-            bytes: info.i64Size.max(0) as u64,
-        }
-    } else {
-        BinSummary::default()
-    }
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.map_err(|e| e.to_string())?;
+    Ok(BinSummary {
+        items: u64::try_from(info.i64NumItems).map_err(|e| e.to_string())?,
+        bytes: u64::try_from(info.i64Size).map_err(|e| e.to_string())?,
+    })
 }
 
 /// Lists all items currently in the Windows Recycle Bin (runs on STA thread).

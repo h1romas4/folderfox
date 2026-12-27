@@ -173,6 +173,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        present_user_window(window);
         let pane = self.pane().clone();
         pane.update(cx, |pane, cx| {
             pane.navigate(dir, window, cx);
@@ -637,11 +638,12 @@ pub(super) fn job_row(
             .border_color(border)
             .text_color(muted);
         if skipped_total > 0 {
-            let shown = skipped_names.len().min(4);
+            let deleting = matches!(job.kind, ops::JobKind::Delete | ops::JobKind::EmptyTrash);
+            let shown = if deleting { skipped_names.len() } else { skipped_names.len().min(4) };
             let extra = skipped_total.saturating_sub(shown);
             list = list.child(div().text_color(warning).child(trf("Пропущено: {}", &[&skipped_total])));
-            for item in skipped_names.iter().take(4) {
-                list = list.child(div().truncate().child(format!("• {item}")));
+            for item in skipped_names.iter().take(shown) {
+                list = list.child(div().when(!deleting, |d| d.truncate()).child(format!("• {item}")));
             }
             if extra > 0 {
                 list = list.child(div().truncate().child(trf("… и ещё {}", &[&extra])));

@@ -3112,3 +3112,23 @@ Alt — примерка (без записи)	Alt — preview drop (read-only)
 подмодуль	submodule
 Список папки обрезан по лимиту.	Folder listing truncated at limit.
 Показано начало отличий (обрезано по лимиту).	Showing start of diff (truncated at limit).
+Иконки интерфейса	Interface icons
+Как у файлов	Match file icons
+Иконок интерфейса: {}	Interface icons: {}
+Подключить образ только для чтения	Mount image read-only
+Отключить образ	Dismount image
+Образ подключён	Image mounted
+Образ отключён	Image dismounted
+В корзине остались файлы	Some items remain in the Recycle Bin
+Не удалось удалить объект	Could not delete item
+Пропустить все	Skip all
+Повторить попытку	Retry
+Системный каталог защищён	System folder is protected
+Объект остался на диске	Item is still on disk
+Неизвестный путь корзины	Unknown Recycle Bin path
+Сменить владельца…	Change owner…
+Сменить владельца?	Change owner?
+Владельцем станет учётная запись, подтвердившая UAC. Только этот объект, без вложенных файлов. Отменить в FolderFox нельзя.	The account approving UAC will own this item only. Contents are excluded. FolderFox cannot undo this change.
+Владелец изменён	Owner changed
+Только для отдельных объектов на другом локальном диске без ссылок	Only available for individual items on another local drive without links
+Не удалось сменить владельца. Код: {}	Could not change owner. Code: {}

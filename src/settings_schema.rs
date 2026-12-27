@@ -761,6 +761,8 @@ pub struct General {
     pub catch_explorer: bool,
     /// Icon pack: "" = platform default, "builtin", "system", "theme:<id>" (freedesktop) or a legacy folder pack name.
     pub icon_pack: String,
+    /// Empty follows the file pack. "builtin" keeps stock UI icons.
+    pub ui_icon_pack: String,
     /// Use FolderFox's own fast context menu on Windows (with "Windows system menu..." & Shift+RMB fallback).
     pub own_context_menu: bool,
     /// Get the programs of a file type while the pointer rests on a file.
@@ -863,6 +865,7 @@ impl Default for General {
             keep_in_tray: false,
             catch_explorer: false,
             icon_pack: String::new(),
+            ui_icon_pack: String::new(),
             own_context_menu: true,
             menu_ahead: true,
             fast_recycle: true,
@@ -1007,6 +1010,7 @@ pub fn init_general(cx: &mut App) {
     crate::i18n::set_language(&saved.language);
     crate::pane::configure_list_features(saved.smooth_zoom, saved.list_scrollbar, saved.middle_autoscroll);
     crate::icon_theme::set_active(&saved.icon_pack);
+    crate::ui_icons::apply(&saved.icon_pack, &saved.ui_icon_pack, false, cx);
     crate::ops::configure_queue(
         saved.fast_recycle,
         saved.disk_queue_enabled,
@@ -1166,6 +1170,7 @@ pub fn set_general(g: General, cx: &mut App) {
     crate::cloud_vfs::invalidate_accounts();
     crate::pane::configure_list_features(g.smooth_zoom, g.list_scrollbar, g.middle_autoscroll);
     crate::icon_theme::set_active(&g.icon_pack);
+    crate::ui_icons::apply(&g.icon_pack, &g.ui_icon_pack, false, cx);
     crate::ops::configure_queue(
         g.fast_recycle,
         g.disk_queue_enabled,

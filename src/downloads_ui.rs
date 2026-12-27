@@ -141,6 +141,7 @@ impl DownloadsView {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut FilePane, &mut Window, &mut Context<FilePane>) + 'static,
     ) {
+        crate::workspace::present_user_window(window);
         // The pane calls this view back: after the current update.
         let pane = self.pane.clone();
         window.defer(cx, move |window, cx| {

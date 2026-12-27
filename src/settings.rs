@@ -33,6 +33,7 @@ fn restart_blocked_note(active_jobs: bool) -> Option<&'static str> {
 /// Supplement the searchable rows with links for custom controls and common aliases.
 /// Reuse existing Russian captions as keywords so the translation table covers them.
 const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
+    (Page::Look, "Масштаб и набор иконок", "Иконки интерфейса", "ui icons toolbar sidebar"),
     (Page::General, "Список файлов", "Файлы", "files view hidden extensions columns"),
     (Page::General, "Язык интерфейса", "Язык / Language", "language locale"),
     (Page::General, "Мышь и прокрутка", "Плавный масштаб файлов", "behavior mouse gestures scroll zoom"),
@@ -518,6 +519,17 @@ pub fn collect_changed_settings(
             ChangedReset::General("editor"),
         );
     }
+    if g.ui_icon_pack != dg.ui_icon_pack {
+        push_setting(
+            &mut out,
+            "ui_icon_pack",
+            Page::Look,
+            "Иконки интерфейса",
+            icon_pack_summary(&g.ui_icon_pack),
+            tr("Как у файлов").to_string(),
+            ChangedReset::General("ui_icon_pack"),
+        );
+    }
     if g.icon_pack != dg.icon_pack {
         push_setting(
             &mut out,
@@ -850,6 +862,7 @@ pub fn reset_changed(
             "motion" => g.motion.clone_from(&dg.motion),
             "terminal" => g.terminal.clone_from(&dg.terminal),
             "editor" => g.editor.clone_from(&dg.editor),
+            "ui_icon_pack" => g.ui_icon_pack.clone_from(&dg.ui_icon_pack),
             "icon_pack" => g.icon_pack.clone_from(&dg.icon_pack),
             "disk_queue_max_per_disk" => g.disk_queue_max_per_disk = dg.disk_queue_max_per_disk,
             "fields_open" => g.fields_open = dg.fields_open,
@@ -2294,7 +2307,11 @@ impl SettingsView {
                     Ok((pack_name, packs)) => {
                         this.icon_packs = packs;
                         let mut g = General::get(cx);
+                        let reinstall = g.icon_pack == pack_name || g.ui_icon_pack == pack_name;
                         g.icon_pack = pack_name;
+                        if reinstall {
+                            crate::ui_icons::apply(&g.icon_pack, &g.ui_icon_pack, true, cx);
+                        }
                         set_general(g, cx);
                         crate::icons::IconCache::global(cx).update(cx, |c, cx| {
                             c.clear_cache(cx);
@@ -3723,6 +3740,8 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             crate::icon_theme::rescan();
                             this.icon_packs = crate::icon_theme::list_packs();
+                            let g = General::get(cx);
+                            crate::ui_icons::apply(&g.icon_pack, &g.ui_icon_pack, true, cx);
                             crate::icons::IconCache::global(cx).update(cx, |c, cx| {
                                 c.clear_cache(cx);
                                 cx.notify();
@@ -3747,7 +3766,11 @@ impl SettingsView {
                 );
             (list, preview)
         };
-        let mut icon_section = v_flex().gap_2().child(icon_packs).child(preview);
+        let mut icon_section = v_flex()
+            .gap_2()
+            .child(icon_packs)
+            .child(preview)
+            .child(self.ui_icon_choices(cx));
         if self.icon_catalog_open {
             icon_section = icon_section.child(self.render_icon_catalog(cx));
         }
@@ -3791,6 +3814,48 @@ impl SettingsView {
             .child(scale_icons_card)
     }
 
+    #[inline(never)]
+    fn ui_icon_choices(&self, cx: &mut Context<Self>) -> Div {
+        let g = General::get(cx);
+        let muted = cx.theme().muted_foreground;
+        let mut choices = h_flex().gap_1().flex_wrap();
+        let options = [("", tr("Как у файлов")), ("builtin", tr("Встроенные"))]
+            .into_iter()
+            .chain(self.icon_packs.iter().map(|name| (name.as_str(), name.as_str())));
+        for (i, (value, label)) in options.enumerate() {
+            let value = value.to_owned();
+            choices = choices.child(
+                Button::new(("ui-icon-pack", i))
+                    .small()
+                    .selected(g.ui_icon_pack == value)
+                    .label(label.to_owned())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let mut g = General::get(cx);
+                        g.ui_icon_pack.clone_from(&value);
+                        set_general(g, cx);
+                    })),
+            );
+        }
+        let mut sample = h_flex().gap_3().flex_wrap().items_center();
+        for name in [
+            Lucide::House, Lucide::Search, Lucide::FolderPlus, Lucide::Copy, Lucide::Trash,
+            Lucide::Archive, Lucide::RefreshCw, Lucide::Terminal, Lucide::Settings,
+        ] {
+            sample = sample.child(Icon::new(name).size_5());
+        }
+        let count = crate::ui_icons::count(cx);
+        let caption = if count == 0 {
+            tr("Встроенные").to_string()
+        } else {
+            trf("Иконок интерфейса: {}", &[&count])
+        };
+        v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child(tr("Иконки интерфейса")))
+            .child(choices)
+            .child(sample.child(div().text_xs().text_color(muted).child(caption)))
+    }
+
     /// A row of sample icons drawn with icon pack `value` (see `icon_theme::SAMPLES`).
     fn render_pack_preview(&self, value: &str, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
@@ -3800,8 +3865,8 @@ impl SettingsView {
         if matches!(crate::icon_theme::parse_setting(value), crate::icon_theme::Mode::Builtin) {
             // The built-in pack draws its own icons: a folder and a generic file.
             return row
-                .child(Icon::new(IconName::Folder).size(px_size).text_color(muted))
-                .child(Icon::new(IconName::File).size(px_size).text_color(muted));
+                .child(crate::icons::stock_icon(IconName::Folder).size(px_size).text_color(muted))
+                .child(crate::icons::stock_icon(IconName::File).size(px_size).text_color(muted));
         }
         let Some(images) = self.pack_preview.get(value) else {
             return row.child(div().text_xs().text_color(muted).child("…"));
@@ -3809,7 +3874,7 @@ impl SettingsView {
         for (sample, image) in crate::icon_theme::SAMPLES.iter().zip(images) {
             row = row.child(match image {
                 Some(image) => img(image.clone()).size(px_size).flex_shrink_0().into_any_element(),
-                None => Icon::new(if sample.is_dir { IconName::Folder } else { IconName::File })
+                None => crate::icons::stock_icon(if sample.is_dir { IconName::Folder } else { IconName::File })
                     .size(px_size)
                     .text_color(border)
                     .into_any_element(),

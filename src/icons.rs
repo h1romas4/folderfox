@@ -390,7 +390,7 @@ pub fn icon_sized(key: IconKey, fallback: IconName, color: Hsla, size: Pixels, c
     let cache = IconCache::global(cx);
     match cache.update(cx, |cache, cx| cache.get_sized(key, f32::from(size), cx)) {
         Some(image) => img(image).size(size).flex_shrink_0().into_any_element(),
-        None => Icon::new(fallback).size(size).text_color(color).into_any_element(),
+        None => stock_icon(fallback).size(size).text_color(color).into_any_element(),
     }
 }
 
@@ -409,7 +409,7 @@ pub fn icon(key: IconKey, fallback: IconName, color: Hsla, cx: &mut App) -> AnyE
     let cache = IconCache::global(cx);
     match cache.update(cx, |cache, cx| cache.get(key, cx)) {
         Some(image) => img(image).size_4().flex_shrink_0().into_any_element(),
-        None => Icon::new(fallback).size_4().text_color(color).into_any_element(),
+        None => stock_icon(fallback).size_4().text_color(color).into_any_element(),
     }
 }
 
@@ -608,4 +608,10 @@ mod tests {
         let d = Entry::new("DCIM".into(), true, false, 0, None);
         assert_eq!(key_for(Path::new("cloud://acc/tel"), &d), IconKey::Folder);
     }
+}
+
+/// File fallbacks must stay independent of the UI icon resolver.
+pub fn stock_icon(name: IconName) -> Icon {
+    use gpui_kit::component::IconNamed as _;
+    Icon::default().path(format!("stock/{}", name.path()))
 }

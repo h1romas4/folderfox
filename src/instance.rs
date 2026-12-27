@@ -358,6 +358,11 @@ fn hand_off(file: &Path, request: &Request) -> bool {
     let msg = Request { token: info.token, ..request.clone() };
     let Ok(mut line) = serde_json::to_string(&msg) else { return false };
     line.push('\n');
+    #[cfg(windows)]
+    if request.plugin.is_none() && !matches!(info.pid, 0 | u32::MAX) {
+        // Only the foreground launcher can grant this to the existing instance.
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(info.pid); }
+    }
     if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
         return false;
     }

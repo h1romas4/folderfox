@@ -154,6 +154,14 @@ fn make_name(win_id: u64, mode: &NameMode, dir: &Path, name: &str) -> std::io::R
                     }
                 })
             };
+            #[cfg(windows)]
+            let res = res.or_else(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied && !case_only && matches!(to.try_exists(), Ok(false)) {
+                    ops::shell_rename(old, name)
+                } else {
+                    Err(e)
+                }
+            });
             if res.is_ok() {
                 crate::tags::queue_moves(&[(old.clone(), to.clone())]);
                 crate::history::record_for_window(win_id, crate::history::UndoEntry::Rename { from: old.clone(), to });
@@ -163,6 +171,14 @@ fn make_name(win_id: u64, mode: &NameMode, dir: &Path, name: &str) -> std::io::R
         NameMode::MoveToNewFolder(_) => {
             let path = dir.join(name);
             let res = std::fs::create_dir(&path);
+            #[cfg(windows)]
+            let res = res.or_else(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    ops::shell_new_folder(path.parent().unwrap_or(dir), name)
+                } else {
+                    Err(e)
+                }
+            });
             if res.is_ok() {
                 crate::history::record_for_window(win_id, crate::history::UndoEntry::NewFolder(path));
             }
@@ -178,6 +194,14 @@ fn make_name(win_id: u64, mode: &NameMode, dir: &Path, name: &str) -> std::io::R
             }
             let path = parent.join(last.as_str());
             let res = std::fs::create_dir(&path);
+            #[cfg(windows)]
+            let res = res.or_else(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    ops::shell_new_folder(&parent, last)
+                } else {
+                    Err(e)
+                }
+            });
             if res.is_ok() {
                 crate::history::record_for_window(win_id, crate::history::UndoEntry::NewFolder(path));
             }
@@ -1423,4 +1447,30 @@ impl FilePane {
         self.focus(window, cx);
         cx.notify();
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn confirm_change_owner(path: PathBuf, window: &mut Window, cx: &mut App) {
+    window.open_centered(cx, move |dialog, _, _| {
+        let target = path.clone();
+        dialog.title(tr("Сменить владельца?"))
+            .child(path.display().to_string())
+            .child(tr("Владельцем станет учётная запись, подтвердившая UAC. Только этот объект, без вложенных файлов. Отменить в FolderFox нельзя."))
+            .on_ok(|_, _, _| false)
+            .on_cancel(|_, _, _| true)
+            .footer(h_flex().w_full().justify_end().gap_2()
+                .child(Button::new("owner-cancel").label(tr("Отмена")).on_click(|_, w, cx| w.close_dialog(cx)))
+                .child(Button::new("owner-change").danger().label(tr("Продолжить")).on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let path = target.clone();
+                    w.spawn(cx, async move |cx| {
+                        let outcome = cx.background_spawn(async move { crate::change_owner::change(&path) }).await;
+                        let message = match outcome {
+                            Ok(()) => tr("Владелец изменён").to_string(),
+                            Err(e) => trf("Ошибка: {}", &[&e]),
+                        };
+                        let _ = cx.update(|w, cx| w.push_notification(message, cx));
+                    }).detach();
+                })))
+    });
 }

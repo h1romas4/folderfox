@@ -222,7 +222,11 @@ pub fn build_filtered(
     PopupMenu::build(window, cx, move |mut menu, window, cx| {
         let width = if !spec.selection.is_empty() && !spec.trash && query.is_empty() { 364. } else { 320. };
         let room = (window.viewport_size().width - crate::ui::s(16.)).max(px(0.));
-        menu = menu.action_context(focus.clone()).min_w(crate::ui::s(width).min(room));
+        // PopupMenu defaults to half the window. Reserve room for the
+        // popup margins but let scaled rows use the full client area.
+        let height = (window.viewport_size().height - crate::ui::s(32.)).max(px(1.));
+        menu = menu.action_context(focus.clone()).min_w(crate::ui::s(width).min(room))
+            .scrollable(true).max_h(height);
         if !query.is_empty() {
             let q_disp = query.clone();
             menu = menu
@@ -318,13 +322,16 @@ type Flag = fn(&mut UiConfig) -> &mut bool;
 
 /// The rows that can be moved or hidden: id, label, switch, only on Windows.
 /// "Open", deleting for good and the strip on top always stay.
-pub const ROWS: [(&str, &str, Option<Flag>, bool); 31] = [
+pub const ROWS: [(&str, &str, Option<Flag>, bool); 34] = [
     ("new-tab", "Открыть в новой вкладке", None, false),
     ("other-pane", "Открыть в другой панели", None, false),
     ("new-window", "Открыть в новом окне", None, false),
     ("quick-look", "Быстрый просмотр", None, false),
     ("open-with", "Открыть с помощью", None, false),
     ("editor", "Открыть в редакторе", None, false),
+    ("change-owner", "Сменить владельца…", None, true),
+    ("mount-image", "Подключить образ только для чтения", None, true),
+    ("unmount-image", "Отключить образ", None, true),
     ("run-as", "Запуск от имени администратора", Some(|u| &mut u.feat_run_as_admin), true),
     ("location", "Расположение файла", Some(|u| &mut u.feat_open_location), false),
     ("copy-path", "Копировать путь", None, false),
@@ -365,6 +372,7 @@ pub fn default_place(id: &str) -> Place {
         | "localsend"
         | "git-log"
         | "git-blame"
+        | "change-owner"
         | "pin-start"
         | "dupes" => Place::More,
         _ => Place::Menu,
@@ -669,6 +677,13 @@ pub fn is_link(p: &std::path::Path) -> bool {
         || std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+#[cfg(any(windows, test))]
+fn is_disk_image(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["iso", "vhd", "vhdx"].iter().any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
+
 fn selection_menu(
     menu: PopupMenu,
     spec: &Spec,
@@ -720,6 +735,36 @@ fn selection_menu(
     open_with_row(&mut rows, spec, pane);
     if spec.pack {
         editor_row(&mut rows, g, files.clone());
+    }
+    #[cfg(windows)]
+    if single && spec.pack && files[0].to_str().is_some_and(crate::change_owner::eligible_name) {
+        let path = files[0].clone();
+        rows.pane("change-owner", tr("Сменить владельца…"), Lucide::Shield, pane, move |_, window, cx| {
+            crate::pane::confirm_change_owner(path.clone(), window, cx);
+        });
+    }
+    #[cfg(windows)]
+    if single && !any_dir && spec.pack && is_disk_image(&files[0]) {
+        for (id, label, attach) in [
+            ("mount-image", tr("Подключить образ только для чтения"), true),
+            ("unmount-image", tr("Отключить образ"), false),
+        ] {
+            let file = files[0].clone();
+            rows.pane(id, label, Lucide::HardDrive, pane, move |_, window, cx| {
+                let path = file.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let result = cx.background_spawn(async move {
+                        folderfox_win::disk_image::set_attached(&path, attach)
+                    }).await;
+                    let message = match result {
+                        Ok(()) if attach => tr("Образ подключён").to_string(),
+                        Ok(()) => tr("Образ отключён").to_string(),
+                        Err(e) => trf("Ошибка: {}", &[&e]),
+                    };
+                    let _ = cx.update(|window, cx| gpui_kit::component::WindowExt::push_notification(window, message, cx));
+                }).detach();
+            });
+        }
     }
     if cfg!(windows) && single && runnable(&files[0]) {
         let file = files[0].clone();
@@ -1188,6 +1233,16 @@ mod tests {
                 .on_action(cx.listener(|this, _: &Rename, _, _| this.ran.push("rename")))
                 .on_action(cx.listener(|this, _: &DeleteToTrash, _, _| this.ran.push("delete")))
                 .child(self.menu.clone())
+        }
+    }
+
+    #[test]
+    fn disk_image_extensions_are_exact() {
+        for name in ["disc.ISO", "data.vhd", "data.VhDx"] {
+            assert!(super::is_disk_image(std::path::Path::new(name)));
+        }
+        for name in ["disc.iso.exe", "data.img", "data.vhdx.zip"] {
+            assert!(!super::is_disk_image(std::path::Path::new(name)));
         }
     }
 

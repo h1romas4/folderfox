@@ -1351,7 +1351,7 @@ pub use queue::{
 };
 pub(crate) use queue::{acquire_activity, has_background_activity};
 #[cfg(windows)]
-pub(crate) use queue::bin_item_paths;
+pub(crate) use queue::delete_bin_items;
 use queue::{start_archive_job, start_fetch_job, start_job};
 
 #[cfg(test)]
@@ -1918,7 +1918,9 @@ use std::path::{Path, PathBuf};
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
             // Without its flags (undo, recycle) the operation is another
             // one: a delete instead of a move to the Recycle Bin.
-            op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags)).map_err(|e| e.message())?;
+            op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(
+                flags | windows::Win32::UI::Shell::FOFX_SHOWELEVATIONPROMPT.0,
+            )).map_err(|e| e.to_string())?;
             f(&op).map_err(|e| e.message())?;
             match op.PerformOperations() {
                 // Success may still mean the user stopped some of it.
@@ -1937,6 +1939,43 @@ use std::path::{Path, PathBuf};
         f: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> windows::core::Result<()>,
     ) -> Result<(), String> {
         with_file_operation_flags(FOF_ALLOWUNDO.0, f)
+    }
+
+    /// Ask Windows for the access needed by a transfer without creating or
+    /// modifying anything. Route denials to Shell before starting native work.
+    pub(super) fn needs_shell_access(job: &super::Job, sources: &[PathBuf], dest: &Path) -> bool {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA,
+        };
+        let denied = |path: &Path, access: u32| {
+            std::fs::OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        if denied(dest, FILE_ADD_FILE.0) {
+            return true;
+        }
+        let mut checked_folder = false;
+        for src in sources {
+            if !job.proceed() {
+                break;
+            }
+            if !checked_folder && src.is_dir() {
+                checked_folder = true;
+                if denied(dest, FILE_ADD_SUBDIRECTORY.0) {
+                    return true;
+                }
+            }
+            let access = FILE_READ_DATA.0 | if job.op == FileOp::Move { DELETE.0 } else { 0 };
+            if denied(src, access) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Runs a shell/MTP copy or move inside FolderFox's Job panel with preflight
@@ -1999,7 +2038,8 @@ use std::path::{Path, PathBuf};
         let (result, aborted) = unsafe {
             let fo: IFileOperation =
                 CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
-            let flags = FOF_ALLOWUNDO.0 | FOF_SILENT.0 | FOF_NOCONFIRMMKDIR.0 | FOFX_NOMINIMIZEBOX.0;
+            let flags = FOF_ALLOWUNDO.0 | FOF_SILENT.0 | FOF_NOCONFIRMMKDIR.0 | FOFX_NOMINIMIZEBOX.0
+                | windows::Win32::UI::Shell::FOFX_SHOWELEVATIONPROMPT.0;
             fo.SetOperationFlags(FILEOPERATION_FLAGS(flags)).map_err(|e| e.message())?;
             let cookie = fo.Advise(&sink).map_err(|e| e.message())?;
             let queue_res = (|| -> windows::core::Result<()> {
@@ -2216,7 +2256,7 @@ use std::path::{Path, PathBuf};
         } else {
             sources
         };
-        shell_part(op, sources, dest)
+        shell_part(op, sources, dest, 0)
     }
 
     /// Delete / trash as a job: the fast paths report progress and can be
@@ -2224,6 +2264,7 @@ use std::path::{Path, PathBuf};
     pub fn delete_job(job: &super::Job, op: FileOp, sources: &[PathBuf]) -> Result<(), String> {
         use std::sync::atomic::Ordering::Relaxed;
         let remaining: Vec<PathBuf>;
+        let mut failures = std::collections::HashMap::new();
         let stop = || !job.proceed();
         if op == FileOp::DeletePermanently {
             *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
@@ -2239,7 +2280,10 @@ use std::path::{Path, PathBuf};
             if out.failed.is_empty() {
                 return Ok(());
             }
-            remaining = out.failed.into_iter().map(|(p, _)| p).collect();
+            remaining = out.failed.into_iter().map(|(path, reason)| {
+                failures.entry(path.clone()).or_insert(reason);
+                path
+            }).collect();
         } else if op == FileOp::Recycle && super::FAST_RECYCLE.load(Relaxed) {
             job.total_files.store(sources.len() as u64, Relaxed);
             let mut fallback = Vec::new();
@@ -2264,11 +2308,52 @@ use std::path::{Path, PathBuf};
         if !job.proceed() {
             return Err(tr("отменено").into());
         }
-        shell_part(op, &remaining, None)
+        // A bad PIDL must not abort the entire batch. Process children first
+        // and never retry a parent recursively over an explicitly skipped item.
+        let mut pending = remaining;
+        pending.sort_by_cached_key(|p| std::cmp::Reverse(p.components().count()));
+        let mut blocked = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for path in pending {
+            if !seen.insert(path.clone()) || blocked.contains(&path) {
+                continue;
+            }
+            loop {
+                if !job.proceed() {
+                    return Err(tr("отменено").into());
+                }
+                if super::queue::entry_gone(&path) {
+                    break;
+                }
+                let result = if super::is_protected_delete_target(&path) {
+                    Err(tr("Системный каталог защищён").to_string())
+                } else {
+                    // The queue owns retry/skip. Stop on the first failure for
+                    // this one item, retaining UAC and the recycle warning.
+                    use windows::Win32::UI::Shell::{FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE};
+                    let flags = FOF_NOERRORUI.0 | FOF_SILENT.0 | FOFX_EARLYFAILURE.0;
+                    shell_part(op, std::slice::from_ref(&path), None, flags)
+                };
+                if super::queue::entry_gone(&path) {
+                    break;
+                }
+                let reason = result.err().filter(|s| !s.trim().is_empty())
+                    .or_else(|| failures.get(&path).filter(|s| !s.trim().is_empty()).cloned())
+                    .unwrap_or_else(|| tr("Объект остался на диске").into());
+                if !job.retry_delete(&path, &reason) {
+                    blocked.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+                    break;
+                }
+            }
+        }
+        if job.skipped_count.load(Relaxed) > 0 {
+            return Err(tr("Не всё удалось удалить: файл занят или нет прав").into());
+        }
+        Ok(())
     }
 
     /// The shell (`IFileOperation`) part of `file_op`.
-    fn shell_part(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+    fn shell_part(op: FileOp, sources: &[PathBuf], dest: Option<&Path>, extra_flags: u32) -> Result<(), String> {
         let _com = crate::winutil::ComGuard::sta();
         let items: Vec<_> = sources.iter().map(|p| shell_item(p)).collect::<Result<_, _>>()?;
         let dest_item = dest.map(shell_item).transpose()?;
@@ -2278,7 +2363,7 @@ use std::path::{Path, PathBuf};
             FileOp::Recycle => FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0,
             FileOp::DeletePermanently => FOF_NOCONFIRMATION.0,
         };
-        with_file_operation_flags(flags, |fo| unsafe {
+        with_file_operation_flags(flags | extra_flags, |fo| unsafe {
             for item in &items {
                 match (op, &dest_item) {
                     (FileOp::Copy, Some(d)) => fo.CopyItem(item, d, PCWSTR::null(), None)?,

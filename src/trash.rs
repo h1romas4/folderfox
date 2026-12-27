@@ -410,14 +410,7 @@ pub fn delete(paths: Vec<PathBuf>) -> Done {
 
 #[cfg(windows)]
 fn delete_items(items: &[Item], job: &Job) -> Result<(), String> {
-    let roots: Vec<PathBuf> = items.iter().flat_map(|i| crate::ops::bin_item_paths(&i.stored)).collect();
-    let out = folderfox_win::fastdelete::delete_many_with(
-        &roots,
-        &|| !job.proceed(),
-        Some(&job.total_files),
-        Some(&job.done_files),
-    );
-    if out.failed.is_empty() { Ok(()) } else { Err(tr("Не всё удалось удалить: файл занят или нет прав").to_string()) }
+    crate::ops::delete_bin_items(job, items.iter().map(|i| &i.stored))
 }
 
 #[cfg(target_os = "linux")]
@@ -428,7 +421,7 @@ fn delete_items(items: &[Item], job: &Job) -> Result<(), String> {
         crate::linux_ext::fast_delete_progress(&roots, &|| !job.proceed(), Some(&job.total_files), Some(&job.done_files));
     // What could not be deleted keeps its info and stays restorable.
     for i in items {
-        if std::fs::symlink_metadata(&i.raw.trash_file).is_err() {
+        if std::fs::symlink_metadata(&i.raw.trash_file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             let _ = std::fs::remove_file(&i.raw.info_file);
         }
     }

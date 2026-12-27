@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-win"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -30,6 +30,7 @@ windows = { version = "0.101", features = [
     "Win32_Security_WinTrust",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Vhd",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",

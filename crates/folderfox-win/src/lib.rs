@@ -9,6 +9,8 @@ pub mod assoc;
 #[cfg(windows)]
 pub mod dialog_reg;
 #[cfg(windows)]
+pub mod disk_image;
+#[cfg(windows)]
 pub mod explorer_catch;
 #[cfg(windows)]
 pub mod fast_recycle;

@@ -3,6 +3,21 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.9.1] - 2026-12-27
+
+### Appearance and archives
+
+- Choose interface icons independently or match them to your file icons. Reinstall any of the six Fox packs downloaded before this update to get the new interface icons.
+- Context menus use the available window height at larger display scales.
+- Open and extract uncompressed TAR archives named `.tar.gz` or `.tgz` on Linux and Windows.
+
+### Windows
+
+- Opening a file from another application restores the minimized FolderFox window and selects the file.
+- Mount ISO, VHD and VHDX images read-only and dismount them from the context menu.
+- Request elevated access through Windows for protected file operations. A separate, confirmed command changes ownership of one item on another local fixed drive.
+- Retry or skip failed deletions and review skipped paths and errors. Keep Recycle Bin recovery information until the corresponding data is gone.
+
 ## [0.9.0] - 2026-12-26
 
 ### Appearance and navigation

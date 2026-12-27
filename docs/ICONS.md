@@ -41,6 +41,26 @@ Resolution order in `IconCache::get_sized`:
 3. Fall back to the platform source (Windows shell icons) or built-in vector
    icons (`IconName::Folder`, `IconName::File`, …).
 
+## Interface icons
+
+In Appearance → Scale & icon pack, choose **Match file icons** (default),
+**Built-in**, or an independent installed pack. A click updates all GPUI
+windows and the sample row. Reinstall older catalog downloads to get UI
+assets. Rescan after editing local files. The `ui_icon_pack` key of
+`general.json` stores an empty string, `builtin`, or a folder name respectively.
+
+Use flat `ui-<name>.svg` files next to `folder.svg`. For example,
+`ui-folder-plus.svg` replaces `icons/folder-plus.svg`. The UI uses GPUI
+foreground-tinted alpha masks, so use geometry and opacity to distinguish
+states. File icons retain full color. Native OS menus and title bar buttons
+are outside this mechanism. Missing or invalid masks keep their built-in icon.
+
+Use a 24×24 viewBox with paths, lines, circles, ellipses, rectangles,
+polygons, polylines and groups. No CSS, scripts, filters, images or external
+references. The reader accepts up to 512 UI masks per pack, 16 KiB per SVG.
+Names use lowercase ASCII letters, digits and hyphens. See
+[the catalog list](https://github.com/kitsuneorg/folderfox-community/blob/main/scripts/ui-icons.txt).
+
 ## Linux freedesktop themes
 
 Search roots (`icon_fd::icon_roots`), in priority order:

@@ -68,6 +68,9 @@ mod i18n;
 mod icon_fd;
 mod icon_store;
 mod icon_theme;
+#[cfg(any(windows, test))]
+mod change_owner;
+mod ui_icons;
 mod icons;
 mod index;
 mod index_changes;
@@ -490,8 +493,10 @@ fn open_from_tray(cx: &mut App) {
     cancel_quit_wait();
     if workspace::no_windows(cx) {
         workspace::open_main_window(cx);
+        cx.activate(true);
+    } else {
+        workspace::show_existing_window(cx);
     }
-    cx.activate(true);
 }
 
 /// "Quit" of the tray icon. True: the program ends now. False: it waits for
@@ -808,6 +813,10 @@ struct FolderFoxAssets;
 
 impl gpui_kit::AssetSource for FolderFoxAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ui_icons::asset(path) {
+            return Ok(Some(std::borrow::Cow::Owned(bytes)));
+        }
+        let path = path.strip_prefix("stock/").unwrap_or(path);
         if let Some(b) = ExtraIcons.load(path)? {
             return Ok(Some(b));
         }

@@ -3112,3 +3112,23 @@ Alt — примерка (без записи)	Alt — Ablagevorschau (schreibge
 подмодуль	Submodul
 Список папки обрезан по лимиту.	Ordnerliste am Limit abgeschnitten.
 Показано начало отличий (обрезано по лимиту).	Anfang der Unterschiede angezeigt (am Limit abgeschnitten).
+Иконки интерфейса	Oberflächensymbole
+Как у файлов	Wie Dateisymbole
+Иконок интерфейса: {}	Oberflächensymbole: {}
+Подключить образ только для чтения	Abbild schreibgeschützt einbinden
+Отключить образ	Abbild auswerfen
+Образ подключён	Abbild eingebunden
+Образ отключён	Abbild ausgeworfen
+В корзине остались файлы	Im Papierkorb sind noch Dateien vorhanden
+Не удалось удалить объект	Objekt konnte nicht gelöscht werden
+Пропустить все	Alle überspringen
+Повторить попытку	Erneut versuchen
+Системный каталог защищён	Systemordner ist geschützt
+Объект остался на диске	Objekt ist noch auf dem Datenträger
+Неизвестный путь корзины	Unbekannter Papierkorbpfad
+Сменить владельца…	Besitzer ändern…
+Сменить владельца?	Besitzer ändern?
+Владельцем станет учётная запись, подтвердившая UAC. Только этот объект, без вложенных файлов. Отменить в FolderFox нельзя.	Das Konto, das die UAC bestätigt, wird Besitzer dieses Objekts, ohne Unterelemente. Diese Änderung kann in FolderFox nicht rückgängig gemacht werden.
+Владелец изменён	Besitzer geändert
+Только для отдельных объектов на другом локальном диске без ссылок	Nur für einzelne Objekte auf einem anderen lokalen Laufwerk ohne Verknüpfungen
+Не удалось сменить владельца. Код: {}	Besitzer konnte nicht geändert werden. Code: {}

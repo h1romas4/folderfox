@@ -78,6 +78,25 @@ fn holds_tar(arc: &Path, comp: Comp) -> bool {
     got == head.len() && &head[257..262] == b"ustar"
 }
 
+// Some producers use .tar.gz even when compression was disabled.
+// Validate the checksum too, including for old tar headers without ustar.
+fn plain_tar_header(path: &Path) -> bool {
+    if !path.is_file() { return false; }
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut block = [0u8; 512];
+    if file.read_exact(&mut block).is_err() || block.starts_with(&[0x1f, 0x8b]) {
+        return false;
+    }
+    if block == [0; 512] {
+        return file.read_exact(&mut block).is_ok() && block == [0; 512];
+    }
+    let Ok(field) = std::str::from_utf8(&block[148..156]) else { return false };
+    let Ok(expected) = u32::from_str_radix(field.trim_matches([' ', '\0']), 8) else { return false };
+    block[148..156].fill(b' ');
+    block[0] != 0 && block.iter().map(|&b| u32::from(b)).sum::<u32>() == expected
+}
+
 fn kind_of(arc: &Path) -> Kind {
     let lower = arc.to_string_lossy().to_lowercase();
     let lower = if is_split_name(&lower) { lower.trim_end_matches(".001") } else { lower.as_str() };
@@ -91,6 +110,7 @@ fn kind_of(arc: &Path) -> Kind {
         Kind::Iso
     } else {
         match stream_of(lower) {
+            Some((_, Comp::Gz, true)) if plain_tar_header(arc) => Kind::Tar(Comp::Plain),
             Some((_, comp, true)) => Kind::Tar(comp),
             Some((_, comp, false)) if holds_tar(arc, comp) => Kind::Tar(comp),
             Some((_, comp, false)) => Kind::Single(comp),
@@ -2847,6 +2867,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn plain_tar_with_gzip_suffix_is_read_without_decompression() {
+        let dir = scratch("plain-gzip-name");
+        for name in ["backup.tar.gz", "backup.TGZ"] {
+            let path = dir.join(name);
+            std::fs::write(&path, tar_bytes()).unwrap();
+            assert_eq!(kind_of(&path), Kind::Tar(Comp::Plain));
+            assert_eq!(list(&path, "").unwrap().len(), 2);
+            let got = extract(&path, "two.txt", &dir).unwrap();
+            assert_eq!(std::fs::read(got).unwrap(), b"2");
+        }
+        let empty = dir.join("empty.tar.gz");
+        std::fs::write(&empty, [0u8; 1024]).unwrap();
+        assert!(list(&empty, "").unwrap().is_empty());
+        std::fs::write(&empty, [0u8; 512]).unwrap();
+        assert!(!plain_tar_header(&empty));
+        let bad = dir.join("damaged.tar.gz");
+        let mut bytes = tar_bytes();
+        bytes[0] ^= 1;
+        std::fs::write(&bad, bytes).unwrap();
+        assert!(!plain_tar_header(&bad));
+        assert!(list(&bad, "").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

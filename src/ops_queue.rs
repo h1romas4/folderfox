@@ -291,6 +291,7 @@ pub struct Job {
     pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
     pub asking: Mutex<Option<String>>,
+    pub delete_question: AtomicBool,
     /// The two files of the question, when both are on disk, read by the
     /// job's thread (never the window's: a slow share would stop it).
     pub asking_versions: Mutex<Option<Versions>>,
@@ -329,6 +330,18 @@ impl Job {
             list.push(label);
         }
     }
+    #[cfg(any(windows, test))]
+    pub(super) fn retry_delete(&self, path: &Path, reason: &str) -> bool {
+        let detail = format!("{} — {reason}", path.display());
+        self.delete_question.store(true, Ordering::Release);
+        let retry = self.decide(&detail) == Conflict::Replace;
+        self.delete_question.store(false, Ordering::Release);
+        if !retry {
+            self.record_skipped(detail);
+        }
+        retry
+    }
+
     /// How long the job ran: `finished_at - started_at` once it finished.
     pub fn elapsed(&self) -> Option<Duration> {
         let finished = *self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
@@ -675,6 +688,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         verify_total: AtomicU64::new(0),
         title: Mutex::new(String::new()),
         asking: Mutex::new(None),
+        delete_question: AtomicBool::new(false),
         asking_versions: Mutex::new(None),
         answer: Mutex::new(None),
         answered: Condvar::new(),
@@ -877,29 +891,100 @@ pub(crate) fn bin_item_paths(bin_path: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Windows: deletes every listed Recycle Bin item with progress, then asks
-/// the shell once to empty what is left (and refresh its views).
+#[cfg(any(windows, test))]
+fn recycle_empty_confirmed(summary: &Result<(u64, u64), String>) -> bool {
+    matches!(summary, Ok((0, 0)))
+}
+
+#[test]
+fn recycle_empty_requires_successful_zero_counts() {
+    assert!(recycle_empty_confirmed(&Ok((0, 0))));
+    assert!(!recycle_empty_confirmed(&Ok((1, 0))));
+    assert!(!recycle_empty_confirmed(&Ok((0, 1))));
+    assert!(!recycle_empty_confirmed(&Err(String::new())));
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn entry_gone(path: &Path) -> bool {
+    // A dangling link is still an entry. Access denied is not absence.
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(any(windows, test))]
+fn remove_bin_info(data: &Path, info: &Path) -> std::io::Result<()> {
+    if entry_gone(data) && !entry_gone(info) {
+        std::fs::remove_file(info)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn delete_bin_items<'a>(job: &Job, paths: impl Iterator<Item = &'a PathBuf>) -> Result<(), String> {
+    let mut pairs = Vec::new();
+    for path in paths {
+        let pair = bin_item_paths(path);
+        if let [data, info] = pair.as_slice() {
+            pairs.push((data.clone(), info.clone()));
+        } else {
+            job.record_skipped(format!("{} — {}", path.display(), tr("Неизвестный путь корзины")));
+        }
+    }
+    let roots: Vec<_> = pairs.iter().map(|(data, _)| data.clone()).collect();
+    let result = super::imp::delete_job(job, FileOp::DeletePermanently, &roots);
+    // Finish metadata cleanup for already deleted entries even on cancellation.
+    for (data, info) in pairs {
+        while let Err(e) = remove_bin_info(&data, &info) {
+            if !job.proceed() || !job.retry_delete(&info, &e.to_string()) {
+                break;
+            }
+        }
+    }
+    result?;
+    if job.skipped_count.load(Ordering::Relaxed) != 0 {
+        return Err(tr("В корзине остались файлы").into());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn empty_recycle_bin(job: &Job) -> Result<(), String> {
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
     let items = folderfox_win::recycle::list_items()?;
-    let roots: Vec<PathBuf> = items.iter().flat_map(|i| bin_item_paths(&i.bin_path)).collect();
-    let out = folderfox_win::fastdelete::delete_many_with(
-        &roots,
-        &|| !job.proceed(),
-        Some(&job.total_files),
-        Some(&job.done_files),
-    );
-    if job.cancel.load(Ordering::Relaxed) {
-        return Err(tr("отменено").to_string());
+    delete_bin_items(job, items.iter().map(|i| &i.bin_path))?;
+    if !job.proceed() {
+        return Err(tr("отменено").into());
     }
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("завершение…").to_string();
-    match folderfox_win::recycle::empty_all() {
-        Ok(()) => Ok(()),
-        // An already empty bin may answer with an error: fine when nothing failed.
-        Err(_) if out.failed.is_empty() => Ok(()),
-        Err(e) => Err(e),
+    // Never empty the entire bin again: it may now contain newly recycled files.
+    let after = folderfox_win::recycle::try_summary().map(|s| (s.items, s.bytes));
+    if recycle_empty_confirmed(&after) {
+        return Ok(());
     }
+    after?;
+    Err(tr("В корзине остались файлы").into())
+}
+
+#[test]
+fn bin_info_survives_until_data_is_gone() {
+    let dir = std::env::temp_dir().join(format!("ff-bin-pair-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let data = dir.join("$Rtest");
+    let info = dir.join("$Itest");
+    std::fs::write(&data, b"data").unwrap();
+    std::fs::write(&info, b"info").unwrap();
+    remove_bin_info(&data, &info).unwrap();
+    assert!(info.exists());
+    std::fs::remove_file(&data).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("missing"), &data).unwrap();
+        remove_bin_info(&data, &info).unwrap();
+        assert!(info.exists());
+        std::fs::remove_file(&data).unwrap();
+    }
+    remove_bin_info(&data, &info).unwrap();
+    assert!(entry_gone(&info));
+    std::fs::remove_dir(dir).unwrap();
 }
 
 /// Downloads a cloud file to the cache as a job of the progress panel (so
@@ -1499,6 +1584,14 @@ fn archive_into_totals(sources: &[PathBuf], split_src: &[Option<(PathBuf, String
 pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
     if crate::cloud_vfs::involves_cloud(sources, dest) {
         return crate::cloud_vfs::run_transfer(job, sources, dest);
+    }
+    #[cfg(windows)]
+    if super::imp::needs_shell_access(job, sources, dest) {
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        // Shell owns conflicts, cancellation, elevation and undo for this job.
+        return super::imp::shell_op(job.op, sources, Some(dest));
     }
     let mut done = Done::default();
     let result = run_job_undo_into(job, sources, dest, &mut done);
@@ -4149,6 +4242,34 @@ mod task_job_tests {
         std::fs::write(root.join("a/1"), "1").unwrap();
         std::fs::write(root.join("a/2"), "22").unwrap();
         std::fs::write(root.join("b.txt"), "b").unwrap();
+    }
+
+    #[test]
+    fn delete_retry_skip_all_and_cancel_are_scoped_to_job() {
+        for (choice, all) in [(Conflict::Replace, false), (Conflict::Skip, false), (Conflict::Skip, true)] {
+            let job = Arc::new(new_job(FileOp::Recycle, &[], PathBuf::new()));
+            let worker = job.clone();
+            let thread = std::thread::spawn(move || worker.retry_delete(Path::new("one"), "denied"));
+            let start = Instant::now();
+            while job.asking.lock().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            assert!(job.delete_question.load(Ordering::Acquire));
+            job.answer(choice, all);
+            assert_eq!(thread.join().unwrap(), choice == Conflict::Replace);
+            assert!(!job.delete_question.load(Ordering::Acquire));
+            assert_eq!(job.skipped_count.load(Ordering::Relaxed), usize::from(choice == Conflict::Skip));
+            assert_eq!(*job.policy.lock().unwrap(), all.then_some(Conflict::Skip));
+            if all {
+                assert!(!job.retry_delete(Path::new("two"), "busy"));
+                assert!(job.skipped_names.lock().unwrap()[1].contains("busy"));
+            }
+        }
+        let job = new_job(FileOp::Recycle, &[], PathBuf::new());
+        job.request_cancel();
+        assert!(!job.retry_delete(Path::new("one"), "busy"));
+        assert!(job.asking.lock().unwrap().is_none());
     }
 
     #[test]
