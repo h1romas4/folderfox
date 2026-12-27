@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
 PackageIdentifier: KitsuneOrg.FolderFox
-PackageVersion: 0.9.0
+PackageVersion: 0.9.1
 InstallerLocale: en-US
 MinimumOSVersion: 10.0.17763.0
 InstallerType: exe
@@ -17,13 +17,13 @@ Commands:
 AppsAndFeaturesEntries:
   - DisplayName: FolderFox
     Publisher: FolderFox developers
-    DisplayVersion: 0.9.0
+    DisplayVersion: 0.9.1
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.9.0/folderfox-v0.9.0-windows-x64-setup.exe
-    InstallerSha256: d8b193d6df72f2ae4c64ea07ff399f42260bef47b6f4f2e5c18f4da32a037631
+    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.9.1/folderfox-v0.9.1-windows-x64-setup.exe
+    InstallerSha256: b51c2e997707627fdea9f6ce48ce717277b8790185f8fa0eb033770a23e236a6
   - Architecture: arm64
-    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.9.0/folderfox-v0.9.0-windows-arm64-setup.exe
-    InstallerSha256: f371639299e1089d89eb3276d0972e7b87f45b85583c7bc7637c9453f1167b77
+    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.9.1/folderfox-v0.9.1-windows-arm64-setup.exe
+    InstallerSha256: 73f3c3c9eb025689815edc32e27bc4287974db467848a91ed34f3a2506fcc6ea
 ManifestType: installer
 ManifestVersion: 1.10.0

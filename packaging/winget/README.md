@@ -5,7 +5,7 @@ These templates publish FolderFox in [`microsoft/winget-pkgs`](https://github.co
 - `KitsuneOrg.FolderFox.locale.en-US.yaml` — default en-US locale metadata
 - `KitsuneOrg.FolderFox.installer.yaml` — Windows x64 and ARM64 installer manifest
 
-The current version is `0.9.0`, matching `Cargo.toml`. Winget package identifiers are
+The current version is `0.9.1`, matching `Cargo.toml`. Winget package identifiers are
 case-insensitive; the CI winget job in `.github/workflows/build.yml` uses
 `kitsuneorg.FolderFox` (and `kitsuneorg.FolderFox.Preview` for pre-releases).
 
