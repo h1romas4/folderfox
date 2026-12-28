@@ -171,8 +171,16 @@ fn header<'a>(r: &'a Response, name: &str) -> &'a str {
 
 /// Resolves the `Location` of a redirect.
 fn join_url(base: &str, to: &str) -> Option<String> {
+    let to = to.trim();
+    if to.is_empty() {
+        return None;
+    }
     // "/go?to=https://x" is not a whole address.
-    let full = if to.split(['/', '?', '#']).next().is_some_and(|s| s.ends_with(':')) && to.contains("://") {
+    let full = if to.starts_with('?') {
+        format!("{}{to}", base.split(['?', '#']).next()?)
+    } else if to.starts_with('#') {
+        base.to_string()
+    } else if to.split(['/', '?', '#']).next().is_some_and(|s| s.ends_with(':')) && to.contains("://") {
         to.to_string()
     } else {
         let (scheme, rest) = base.split_once("://")?;
@@ -1324,6 +1332,11 @@ mod tests {
     #[test]
     fn redirects_are_resolved() {
         let base = "https://a.example/x/y?z=1";
+        assert_eq!(join_url(base, "?page=2#top").as_deref(), Some("https://a.example/x/y?page=2"));
+        assert_eq!(join_url(base, "#top").as_deref(), Some(base));
+        assert_eq!(join_url("https://a.example/x/y#old", "?").as_deref(), Some("https://a.example/x/y?"));
+        assert_eq!(join_url(base, ""), None);
+        assert_eq!(join_url(base, "  "), None);
         assert_eq!(join_url(base, "/q").as_deref(), Some("https://a.example/q"));
         assert_eq!(join_url(base, "/go?to=https://c.example").as_deref(), Some("https://a.example/go?to=https://c.example"));
         assert_eq!(join_url(base, "http://c.example/z").as_deref(), Some("http://c.example/z"));

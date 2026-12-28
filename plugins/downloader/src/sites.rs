@@ -1,10 +1,11 @@
 //! Video and gallery sites through yt-dlp and gallery-dl.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +126,10 @@ pub struct Task<'a> {
     pub dir: &'a Path,
     /// "best", "1080", "720" or "audio".
     pub quality: &'a str,
+    /// Audio track language code; empty = as the site chooses.
+    pub track: &'a str,
+    /// Sound format when only the sound is downloaded.
+    pub audio_format: &'a str,
     /// The whole playlist a link belongs to.
     pub playlist: bool,
     pub cookies: &'a [Cookie],
@@ -171,9 +176,19 @@ enum Line {
 
 fn read_lines(from: impl Read + Send + 'static, wrap: fn(String) -> Line, tx: mpsc::Sender<Line>) {
     std::thread::spawn(move || {
+        const LIMIT: u64 = 64 * 1024;
         let mut from = BufReader::new(from);
         let mut buf = Vec::new();
-        while matches!(from.by_ref().take(64 * 1024).read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+        while matches!(from.by_ref().take(LIMIT + 1).read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            // A tail can look like a fresh progress marker or an error. Discard
+            // the entire oversized record without buffering the rest of it.
+            if buf.len() > LIMIT as usize && !buf.ends_with(b"\n") {
+                buf.clear();
+                if from.skip_until(b'\n').is_err() {
+                    return;
+                }
+                continue;
+            }
             let line = String::from_utf8_lossy(&buf).trim_end().to_string();
             buf.clear();
             if tx.send(wrap(line)).is_err() {
@@ -251,20 +266,48 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
     if cfg!(windows) {
         add(&["--windows-filenames"]);
     }
-    add(&[if task.playlist { "--yes-playlist" } else { "--no-playlist" }]);
+    if task.playlist {
+        add(&["--yes-playlist"]);
+    } else {
+        // --no-playlist only applies to a link that is both a video and a
+        // playlist; a pure playlist link would still bring every video.
+        add(&["--no-playlist", "--playlist-items", "1"]);
+    }
     let height = task.quality.parse::<u32>().ok();
+    let track = Some(task.track).filter(|t| valid_track_code(t)).unwrap_or("");
+    let audio = if track.is_empty() { "ba".to_string() } else { format!("ba[language={track}]") };
+    let sound_format = Some(task.audio_format).filter(|f| valid_audio_format(f)).unwrap_or("mp3");
+    let ext = match sound_format {
+        "opus" => "webm",
+        _ => "m4a",
+    };
+    let preferred = if track.is_empty() {
+        format!("ba[ext={ext}]/ba")
+    } else {
+        format!("ba[language={track}][ext={ext}]/ba[language={track}]")
+    };
+    let combined = if track.is_empty() { "b".to_string() } else { format!("b[language={track}]") };
     match (task.quality, task.ffmpeg) {
-        ("audio", Some(_)) => add(&["--format", "ba/b", "--extract-audio", "--audio-quality", "0"]),
-        ("audio", None) => add(&["--format", "ba/b"]),
+        ("audio", Some(_)) => add(&[
+            "--format",
+            &format!("{audio}/ba/b"),
+            "--extract-audio",
+            "--audio-format",
+            sound_format,
+            "--audio-quality",
+            "0",
+        ]),
+        // Without ffmpeg nothing can be converted: prefer the closest container.
+        ("audio", None) => add(&["--format", &format!("{preferred}/b")]),
         (_, Some(_)) => {
-            add(&["--format", "bv*+ba/b", "--merge-output-format", "mp4/mkv"]);
+            add(&["--format", &format!("bv*+{audio}/bv*+ba/b"), "--merge-output-format", "mp4/mkv"]);
             if let Some(h) = height {
                 add(&["--format-sort", &format!("res:{h}")]);
             }
         }
         // Without ffmpeg picture and sound cannot be put together.
         (_, None) => {
-            add(&["--format", "b/bv*+ba"]);
+            add(&["--format", &format!("{combined}/b/bv*+ba")]);
             if let Some(h) = height {
                 add(&["--format-sort", &format!("res:{h}")]);
             }
@@ -338,6 +381,145 @@ fn number(text: Option<&str>) -> f64 {
     text.and_then(|t| t.parse().ok()).unwrap_or(0.)
 }
 
+/// One audio track a site offers, as the extension shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Track {
+    /// Language code yt-dlp filters by, e.g. `ru` or `en-US`.
+    pub id: String,
+    pub name: String,
+    pub original: bool,
+    pub default: bool,
+}
+
+#[derive(Deserialize)]
+struct Info {
+    #[serde(default)]
+    formats: Vec<FormatInfo>,
+}
+
+#[derive(Deserialize)]
+struct FormatInfo {
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    format_note: Option<String>,
+    #[serde(default)]
+    acodec: Option<String>,
+    #[serde(default)]
+    language_preference: Option<i32>,
+    #[serde(default)]
+    abr: Option<f64>,
+    #[serde(default)]
+    tbr: Option<f64>,
+}
+
+fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, String> {
+    let info: Info = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+    let mut best: BTreeMap<String, (Track, f64, i32)> = BTreeMap::new();
+    for f in info.formats {
+        let acodec = f.acodec.as_deref().unwrap_or("");
+        if acodec.is_empty() || acodec == "none" {
+            continue;
+        }
+        let Some(id) = f.language.as_deref().map(str::trim).filter(|l| valid_track_code(l)) else { continue };
+        let note = f.format_note.unwrap_or_default();
+        let display = note.split(',').map(str::trim).find(|s| !s.is_empty()).unwrap_or(id).to_string();
+        let pref = f.language_preference.unwrap_or(0);
+        let original = note.contains("(original)") || pref >= 10;
+        let default = note.contains("(default)") || pref >= 5;
+        let score = f.abr.or(f.tbr).unwrap_or(0.);
+        let track = Track { id: id.to_string(), name: display, original, default };
+        match best.get_mut(id) {
+            Some((old, old_score, old_pref)) => {
+                if (pref, score) > (*old_pref, *old_score) {
+                    let (original, default) = (old.original || original, old.default || default);
+                    *old = Track { original, default, ..track };
+                    (*old_score, *old_pref) = (score, pref);
+                } else {
+                    old.original |= original;
+                    old.default |= default;
+                }
+            }
+            None => {
+                best.insert(id.to_string(), (track, score, pref));
+            }
+        }
+    }
+    let mut tracks: Vec<Track> = best.into_values().map(|(t, _, _)| t).collect();
+    tracks.sort_by(|a, b| {
+        b.original
+            .cmp(&a.original)
+            .then(b.default.cmp(&a.default))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(tracks)
+}
+
+/// Lists the audio tracks of a video page with yt-dlp, without downloading.
+pub fn tracks(program: &Path, task: &Task) -> Result<Vec<Track>, String> {
+    const MAX_PROBE: u64 = 64 << 20;
+    let cookies = CookieFile::new(task).map_err(|e| e.to_string())?;
+    let mut cmd = tools::command(program);
+    cmd.current_dir(task.data).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.args([
+        "--ignore-config",
+        "--no-update",
+        "--no-warnings",
+        "--no-colors",
+        "--skip-download",
+        "--no-playlist",
+        "--playlist-items",
+        "1",
+        "--dump-single-json",
+    ]);
+    if let Some((name, path)) = &task.scripts {
+        cmd.args(["--js-runtimes", &format!("{name}:{}", path.display())]);
+    }
+    if let Some(c) = cookies.0.as_deref() {
+        cmd.arg("--cookies").arg(c);
+        if !task.agent.is_empty() {
+            cmd.args(["--user-agent", task.agent]);
+        }
+    }
+    proxy(&mut cmd, task.proxy);
+    cmd.arg("--").arg(task.url);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let Some(mut out) = child.stdout.take() else {
+        tools::end(&mut child);
+        return Err("no output".into());
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.by_ref().take(MAX_PROBE).read_to_end(&mut buf);
+        buf
+    });
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let buf = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return Err("yt-dlp could not list the tracks".into());
+                }
+                return parse_tracks(&buf);
+            }
+            Ok(None) if Instant::now() >= until => {
+                tools::end(&mut child);
+                let _ = reader.join();
+                return Err("yt-dlp timed out while listing the tracks".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                tools::end(&mut child);
+                let _ = reader.join();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
+
 /// Returns the file, or the last one of a playlist.
 pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<Option<PathBuf>, Stop> {
     std::fs::create_dir_all(task.dir)?;
@@ -347,7 +529,7 @@ pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<O
     proxy(&mut cmd, task.proxy);
     cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     report(Progress { note: t("looking at the page", "смотрю страницу").into(), ..Default::default() });
-    let (mut seen, mut file) = (0, None);
+    let (mut seen, mut file, mut speed) = (0, None, Speed::new(0));
     run(cmd, ctl, |line| {
         let Some(line) = line.strip_prefix(MARK) else { return };
         // As JSON: a title with a line break must not pass for another line.
@@ -360,12 +542,12 @@ pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<O
             file = Some(PathBuf::from(text(path))).filter(|p| p.is_absolute() && p.is_file());
         } else if let Some(p) = line.strip_prefix("p ") {
             let mut parts = p.split(' ');
-            let done = number(parts.next());
+            let done = number(parts.next()).max(0.) as u64;
             let (exact, guess) = (number(parts.next()), number(parts.next()));
-            let total = if exact > 0. { exact } else { guess.max(done) };
-            let rate = number(parts.next());
-            let note = speed_note(rate, (total - done) as u64);
-            report(Progress { done: done as u64, total: total as u64, note, rate: rate as u64, ..Default::default() });
+            let total = if exact > 0. { exact.max(done as f64) } else { guess.max(done as f64) } as u64;
+            let rate = speed.update(done);
+            let note = speed_note(rate, total.saturating_sub(done));
+            report(Progress { done, total, note, rate: rate as u64, ..Default::default() });
         } else if line == "w" {
             report(Progress { note: t("putting together", "собираю файл").into(), ..Default::default() });
         }
@@ -438,6 +620,19 @@ pub fn pictures(program: &Path, task: &Task, only: bool, ctl: &Ctl, report: Repo
 mod tests {
     use super::*;
 
+    #[test]
+    fn oversized_output_cannot_inject_another_record() {
+        let full = "x".repeat(64 * 1024);
+        let input = format!("{full}ERROR: fake\n{full}\nnext\n{full}tail");
+        let (tx, rx) = mpsc::channel();
+        read_lines(std::io::Cursor::new(input), Line::Out, tx);
+        let lines: Vec<_> = rx.into_iter().map(|line| match line {
+            Line::Out(s) => s,
+            Line::Err(_) => unreachable!(),
+        }).collect();
+        assert_eq!(lines, [full, "next".into()]);
+    }
+
     fn task<'a>(dir: &'a Path, quality: &'a str) -> Task<'a> {
         Task {
             url: "--exec=calc",
@@ -445,6 +640,8 @@ mod tests {
             name: "",
             dir,
             quality,
+            track: "",
+            audio_format: "mp3",
             playlist: false,
             cookies: &[],
             agent: "",
@@ -489,6 +686,63 @@ mod tests {
         assert_eq!(args[args.len() - 2..], ["--", "--exec=calc"]);
         assert!(args.windows(2).any(|w| w == ["--format-sort", "res:720"]));
         assert!(args.iter().any(|a| a == "--no-playlist"));
+    }
+
+    #[test]
+    fn a_chosen_track_filters_the_audio_format() {
+        let dir = Path::new("/d");
+        let ffmpeg = Path::new("/usr/bin/ffmpeg");
+        let with = Task { track: "ru", ffmpeg: Some(ffmpeg), ..task(dir, "720") };
+        let args = video_args(&with, None);
+        let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
+        assert!(fmt[1].contains("bv*+ba[language=ru]/bv*+ba/b"), "{fmt:?}");
+        let plain = Task { track: "ru", ..task(dir, "720") };
+        let args = video_args(&plain, None);
+        let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
+        assert_eq!(fmt[1], "b[language=ru]/b/bv*+ba");
+        assert!(args.windows(2).any(|w| w == ["--playlist-items", "1"]));
+        let whole = Task { track: "ru", playlist: true, ..task(dir, "720") };
+        let args = video_args(&whole, None);
+        assert!(args.iter().any(|a| a == "--yes-playlist") && !args.windows(2).any(|w| w == ["--playlist-items", "1"]));
+        let audio = Task { track: "en-US", ffmpeg: Some(ffmpeg), ..task(dir, "audio") };
+        let args = video_args(&audio, None);
+        let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
+        assert_eq!(fmt[1], "ba[language=en-US]/ba/b");
+        assert!(args.windows(2).any(|w| w == ["--audio-format", "mp3"]));
+        let flac = Task {
+            audio_format: "flac",
+            ..Task { track: "en-US", ffmpeg: Some(ffmpeg), ..task(dir, "audio") }
+        };
+        let args = video_args(&flac, None);
+        assert!(args.windows(2).any(|w| w == ["--audio-format", "flac"]));
+        let no_ffmpeg = Task { track: "en-US", audio_format: "opus", ..task(dir, "audio") };
+        let args = video_args(&no_ffmpeg, None);
+        let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
+        assert_eq!(fmt[1], "ba[language=en-US][ext=webm]/ba[language=en-US]/b");
+        let no_ffmpeg = Task { track: "en-US", ..task(dir, "audio") };
+        let args = video_args(&no_ffmpeg, None);
+        let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
+        assert_eq!(fmt[1], "ba[language=en-US][ext=m4a]/ba[language=en-US]/b");
+        let bad = Task { track: "ru]--exec=calc", ..task(dir, "720") };
+        let args = video_args(&bad, None);
+        assert!(!args.iter().any(|a| a.contains("language=")));
+    }
+
+    #[test]
+    fn tracks_are_grouped_and_labelled() {
+        let json = br#"{"formats":[
+            {"acodec":"mp4a.40.2","language":"ru","format_note":"Russian, medium","language_preference":-1,"abr":129.0},
+            {"acodec":"opus","language":"ru","format_note":"Russian, medium","language_preference":-1,"abr":125.0},
+            {"acodec":"mp4a.40.2","language":"en-US","format_note":"English (US) original (default), medium","language_preference":10,"abr":129.0},
+            {"acodec":"none","language":"ru","format_note":"video","abr":0.0},
+            {"acodec":"mp4a.40.2","language":"bad code","format_note":"x, low"}
+        ]}"#;
+        let tracks = parse_tracks(json).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!((tracks[0].id.as_str(), tracks[0].name.as_str()), ("en-US", "English (US) original (default)"));
+        assert!(tracks[0].original && tracks[0].default);
+        assert_eq!((tracks[1].id.as_str(), tracks[1].name.as_str()), ("ru", "Russian"));
+        assert!(!tracks[1].original && !tracks[1].default);
     }
 
     #[test]

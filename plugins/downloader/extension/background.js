@@ -7,6 +7,8 @@ const api = globalThis.browser ?? chrome;
 const HOST = "io.github.kitsuneorg.folderfox";
 const text = (id) => api.i18n.getMessage(id);
 const isLink = (url) => /^(https?|ftp):\/\//i.test(url ?? "") || /^magnet:\?/i.test(url ?? "");
+const cleanTrack = (track) => (/^[A-Za-z0-9_-]{1,32}$/.test(track ?? "") ? track : "");
+const cleanFormat = (format) => (["mp3", "m4a", "opus", "flac"].includes(format) ? format : "");
 
 async function cookiesFor(...urls) {
   const { cookies } = await api.storage.local.get({ cookies: false });
@@ -23,15 +25,19 @@ async function cookiesFor(...urls) {
 
 /** Throws when FolderFox cannot be reached. */
 async function sendAll(wanted) {
+  const { track: savedTrack, audioFormat: savedFormat } = await api.storage.local.get({ track: "", audioFormat: "" });
   const links = [];
-  for (const { url, kind, referer, name, stream, quality } of wanted) {
+  for (const { url, kind, referer, name, stream, quality, track, audio_format } of wanted) {
     if (!isLink(url)) throw new Error("not a link");
     const cookies = await cookiesFor(url, stream);
-    links.push({ url, kind, agent: navigator.userAgent, referer, name, stream, quality, cookies });
+    const chosen = cleanTrack(track ?? savedTrack);
+    const format = cleanFormat(audio_format ?? savedFormat);
+    links.push({ url, kind, agent: navigator.userAgent, referer, name, stream, quality, track: chosen, audio_format: format, cookies });
   }
   const reply = await api.runtime.sendNativeMessage(HOST, { type: "add", links });
   freshen(reply);
   if (!reply?.ok) throw new Error(reply?.error ?? "no answer");
+  return { urls: links.map((l) => l.url) };
 }
 
 /**
@@ -43,6 +49,8 @@ async function freshen(reply) {
   const theirs = reply?.version;
   if (!theirs) return;
   const newer = theirs === api.runtime.getManifest().version ? "" : theirs;
+  const { newer: had } = await api.storage.local.get({ newer: "" });
+  if (had === newer) return;
   await api.storage.local.set({ newer });
   await showNewer(newer);
 }
@@ -75,6 +83,92 @@ hello();
 
 const send = (url, kind, extra = {}) => sendAll([{ url, kind, ...extra }]);
 
+// ---- One video instead of a playlist page ----
+
+const YT_HOST = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i;
+
+/** The address of the one video in a YouTube link (no list/index), or "". */
+function youTubeVideoUrl(raw) {
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.toLowerCase();
+    if (!YT_HOST.test(host)) return "";
+    const good = (id) => /^[A-Za-z0-9_-]{11}$/.test(id ?? "");
+    if (host === "youtu.be" || host.endsWith(".youtu.be")) {
+      const id = u.pathname.split("/").filter(Boolean)[0];
+      return good(id) ? `https://www.youtube.com/watch?v=${id}` : "";
+    }
+    const v = u.searchParams.get("v");
+    if (v && good(v) && /^\/(?:watch|embed|shorts|live|v)\b/i.test(u.pathname)) {
+      const short = /^\/shorts\/([A-Za-z0-9_-]{11})/.exec(u.pathname);
+      return short ? `https://www.youtube.com/shorts/${short[1]}` : `https://www.youtube.com/watch?v=${v}`;
+    }
+    const m = /^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/.exec(u.pathname);
+    if (m) return `https://www.youtube.com/watch?v=${m[1]}`;
+  } catch {
+    // Not an address.
+  }
+  return "";
+}
+
+function isYouTubePlaylistPage(raw) {
+  try {
+    const u = new URL(raw);
+    return YT_HOST.test(u.hostname) && /^\/playlist\/?$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function pageVideoId(tabId) {
+  if (!Number.isInteger(tabId) || !api.scripting?.executeScript) return "";
+  const pick = () => {
+    const good = (v) => (typeof v === "string" && /^[A-Za-z0-9_-]{11}$/.test(v) ? v : "");
+    try {
+      const now = good(globalThis.ytInitialPlayerResponse?.videoDetails?.videoId);
+      if (now) return now;
+    } catch {
+      // Page globals are not available.
+    }
+    const meta = good(document.querySelector('meta[itemprop="videoId"]')?.content);
+    if (meta) return meta;
+    const chosen = document.querySelector(
+      '[selected] a[href*="watch?v="], ytd-playlist-panel-video-renderer[selected] a[href*="watch?v="]',
+    );
+    const links = chosen ? [chosen] : [...document.querySelectorAll('a[href*="watch?v="]')];
+    for (const a of links) {
+      try {
+        const id = new URL(a.href, location.href).searchParams.get("v");
+        if (good(id)) return good(id);
+      } catch {
+        // Skip a malformed link.
+      }
+    }
+    return "";
+  };
+  for (const world of ["MAIN", undefined]) {
+    try {
+      const opts = { target: { tabId }, func: pick };
+      if (world) opts.world = world;
+      const [{ result }] = await api.scripting.executeScript(opts);
+      if (typeof result === "string" && result) return result;
+    } catch {
+      // Try without the MAIN world (older Firefox).
+    }
+  }
+  return "";
+}
+
+/** A video page link for the video playing now, not a whole playlist. */
+async function videoTarget(raw, tabId) {
+  if (!/^https?:/i.test(raw ?? "")) return raw ?? "";
+  const direct = youTubeVideoUrl(raw);
+  if (direct) return direct;
+  if (!isYouTubePlaylistPage(raw)) return raw;
+  const id = await pageVideoId(tabId);
+  return id ? `https://www.youtube.com/watch?v=${id}` : raw;
+}
+
 async function badge(good) {
   await api.action.setBadgeBackgroundColor({ color: good ? "#2e7d32" : "#b3261e" });
   await api.action.setBadgeText({ text: good ? "+" : "!" });
@@ -94,13 +188,16 @@ api.runtime.onInstalled.addListener(async () => {
   add("account", "menuAccount", ["page"]);
 });
 
-api.contextMenus.onClicked.addListener((info, tab) => {
+api.contextMenus.onClicked.addListener(async (info, tab) => {
   const referer = info.frameUrl || info.pageUrl || tab?.url || "";
   if (info.menuItemId === "link") sendAndShow(info.linkUrl, "auto", { referer });
   // Players build their video out of pieces: then the page is what to send.
   else if (info.menuItemId === "media" && /^https?:/i.test(info.srcUrl ?? "")) sendAndShow(info.srcUrl, "file", { referer });
   else if (info.menuItemId === "media") sendAndShow(info.pageUrl, "video");
-  else sendAndShow(info.pageUrl, info.menuItemId);
+  else if (info.menuItemId === "video" || info.menuItemId === "audio" || info.menuItemId === "pictures") {
+    const page = info.pageUrl || tab?.url || "";
+    sendAndShow(await videoTarget(page, tab?.id), info.menuItemId);
+  } else sendAndShow(info.pageUrl, info.menuItemId);
 });
 
 async function onDownload(item) {
@@ -238,11 +335,13 @@ const plain = (title) => (title ?? "").replace(/\s+/g, " ").trim().slice(0, 150)
 // A page of one video; any other page may be a feed of many.
 const ONE_VIDEO = /[?&]v=|\/(?:status|post|posts|video|videos|reel|reels|shorts|clip|clips|embed|v)\/[^/]+/i;
 
-async function grab({ src, link, quality }, sender) {
+async function grab({ src, link, quality, track, audioFormat }, sender) {
   const page = sender.url;
   if (!/^https?:/i.test(page ?? "")) throw new Error("no page");
   const name = plain(sender.tab.title);
   quality = /^(audio|\d{3,4})$/.test(quality ?? "") ? quality : "";
+  const trackValue = track === undefined ? undefined : cleanTrack(track);
+  const formatValue = audioFormat === undefined ? undefined : cleanFormat(audioFormat);
   // The card of a feed knows its video; the same site only.
   const own = /^https?:/i.test(link ?? "") && originOf(link) === originOf(page) ? link : "";
   if (/^https?:/i.test(src) && classify(src, "media", "video/mp4") === "video") {
@@ -255,10 +354,49 @@ async function grab({ src, link, quality }, sender) {
   const here = streams.filter((m) => m.frame === sender.frameId);
   const best = (list) => list.find((m) => m.heights?.length) ?? highest(list);
   const stream = best(here.length ? here : streams)?.url ?? "";
-  if (own) return send(own, "video", { referer: page, quality });
+  const extra = { referer: page, quality, track: trackValue, audio_format: formatValue };
+  if (own) return send(await videoTarget(own, sender.tab.id), "video", extra);
   // Given a feed, yt-dlp takes every video of it: then only what plays.
-  if (!ONE_VIDEO.test(page) && stream) return send(stream, "video", { referer: page, name, stream, quality });
-  return send(page, "video", { referer: page, name, stream, quality });
+  if (!ONE_VIDEO.test(page) && stream) return send(stream, "video", { ...extra, name, stream });
+  const target = await videoTarget(page, sender.tab.id);
+  return send(target, "video", { ...extra, name, stream });
+}
+
+// ---- Tracks of a page and live progress of the plugin ----
+
+const trackCache = new Map();
+
+async function tracksOf(url) {
+  if (!/^https?:/i.test(url ?? "")) return [];
+  const hit = trackCache.get(url);
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.tracks;
+  try {
+    const cookies = await cookiesFor(url);
+    const reply = await api.runtime.sendNativeMessage(HOST, { type: "tracks", url, cookies });
+    freshen(reply);
+    if (!reply?.ok) return [];
+    const tracks = Array.isArray(reply.tracks)
+      ? reply.tracks
+          .filter((t) => t && cleanTrack(t.id) === t.id && typeof t.name === "string" && t.name)
+          .slice(0, 100)
+      : [];
+    // A missing yt-dlp or a failed page should be asked again soon.
+    const ttl = tracks.length ? 30 * 60_000 : 60_000;
+    trackCache.set(url, { at: Date.now(), ttl, tracks });
+    return tracks;
+  } catch {
+    return [];
+  }
+}
+
+async function statusOf() {
+  try {
+    const reply = await api.runtime.sendNativeMessage(HOST, { type: "status" });
+    freshen(reply);
+    return { jobs: Array.isArray(reply?.jobs) ? reply.jobs : [] };
+  } catch {
+    return { jobs: [] };
+  }
 }
 
 api.runtime.onMessage.addListener((msg, sender, reply) => {
@@ -267,11 +405,37 @@ api.runtime.onMessage.addListener((msg, sender, reply) => {
     work.then((more) => reply({ ok: true, ...more }), (e) => reply({ ok: false, error: String(e) }));
     return true;
   };
-  // Scripts in pages may only do this one thing.
+  // Scripts in pages may only do these things.
   if (msg?.type === "grab" && sender.tab) return answer(grab(msg, sender));
+  if (msg?.type === "tracks" && sender.tab) {
+    const page = sender.url?.startsWith("http") ? sender.url : "";
+    const url = typeof msg.url === "string" && msg.url ? msg.url : page;
+    return answer(
+      videoTarget(url, sender.tab.id)
+        .then((target) => tracksOf(target))
+        .then((tracks) => ({ tracks })),
+    );
+  }
+  if (msg?.type === "status" && sender.tab) return answer(statusOf());
   if (!sender.url?.startsWith(api.runtime.getURL(""))) return false;
-  if (msg?.type === "page") return answer(send(msg.url, msg.kind));
+  if (msg?.type === "page") {
+    return answer(
+      (async () => {
+        const tab = msg.tab ?? sender.tab?.id;
+        const url = msg.kind === "video" || msg.kind === "audio" ? await videoTarget(msg.url, tab) : msg.url;
+        return send(url, msg.kind);
+      })(),
+    );
+  }
   if (msg?.type === "links") return answer(sendAll(msg.links));
+  if (msg?.type === "tracks") {
+    return answer(
+      videoTarget(msg.url, msg.tab)
+        .then((target) => tracksOf(target))
+        .then((tracks) => ({ tracks })),
+    );
+  }
+  if (msg?.type === "status") return answer(statusOf());
   if (msg?.type === "media") return answer(listMedia(msg.tab).then((list) => ({ list })));
   return false;
 });

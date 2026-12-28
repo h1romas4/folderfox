@@ -141,9 +141,12 @@ impl Plugin {
     }
 
     fn remember(&self) {
-        let cookies = common::lock(&self.queue.config).cookies;
+        let (cookies, proxy) = {
+            let config = common::lock(&self.queue.config);
+            (config.cookies, config.proxy.clone())
+        };
         let connected = browser::Link::load(&self.data).connected;
-        browser::Link { host: self.host.clone(), cookies, connected }.save(&self.data);
+        browser::Link { host: self.host.clone(), cookies, proxy, connected }.save(&self.data);
     }
 
     fn inbox(&self) {
@@ -203,17 +206,14 @@ impl Plugin {
     }
 
     fn connect(&self) {
-        let done = browser::unpack(&self.data).and_then(|dir| Ok((dir, browser::register(&self.data)?)));
-        match done {
-            Ok((_, 0)) => self.queue.say(t("no browser was found", "браузер не найден")),
-            Ok((dir, _)) => {
+        let done = browser::unpack(&self.data).and_then(|()| browser::register(&self.data));
+        match done.map(|registered| registered.setup(&self.data)) {
+            Ok(None) => self.queue.say(t("no browser was found", "браузер не найден")),
+            Ok(Some((dir, instructions))) => {
                 let link = browser::Link { connected: true, ..browser::Link::load(&self.data) };
                 link.save(&self.data);
                 send(&FromPlugin::Open { path: dir });
-                self.queue.say(t(
-                    "open the extensions page of the browser (chrome://extensions), switch on the developer mode, press “Load unpacked” and choose the folder just opened",
-                    "откройте в браузере страницу расширений (chrome://extensions), включите режим разработчика, нажмите «Загрузить распакованное расширение» и выберите открывшуюся папку",
-                ));
+                self.queue.say(instructions);
             }
             Err(e) => self.queue.say(e.to_string()),
         }
@@ -239,6 +239,11 @@ fn items_of(values: &Values) -> Vec<Item> {
             what: l.into(),
             kind: Kind::parse(text("kind")),
             dir: dir.clone(),
+            track: Some(text("track")).filter(|t| common::valid_track_code(t)).unwrap_or("").into(),
+            audio_format: Some(text("audio_format"))
+                .filter(|f| common::valid_audio_format(f))
+                .unwrap_or("")
+                .into(),
             playlist: text("playlist") == "1",
             ..Default::default()
         })
@@ -283,10 +288,19 @@ mod tests {
 
     #[test]
     fn answers_become_downloads() {
-        let values: Values = [("links", "https://a.example/1 nonsense\nmagnet:?xt=urn:btih:0"), ("kind", "audio"), ("dir", "x")]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .into();
+        let values: Values = [
+            ("links", "https://a.example/1 nonsense\nmagnet:?xt=urn:btih:0"),
+            ("kind", "audio"),
+            ("dir", "x"),
+            ("track", "ru"),
+            ("audio_format", "flac"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
         let items = items_of(&values);
-        assert_eq!((items.len(), items[0].kind, &items[0].dir), (2, Kind::Audio, &None));
+        assert_eq!(
+            (items.len(), items[0].kind, &items[0].dir, items[0].track.as_str(), items[0].audio_format.as_str()),
+            (2, Kind::Audio, &None, "ru", "flac")
+        );
     }
 }

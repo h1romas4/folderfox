@@ -265,37 +265,43 @@ pub fn command(program: &Path) -> Command {
 
 /// Ends a program with everything it started: yt-dlp and gallery-dl unpack
 /// themselves and work in a second process.
+/// The caller must not have reaped the child: its PID pins the group ID
+/// even if the group leader has exited while its helpers are still running.
 pub fn end(child: &mut std::process::Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    let id = child.id();
-    #[cfg(windows)]
-    let mut kill = {
-        let mut c = command(&system32("taskkill.exe"));
-        c.args(["/T", "/F", "/PID", &id.to_string()]);
-        c
-    };
     #[cfg(unix)]
-    let mut kill = {
-        let mut c = command(Path::new("/bin/kill"));
-        c.args(["-TERM", "--", &format!("-{id}")]);
-        c
-    };
-    use std::process::Stdio;
-    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    for _ in 0..20 {
+    {
+        unsafe extern "C" {
+            fn killpg(pgrp: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
+        if let Ok(group) = i32::try_from(child.id())
+            && group > 1
+        {
+            // SAFETY: command() created this group. Do not try_wait between
+            // signals: reaping the leader can allow its PID to be reused.
+            if unsafe { killpg(group, SIGTERM) } == 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            // SAFETY: the same unreaped child still owns the group ID.
+            unsafe { killpg(group, SIGKILL) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    #[cfg(unix)]
-    {
-        // The process group may still hold grandchildren that ignore TERM.
-        let mut kill = command(Path::new("/bin/kill"));
-        kill.args(["-KILL", "--", &format!("-{id}")]);
+        let mut kill = command(&system32("taskkill.exe"));
+        kill.args(["/T", "/F", "/PID", &child.id().to_string()]);
         let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        for _ in 0..20 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -310,6 +316,21 @@ pub fn system32(file: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_reaches_helpers_that_ignore_term() {
+        use std::io::{BufRead, BufReader};
+        let mut child = command(Path::new("/bin/sh"))
+            .args(["-c", "(trap '' TERM; echo ready; sleep 3; echo survived) & wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        end(&mut child);
+        assert!(lines.next().is_none());
+    }
 
     #[test]
     fn reads_checksum_lists() {

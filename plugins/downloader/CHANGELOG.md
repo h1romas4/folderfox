@@ -4,8 +4,14 @@ The plugin is released apart from FolderFox, by the tag `plugin-downloader-v<ver
 The section of a version becomes its release notes.
 Earlier versions came with FolderFox, see its CHANGELOG.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-28
 
+- **Audio tracks on video sites:** choose the language track in the menu of the button over a video or in the extension window, and keep it as the default for the next videos. The plugin settings and the "Download by link" dialog also accept a track code. Tracks are listed with yt-dlp for sites that offer several (YouTube multi-language audio and others).
+- **Live progress in the extension:** a small progress bar next to the button over a video and in the extension window shows whether the download is queued, how much is done, and when it is done, cancelled or failed.
+- **One video, not a playlist by accident:** a video opened from a playlist, or a video page with a playlist link, downloads that video (and not recommendations or the whole list). A pure playlist page takes the video playing there, and only the first item as a last resort, unless "The whole playlist" is switched on.
+- **Sound format is selectable:** MP3, M4A (AAC), Opus or FLAC in the plugin settings, the "Download by link" dialog, the extension window and the menu of the button over a video; the last choice is remembered. MP3 is the default; conversion needs ffmpeg, and without it the closest matching format is kept instead of converting.
+- **Smoother speed and progress:** the speed is smoothed and progress is sent less often, so the interface jumps less while the speed fluctuates.
+- **More reliable downloads:** query-only redirects resolve correctly, oversized tool output cannot forge progress or errors, cancelling stops helper processes, and the browser instructions match the browsers actually found.
 - **Replacing a download link restarts cleanly** instead of reusing partial bytes from the previous URL, preventing file corruption when two different files share the same length and ETag/Last-Modified.
 
 ## [0.4.3] - 2026-12-12

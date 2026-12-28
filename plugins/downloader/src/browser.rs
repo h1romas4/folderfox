@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::common::*;
 use crate::queue::{Item, Kind, takes};
-use crate::sites::Cookie;
+use crate::sites::{self, Cookie, Site};
 use crate::{tools, torrent};
 
 const NAME: &str = "io.github.kitsuneorg.folderfox";
@@ -45,6 +45,9 @@ const FILES: [(&str, &[u8]); 13] = [
 pub struct Link {
     pub host: PathBuf,
     pub cookies: bool,
+    /// Proxy of the plugin, for listing tracks of a page.
+    #[serde(default)]
+    pub proxy: String,
     /// The browsers are connected.
     pub connected: bool,
 }
@@ -64,7 +67,7 @@ impl Link {
 }
 
 /// Folder Chrome and Edge load the extension from.
-pub fn extension_dir(data: &Path) -> PathBuf {
+fn extension_dir(data: &Path) -> PathBuf {
     data.join("browser-extension")
 }
 
@@ -88,9 +91,8 @@ fn chrome_manifest() -> Vec<u8> {
     out
 }
 
-/// Writes the extension out, for Chrome and Edge and for Firefox; again
-/// after an update. Gives the folder of the first.
-pub fn unpack(data: &Path) -> std::io::Result<PathBuf> {
+/// Writes both variants of the extension, including after an update.
+pub fn unpack(data: &Path) -> std::io::Result<()> {
     let chrome = chrome_manifest();
     for (dir, firefox) in [(extension_dir(data), false), (firefox_dir(data), true)] {
         for (name, bytes) in FILES {
@@ -105,7 +107,7 @@ pub fn unpack(data: &Path) -> std::io::Result<PathBuf> {
             std::fs::write(path, bytes)?;
         }
     }
-    Ok(extension_dir(data))
+    Ok(())
 }
 
 fn manifest(program: &Path, firefox: bool) -> Vec<u8> {
@@ -146,17 +148,57 @@ fn places() -> Vec<(PathBuf, PathBuf, bool)> {
     out
 }
 
-/// Registers this program with the browsers found; how many there were.
+/// Browser families for which we actually registered a native host.
+#[derive(Default)]
+pub struct Registered {
+    chromium: bool,
+    firefox: bool,
+}
+
+impl Registered {
+    fn record(&mut self, firefox: bool) {
+        if firefox {
+            self.firefox = true;
+        } else {
+            self.chromium = true;
+        }
+    }
+
+    pub fn setup(&self, data: &Path) -> Option<(PathBuf, String)> {
+        let mut steps = Vec::new();
+        if self.chromium {
+            steps.push(t(
+                "Chrome: open chrome://extensions, enable developer mode and load the unpacked browser-extension folder.",
+                "Chrome: откройте chrome://extensions, включите режим разработчика и загрузите распакованное расширение из папки browser-extension.",
+            ));
+        }
+        if self.firefox {
+            steps.push(t(
+                "Firefox: open about:debugging#/runtime/this-firefox, click “Load Temporary Add-on” and select browser-extension-firefox/manifest.json.",
+                "Firefox: откройте about:debugging#/runtime/this-firefox, нажмите «Загрузить временное дополнение» и выберите browser-extension-firefox/manifest.json.",
+            ));
+        }
+        let dir = match (self.chromium, self.firefox) {
+            (false, false) => return None,
+            (true, false) => extension_dir(data),
+            (false, true) => firefox_dir(data),
+            (true, true) => data.to_path_buf(),
+        };
+        Some((dir, steps.join(" ")))
+    }
+}
+
+
 #[cfg(not(windows))]
-pub fn register(_data: &Path) -> std::io::Result<usize> {
+pub fn register(_data: &Path) -> std::io::Result<Registered> {
     let program = std::env::current_exe()?;
-    let mut count = 0;
+    let mut registered = Registered::default();
     for (_, dir, firefox) in places().into_iter().filter(|(home, ..)| home.is_dir()) {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(format!("{NAME}.json")), manifest(&program, firefox))?;
-        count += 1;
+        registered.record(firefox);
     }
-    Ok(count)
+    Ok(registered)
 }
 
 /// Takes back only what points to this program.
@@ -194,13 +236,13 @@ fn reg(args: &[&std::ffi::OsStr]) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn register(data: &Path) -> std::io::Result<usize> {
+pub fn register(data: &Path) -> std::io::Result<Registered> {
     let program = std::env::current_exe()?;
     let files = [data.join("chrome-host.json"), data.join("firefox-host.json")];
     for (file, firefox) in files.iter().zip([false, true]) {
         std::fs::write(file, manifest(&program, firefox))?;
     }
-    let mut count = 0;
+    let mut registered = Registered::default();
     for (key, always, firefox) in KEYS {
         if !always && reg(&["query".as_ref(), key.as_ref()]).is_none() {
             continue;
@@ -208,9 +250,11 @@ pub fn register(data: &Path) -> std::io::Result<usize> {
         let key = format!(r"{key}\NativeMessagingHosts\{NAME}");
         let file = files[firefox as usize].as_os_str();
         let args = ["add".as_ref(), key.as_ref(), "/ve".as_ref(), "/t".as_ref(), "REG_SZ".as_ref(), "/d".as_ref(), file, "/f".as_ref()];
-        count += reg(&args).is_some() as usize;
+        if reg(&args).is_some() {
+            registered.record(firefox);
+        }
     }
-    Ok(count)
+    Ok(registered)
 }
 
 #[cfg(windows)]
@@ -240,6 +284,8 @@ struct Message {
     #[serde(rename = "type")]
     what: String,
     links: Vec<Sent>,
+    url: String,
+    cookies: Vec<Cookie>,
 }
 
 /// A link as the extension sends it and as it lies in the inbox.
@@ -254,6 +300,10 @@ struct Sent {
     /// The list of the pieces of the video on that page.
     stream: String,
     quality: String,
+    /// Audio track language; empty = as the plugin settings say.
+    track: String,
+    /// Sound format; empty = as the plugin settings say.
+    audio_format: String,
     cookies: Vec<Cookie>,
 }
 
@@ -274,29 +324,106 @@ pub fn serve(data: &Path, caller: &[String]) {
     }
     // After an update of the plugin the browser gets the new extension from
     // here: the extension sees the version and reloads itself.
-    if Link::load(data).connected {
+    let msg: Result<Message, String> = serde_json::from_slice(&text).map_err(|e| e.to_string());
+    if msg.as_ref().is_ok_and(|m| matches!(m.what.as_str(), "hello" | "add")) && Link::load(data).connected {
         let _ = unpack(data);
     }
     let version = env!("CARGO_PKG_VERSION");
-    let answer = match take(data, &text) {
-        Ok(()) => json!({ "ok": true, "version": version }),
-        Err(e) => json!({ "ok": false, "error": e, "version": version }),
+    let answer = match msg.and_then(|msg| handle(data, msg)) {
+        Ok(mut value) => {
+            if let Some(o) = value.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+            }
+            value
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
     };
+    let mut answer = answer;
+    if let Some(o) = answer.as_object_mut() {
+        o.insert("version".into(), json!(version));
+    }
     let answer = answer.to_string();
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&(answer.len() as u32).to_ne_bytes());
     let _ = out.write_all(answer.as_bytes()).and_then(|_| out.flush());
 }
 
+fn handle(data: &Path, msg: Message) -> Result<serde_json::Value, String> {
+    match msg.what.as_str() {
+        // Asks only for the version.
+        "hello" => Ok(json!({})),
+        "add" => {
+            add_links(data, msg)?;
+            Ok(json!({}))
+        }
+        "status" => Ok(read_status(data)),
+        "tracks" => probe_tracks(data, &msg),
+        _ => Err("unknown message".into()),
+    }
+}
+
+#[cfg(test)]
 fn take(data: &Path, text: &[u8]) -> Result<(), String> {
     let msg: Message = serde_json::from_slice(text).map_err(|e| e.to_string())?;
-    // Asks only for the version.
-    if msg.what == "hello" {
-        return Ok(());
+    handle(data, msg).map(|_| ())
+}
+
+fn read_status(data: &Path) -> serde_json::Value {
+    let path = data.join("status.json");
+    std::fs::metadata(&path)
+        .ok()
+        .filter(|m| m.len() <= 1 << 20)
+        .and_then(|_| std::fs::read(&path).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|v| v.get("jobs").is_some_and(|j| j.is_array()))
+        .unwrap_or_else(|| json!({ "jobs": [] }))
+}
+
+fn probe_tracks(data: &Path, msg: &Message) -> Result<serde_json::Value, String> {
+    let url = msg.url.trim();
+    if !is_link(url) {
+        return Err("not a link".into());
     }
-    if msg.what != "add" {
-        return Err("unknown message".into());
+    if !(sites::site_of(url) == Some(Site::Video) || sites::is_stream(url)) {
+        return Ok(json!({ "tracks": [] }));
     }
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let managed = data.join("tools").join(format!("yt-dlp{suffix}"));
+    let Some(program) = managed.is_file().then_some(managed).or_else(|| tools::in_path("yt-dlp")) else {
+        return Ok(json!({ "tracks": [], "missing": "yt-dlp" }));
+    };
+    let link = Link::load(data);
+    let cookies: Vec<Cookie> =
+        if link.cookies { msg.cookies.iter().cloned().filter(|c| c.is_clean()).collect() } else { Vec::new() };
+    let scripts = if sites::needs_scripts(url) {
+        let deno = data.join("tools").join(format!("deno{suffix}"));
+        deno.is_file().then_some(deno).or_else(|| tools::in_path("deno")).map(|p| ("deno", p))
+    } else {
+        None
+    };
+    let task = sites::Task {
+        url,
+        stream: sites::is_stream(url),
+        name: "",
+        dir: data,
+        quality: "best",
+        track: "",
+        audio_format: "mp3",
+        playlist: false,
+        cookies: &cookies,
+        agent: "",
+        referer: "",
+        proxy: &link.proxy,
+        rate: 0,
+        data,
+        ffmpeg: None,
+        scripts,
+    };
+    let tracks = sites::tracks(&program, &task)?;
+    Ok(json!({ "tracks": tracks }))
+}
+
+fn add_links(data: &Path, msg: Message) -> Result<(), String> {
     let link = Link::load(data);
     let mut links: Vec<Sent> = msg.links.into_iter().take(MAX_LINKS).filter(|l| is_link(&l.url)).collect();
     if links.is_empty() {
@@ -364,6 +491,8 @@ pub fn inbox(data: &Path, cookies: bool) -> Vec<Item> {
             name: clean(l.name),
             stream: clean(l.stream).split_whitespace().next().filter(|s| is_stream_link(s)).unwrap_or("").into(),
             quality: Some(l.quality).filter(|q| q == "audio" || q.parse::<u16>().is_ok()).unwrap_or_default(),
+            track: Some(l.track).filter(|t| valid_track_code(t)).unwrap_or_default(),
+            audio_format: Some(l.audio_format).filter(|f| valid_audio_format(f)).unwrap_or_default(),
             cookies: if cookies { l.cookies } else { Vec::new() },
             what: l.url,
             ..Default::default()
@@ -409,16 +538,17 @@ mod tests {
     fn links_pass_through_the_inbox() {
         let dir = scratch("inbox");
         let text = br#"{"type":"add","links":[
-            {"url":"https://a.example/x.zip","kind":"file","name":"x.zip","referer":"https://a.example/",
+            {"url":"https://a.example/x.zip","kind":"file","name":"x.zip","referer":"https://a.example/","track":"ru","audio_format":"flac",
              "cookies":[{"domain":"a.example","hostOnly":true,"path":"/","name":"n","value":"v"}]},
             {"url":"file:///etc/passwd"},
-            {"url":"https://a.example/watch","kind":"video","stream":"file:///x.m3u8","quality":"--exec"}]}"#;
+            {"url":"https://a.example/watch","kind":"video","stream":"file:///x.m3u8","quality":"--exec","track":"--bad"}]}"#;
         // FolderFox is not there, but the link is kept for its next start.
         assert!(take(&dir, text).is_err());
         assert!(std::fs::read_dir(dir.join("inbox")).unwrap().count() == 1);
         let items = inbox(&dir, true);
         assert_eq!((items.len(), items[0].kind, items[0].name.as_str()), (2, Kind::File, "x.zip"));
-        assert!(items[1].stream.is_empty() && items[1].quality.is_empty());
+        assert!(items[1].stream.is_empty() && items[1].quality.is_empty() && items[1].track.is_empty());
+        assert_eq!((items[0].track.as_str(), items[0].audio_format.as_str()), ("ru", "flac"));
         // Cookies were not allowed when the link came.
         assert!(items[0].cookies.is_empty());
         assert!(inbox(&dir, true).is_empty());
@@ -432,9 +562,50 @@ mod tests {
     }
 
     #[test]
+    fn status_and_tracks_are_answered() {
+        let dir = scratch("status");
+        let empty: Message = serde_json::from_str(r#"{"type":"status"}"#).unwrap();
+        let value = handle(&dir, empty).unwrap();
+        assert_eq!(value["jobs"].as_array().unwrap().len(), 0);
+        std::fs::write(
+            dir.join("status.json"),
+            br#"{"jobs":[{"what":"https://a.example/x","phase":"running","done":1,"total":4}]}"#,
+        )
+        .unwrap();
+        let some: Message = serde_json::from_str(r#"{"type":"status"}"#).unwrap();
+        let value = handle(&dir, some).unwrap();
+        assert_eq!(value["jobs"][0]["phase"], "running");
+        let not_video: Message = serde_json::from_str(r#"{"type":"tracks","url":"https://example.org/page"}"#).unwrap();
+        assert_eq!(handle(&dir, not_video).unwrap()["tracks"].as_array().unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_matches_registered_browsers() {
+        let data = Path::new("data");
+        let mut registered = Registered::default();
+        assert!(registered.setup(data).is_none());
+        registered.record(true);
+        let (dir, text) = registered.setup(data).unwrap();
+        assert_eq!(dir, firefox_dir(data));
+        assert!(text.contains("about:debugging") && text.contains("browser-extension-firefox/manifest.json"));
+        assert!(!text.contains("chrome://"));
+        registered.record(false);
+        let (dir, text) = registered.setup(data).unwrap();
+        assert_eq!(dir, data);
+        assert!(text.contains("chrome://extensions") && text.contains("about:debugging"));
+        let mut chromium = Registered::default();
+        chromium.record(false);
+        let (dir, text) = chromium.setup(data).unwrap();
+        assert_eq!(dir, extension_dir(data));
+        assert!(text.contains("chrome://extensions") && !text.contains("about:debugging"));
+    }
+
+    #[test]
     fn the_extension_is_written_out() {
         let dir = scratch("unpack");
-        let out = unpack(&dir).unwrap();
+        unpack(&dir).unwrap();
+        let out = extension_dir(&dir);
         std::fs::write(out.join("popup.js"), b"old").unwrap();
         unpack(&dir).unwrap();
         assert_eq!(std::fs::read(out.join("popup.js")).unwrap(), FILES[3].1);

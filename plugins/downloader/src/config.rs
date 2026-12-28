@@ -16,6 +16,10 @@ pub struct Config {
     pub parallel: usize,
     pub connections: usize,
     pub quality: String,
+    /// Default audio track language code; empty = as the site chooses.
+    pub track: String,
+    /// Sound format when only the sound is downloaded.
+    pub audio_format: String,
     /// Bytes per second, 0 = any.
     pub rate: u64,
     pub seed: bool,
@@ -43,6 +47,8 @@ impl Config {
             parallel: number("parallel", 10, 3),
             connections: number("connections", 16, 8),
             quality: text("quality").to_string(),
+            track: Some(text("track")).filter(|t| valid_track_code(t)).unwrap_or("").to_string(),
+            audio_format: Some(text("audio_format")).filter(|f| valid_audio_format(f)).unwrap_or("mp3").to_string(),
             rate: (megabytes.clamp(0., 100_000.) * 1024. * 1024.) as u64,
             seed: text("seed") == "1",
             proxy: text("proxy").to_string(),
@@ -96,11 +102,18 @@ mod tests {
             ("connections", "many"),
             ("sort", "1"),
             ("folder", "not/absolute"),
+            ("track", "ru"),
+            ("audio_format", "flac"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .into();
         let c = Config::new(&values, &home);
-        assert_eq!((c.rate, c.parallel, c.connections), (1_572_864, 10, 8));
+        assert_eq!(
+            (c.rate, c.parallel, c.connections, c.track.as_str(), c.audio_format.as_str()),
+            (1_572_864, 10, 8, "ru", "flac")
+        );
+        let bad: Values = [("audio_format", "webm")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        assert_eq!(Config::new(&bad, &home).audio_format, "mp3");
         assert_eq!(c.rules.len(), 2);
         assert_eq!(c.folder("https://i.example.com/1.png", Some("Pictures")), home.join("art"));
         assert_eq!(c.folder("https://b.example/1.png", None), home.join("/b"));

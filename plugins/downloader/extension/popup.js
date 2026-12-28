@@ -23,10 +23,146 @@ for (const button of document.querySelectorAll("[data-kind]")) {
       $("status").textContent = text("noPage");
       return;
     }
-    const reply = await api.runtime.sendMessage({ type: "page", url: tab.url, kind: button.dataset.kind });
+    const reply = await api.runtime.sendMessage({ type: "page", url: tab.url, kind: button.dataset.kind, tab: tab.id });
     $("status").textContent = text(reply?.ok ? "sent" : "noHost");
+    if (reply?.ok) pollStatus(true);
   });
 }
+
+// ---- Audio tracks and live progress ----
+
+const cleanTrack = (t) => (/^[A-Za-z0-9_-]{1,32}$/.test(t ?? "") ? t : "");
+const cleanFormat = (f) => (["mp3", "m4a", "opus", "flac"].includes(f) ? f : "");
+const trackSelect = $("track");
+const formatSelect = $("audioFormat");
+
+api.storage.local.get({ audioFormat: "" }).then(({ audioFormat }) => {
+  formatSelect.value = cleanFormat(audioFormat);
+});
+formatSelect.addEventListener("change", () => api.storage.local.set({ audioFormat: cleanFormat(formatSelect.value) }));
+
+async function loadTrackChoices() {
+  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+  if (!/^https?:/i.test(tab?.url ?? "")) return;
+  let reply = null;
+  try {
+    reply = await api.runtime.sendMessage({ type: "tracks", url: tab.url, tab: tab.id });
+  } catch {
+    return;
+  }
+  const tracks = Array.isArray(reply?.tracks) ? reply.tracks : [];
+  const { track: saved } = await api.storage.local.get({ track: "" });
+  const chosen = cleanTrack(saved);
+  if (tracks.length <= 1 && !chosen) {
+    $("trackRow").hidden = true;
+    return;
+  }
+  trackSelect.replaceChildren();
+  const add = (value, label) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    trackSelect.append(option);
+  };
+  add("", text("qualityBest"));
+  for (const t of tracks) add(t.id, t.name || t.id);
+  if (chosen && !tracks.some((t) => t.id === chosen)) add(chosen, chosen);
+  trackSelect.value = chosen;
+  $("trackRow").hidden = false;
+}
+
+trackSelect.addEventListener("change", () => api.storage.local.set({ track: cleanTrack(trackSelect.value) }));
+api.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.track) trackSelect.value = cleanTrack(changes.track.newValue);
+  if (area === "local" && changes.audioFormat) formatSelect.value = cleanFormat(changes.audioFormat.newValue);
+});
+loadTrackChoices();
+
+let pollTimer = null;
+let statusBusy = false;
+let sawActive = false;
+let finishTimer = null;
+let activeIds = new Set();
+
+function shareOf(jobs) {
+  let done = 0;
+  let total = 0;
+  for (const j of jobs) {
+    if (Number(j.total) > 0) {
+      done += Number(j.done) || 0;
+      total += Number(j.total) || 0;
+    }
+  }
+  return total > 0 ? Math.min(1, done / total) : null;
+}
+
+function showProgress(line, share, indeterminate = false) {
+  $("progress").hidden = false;
+  $("progressText").textContent = line;
+  $("progressText").title = line;
+  $("progress").querySelector(".meter").classList.toggle("indet", indeterminate);
+  $("progressFill").style.width = indeterminate ? "" : `${Math.round((share ?? 0) * 100)}%`;
+}
+
+function hideProgress() {
+  $("progress").hidden = true;
+}
+
+async function pollStatus(soon = false) {
+  if (statusBusy) return;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  statusBusy = true;
+  let reply = null;
+  try {
+    reply = await api.runtime.sendMessage({ type: "status" });
+  } catch {
+    reply = null;
+  }
+  statusBusy = false;
+  const now = Date.now() / 1000;
+  const active = (reply?.jobs || []).filter(
+    (j) => ["queued", "paused"].includes(j.phase) || (j.phase === "running" && now - (Number(j.updated) || 0) < 600),
+  );
+  if (active.length) {
+    sawActive = true;
+    activeIds = new Set(active.map((j) => j.id));
+    if (finishTimer) {
+      clearTimeout(finishTimer);
+      finishTimer = null;
+    }
+    const share = shareOf(active);
+    const pct = share == null ? null : Math.round(share * 100);
+    let line;
+    if (active.length === 1) {
+      const j = active[0];
+      const state = j.phase === "paused" ? text("paused") : text("downloading");
+      line = `${state}${pct == null ? "" : ` · ${pct}%`}${j.title ? ` · ${j.title}` : ""}`;
+    } else {
+      line = api.i18n.getMessage("progressMany", [String(active.length), String(pct ?? 0)]);
+    }
+    showProgress(line, share, share == null);
+    pollTimer = setTimeout(() => pollStatus(), 700);
+  } else if (sawActive) {
+    sawActive = false;
+    const ended = (reply?.jobs || []).find((j) => activeIds.has(j.id));
+    const ok = !ended || ended.phase === "done";
+    const key = ended?.phase === "failed" ? "buttonFailed" : ended?.phase === "cancelled" ? "buttonCancelled" : "buttonDone";
+    activeIds.clear();
+    showProgress(text(key), ok ? 1 : 0);
+    finishTimer = setTimeout(() => {
+      finishTimer = null;
+      hideProgress();
+    }, 1600);
+    pollTimer = setTimeout(() => pollStatus(), 2000);
+  } else {
+    hideProgress();
+    pollTimer = setTimeout(() => pollStatus(), soon ? 700 : 1500);
+  }
+}
+pollStatus(true);
 
 // What each option needs from the browser, asked for when it is switched on.
 const NEEDS = {
@@ -163,5 +299,6 @@ async function showFiles(on) {
     });
     const sent = await api.runtime.sendMessage({ type: "links", links });
     $("status").textContent = text(sent?.ok ? "sent" : "noHost");
+    if (sent?.ok) pollStatus(true);
   };
 }

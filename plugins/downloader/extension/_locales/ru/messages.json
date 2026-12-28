@@ -77,6 +77,39 @@
   "buttonFailed": {
     "message": "Не вышло"
   },
+  "buttonDone": {
+    "message": "Готово"
+  },
+  "buttonPaused": {
+    "message": "Пауза"
+  },
+  "buttonQueued": {
+    "message": "В очереди"
+  },
+  "buttonDownloading": {
+    "message": "Скачивается"
+  },
+  "buttonCancelled": {
+    "message": "Отменено"
+  },
+  "downloading": {
+    "message": "Скачивается"
+  },
+  "paused": {
+    "message": "Пауза"
+  },
+  "progressMany": {
+    "message": "Загрузок: $1 · $2%"
+  },
+  "track": {
+    "message": "Звуковая дорожка"
+  },
+  "trackHint": {
+    "message": "Запоминается для следующих видео. Пусто — как в настройках плагина."
+  },
+  "audioFormat": {
+    "message": "Формат звука"
+  },
   "nothing": {
     "message": "На странице пока ничего не нашлось. Запустите видео или перезагрузите страницу."
   },

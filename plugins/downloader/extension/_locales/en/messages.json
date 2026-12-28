@@ -77,6 +77,39 @@
   "buttonFailed": {
     "message": "Failed"
   },
+  "buttonDone": {
+    "message": "Done"
+  },
+  "buttonPaused": {
+    "message": "Paused"
+  },
+  "buttonQueued": {
+    "message": "Queued"
+  },
+  "buttonDownloading": {
+    "message": "Downloading"
+  },
+  "buttonCancelled": {
+    "message": "Cancelled"
+  },
+  "downloading": {
+    "message": "Downloading"
+  },
+  "paused": {
+    "message": "Paused"
+  },
+  "progressMany": {
+    "message": "Downloads: $1 · $2%"
+  },
+  "track": {
+    "message": "Audio track"
+  },
+  "trackHint": {
+    "message": "Stored for the next videos. Empty — as in the plugin settings."
+  },
+  "audioFormat": {
+    "message": "Sound format"
+  },
   "nothing": {
     "message": "Nothing found on the page yet. Start the video or reload the page."
   },

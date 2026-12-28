@@ -154,6 +154,45 @@ pub fn speed_note(speed: f64, left: u64) -> String {
     out
 }
 
+/// Smoothed bytes per second out of the bytes got so far.
+pub struct Speed {
+    at: Instant,
+    done: u64,
+    rate: f64,
+}
+
+impl Speed {
+    pub fn new(done: u64) -> Self {
+        Self { at: Instant::now(), done, rate: 0. }
+    }
+
+    pub fn update(&mut self, done: u64) -> f64 {
+        if done < self.done {
+            *self = Self::new(done);
+            return 0.;
+        }
+        let secs = self.at.elapsed().as_secs_f64();
+        if secs >= 0.4 {
+            let now = done.saturating_sub(self.done) as f64 / secs;
+            self.rate = if self.rate == 0. { now } else { self.rate * 0.7 + now * 0.3 };
+            (self.at, self.done) = (Instant::now(), done);
+        }
+        self.rate
+    }
+}
+
+/// A language or audio-track code safe to put into a yt-dlp format filter.
+pub fn valid_track_code(code: &str) -> bool {
+    code.len() <= 32
+        && code.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// An audio format yt-dlp can convert to.
+pub fn valid_audio_format(format: &str) -> bool {
+    matches!(format, "mp3" | "m4a" | "opus" | "flac")
+}
+
 const BAD_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
     "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",

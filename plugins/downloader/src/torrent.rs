@@ -132,7 +132,11 @@ fn link(program: &Path, data: &Path, proxy: &str) -> Result<Link, Stop> {
         if link.call("getVersion", Vec::new()).is_ok() {
             break true;
         }
-        if Instant::now() > until || !matches!(child.try_wait(), Ok(None)) {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = std::fs::remove_file(&conf);
+            return failed(t("aria2 did not start", "aria2 не запустился"));
+        }
+        if Instant::now() > until {
             break false;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -205,6 +209,7 @@ pub fn run(program: &Path, data: &Path, task: &Task, ctl: &Ctl, report: Report) 
     };
     let mut gid = added.map_err(Stop::Failed)?.as_str().unwrap_or("").to_string();
     let (mut lost, mut sharing) = (0, false);
+    let mut speed = Speed::new(0);
     loop {
         if let Err(stop) = ctl.sleep(Duration::from_millis(700)) {
             let s = link.call("tellStatus", vec![json!(gid)]).unwrap_or_default();
@@ -275,17 +280,19 @@ pub fn run(program: &Path, data: &Path, task: &Task, ctl: &Ctl, report: Report) 
             }
             return Ok(());
         }
+        let raw = num(&s, "downloadSpeed") as f64;
+        let smooth = if meta || sharing { raw } else { speed.update(done) };
         let note = if sharing {
             format!("{} · {}/{}", t("sharing", "раздаю"), size(num(&s, "uploadSpeed")), t("s", "с"))
         } else if meta {
             t("looking for the torrent", "ищу торрент").to_string()
         } else {
             let peers = num(&s, "connections");
-            let speed = speed_note(num(&s, "downloadSpeed") as f64, total - done);
+            let speed = speed_note(smooth, total - done);
             [speed, format!("{}: {peers}", t("peers", "пиров"))].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
         };
         let (done, total) = if meta { (0, 0) } else { (done, total) };
-        let rate = num(&s, "downloadSpeed");
+        let rate = smooth as u64;
         let file = if meta { None } else { stream_video(&s, task.dir) };
         let streamable = file.is_some();
         report(Progress { title, done, total, note, sharing, rate, file, streamable, ..Default::default() });

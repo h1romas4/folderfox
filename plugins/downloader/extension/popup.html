@@ -11,6 +11,14 @@
     background: color-mix(in srgb, CanvasText 5%, Canvas); color: CanvasText; font: inherit; cursor: pointer; }
   button:hover { background: color-mix(in srgb, CanvasText 11%, Canvas); }
   #status { min-height: 1.4em; margin: 8px 0 0; }
+  #progress { margin: 8px 0 0; }
+  #progressText { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; }
+  #progress .meter { height: 4px; margin-top: 4px; overflow: hidden; border-radius: 999px; background: color-mix(in srgb, CanvasText 15%, Canvas); }
+  #progress .meter i { display: block; width: 0; height: 100%; border-radius: 999px; background: AccentColor; transition: width .25s ease; }
+  #progress .meter.indet i { width: 35%; animation: slide 1s linear infinite; }
+  @keyframes slide { from { transform: translateX(-120%); } to { transform: translateX(320%); } }
+  #trackRow { margin: 8px 0 0; }
+  #track, #audioFormat { max-width: 190px; font: inherit; font-size: 12px; vertical-align: middle; }
   label { display: flex; gap: 8px; margin-top: 10px; align-items: flex-start; }
   input[type=checkbox] { margin: 3px 0 0; }
   .hint { margin: 2px 0 0 22px; font-size: 12px; opacity: .72; }
@@ -40,12 +48,24 @@
   <button data-kind="account" data-text="account"></button>
   <button data-kind="everything" data-text="everything"></button>
 </div>
+<p class="hint" id="audioFormatRow"><span data-text="audioFormat"></span> <select id="audioFormat">
+  <option value="" data-text="qualityBest"></option>
+  <option value="mp3">MP3</option>
+  <option value="m4a">M4A (AAC)</option>
+  <option value="opus">Opus</option>
+  <option value="flac">FLAC</option>
+</select></p>
+<div id="trackRow" hidden>
+  <p class="hint"><span data-text="track"></span> <select id="track"></select></p>
+  <p class="hint" data-text="trackHint"></p>
+</div>
 <div id="files" hidden>
   <ul id="found"></ul>
   <button id="take" hidden></button>
   <p class="hint" id="nothing" data-text="nothing" hidden></p>
 </div>
 <p id="status" role="status"></p>
+<div id="progress" hidden><div id="progressText"></div><div class="meter"><i id="progressFill"></i></div></div>
 <hr>
 <label><input type="checkbox" id="intercept"><span data-text="intercept"></span></label>
 <p class="hint"><span data-text="interceptHint"></span> <input type="number" id="megabytes" min="0" max="100000"></p>

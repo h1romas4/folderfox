@@ -1,7 +1,7 @@
 {
   "api": 1,
   "id": "downloader",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "name": { "en": "Downloader", "ru": "Загрузчик" },
   "about": {
     "en": "Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.",
@@ -41,6 +41,25 @@
           "id": "playlist", "type": "toggle",
           "title": { "en": "The whole playlist", "ru": "Весь плейлист" },
           "hint": { "en": "When the link is a video out of a playlist.", "ru": "Если ссылка ведёт на видео из плейлиста." }
+        },
+        {
+          "id": "track", "type": "text",
+          "title": { "en": "Audio track", "ru": "Звуковая дорожка" },
+          "hint": {
+            "en": "Language code, e.g. ru or en-US. Empty — as the site chooses.",
+            "ru": "Код языка, например ru или en-US. Пусто — как выберет сайт."
+          }
+        },
+        {
+          "id": "audio_format", "type": "choice", "default": "default",
+          "title": { "en": "Sound format", "ru": "Формат звука" },
+          "options": [
+            { "id": "default", "title": { "en": "As in the plugin settings", "ru": "Как в настройках плагина" } },
+            { "id": "mp3", "title": { "en": "MP3", "ru": "MP3" } },
+            { "id": "m4a", "title": { "en": "M4A (AAC)", "ru": "M4A (AAC)" } },
+            { "id": "opus", "title": { "en": "Opus", "ru": "Opus" } },
+            { "id": "flac", "title": { "en": "FLAC", "ru": "FLAC" } }
+          ]
         },
         {
           "id": "dir", "type": "folder",
@@ -105,6 +124,28 @@
         { "id": "1080", "title": { "en": "Up to 1080p", "ru": "До 1080p" } },
         { "id": "720", "title": { "en": "Up to 720p", "ru": "До 720p" } },
         { "id": "audio", "title": { "en": "Only the sound", "ru": "Только звук" } }
+      ]
+    },
+    {
+      "id": "track", "type": "text",
+      "title": { "en": "Default audio track", "ru": "Звуковая дорожка по умолчанию" },
+      "hint": {
+        "en": "Language code, e.g. ru or en-US. Empty — the original or default track of the site. The extension has its own choice for the button over videos.",
+        "ru": "Код языка, например ru или en-US. Пусто — оригинальная или основная дорожка сайта. В расширении для кнопки над видео выбор свой."
+      }
+    },
+    {
+      "id": "audio_format", "type": "choice", "default": "mp3",
+      "title": { "en": "Sound format", "ru": "Формат звука" },
+      "hint": {
+        "en": "When “Only the sound” is chosen. MP3, M4A, Opus and FLAC need ffmpeg to convert; the extension has its own choice.",
+        "ru": "Когда выбран «Только звук». Для MP3, M4A, Opus и FLAC нужно преобразование через ffmpeg; в расширении выбор свой."
+      },
+      "options": [
+        { "id": "mp3", "title": { "en": "MP3", "ru": "MP3" } },
+        { "id": "m4a", "title": { "en": "M4A (AAC)", "ru": "M4A (AAC)" } },
+        { "id": "opus", "title": { "en": "Opus", "ru": "Opus" } },
+        { "id": "flac", "title": { "en": "FLAC", "ru": "FLAC" } }
       ]
     },
     {

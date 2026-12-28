@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use folderfox_plugin::{FromPlugin, Job, Phase, RESUME_FILE};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,10 @@ pub struct Item {
     pub stream: String,
     /// Height or "audio", instead of the option.
     pub quality: String,
+    /// Audio track language, e.g. "ru"; empty = the option or the site's choice.
+    pub track: String,
+    /// Sound format when only the sound is downloaded; empty = the option.
+    pub audio_format: String,
     /// SHA-256 the file must have.
     pub sum: String,
     /// The file is here, only its sum is not checked yet.
@@ -116,6 +120,32 @@ struct State {
     leaving: bool,
 }
 
+/// A download as the browser extension sees it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusJob {
+    pub id: String,
+    pub what: String,
+    pub title: String,
+    pub phase: Phase,
+    pub done: u64,
+    pub total: u64,
+    pub rate: u64,
+    pub note: String,
+    pub error: String,
+    /// Seconds since 1970, as the file was written.
+    pub updated: u64,
+}
+
+#[derive(Default)]
+struct StatusState {
+    jobs: Vec<StatusJob>,
+    written: Option<Instant>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 pub struct Queue {
     data: PathBuf,
     ffmpeg: Option<PathBuf>,
@@ -123,6 +153,7 @@ pub struct Queue {
     limit: Arc<Limit>,
     hosts: http::Hosts,
     state: Mutex<State>,
+    status: Mutex<StatusState>,
     /// Messages of FolderFox taken so far.
     pub seen: AtomicU64,
     out: Box<dyn Fn(FromPlugin) + Send + Sync>,
@@ -139,7 +170,7 @@ impl Queue {
         limit.rate.store(config.rate, Ordering::Relaxed);
         let (config, state, seen) = (Mutex::new(config), Mutex::default(), AtomicU64::new(0));
         let hosts = http::Hosts::load(data.join("hosts.json"));
-        Arc::new(Self { data, ffmpeg, config, limit, hosts, state, seen, out: Box::new(out) })
+        Arc::new(Self { data, ffmpeg, config, limit, hosts, state, status: Mutex::default(), seen, out: Box::new(out) })
     }
 
     pub fn say(&self, text: impl Into<String>) {
@@ -236,6 +267,44 @@ impl Queue {
                 again,
             },
         });
+        self.publish_status(StatusJob {
+            id: item.id.clone(),
+            what: item.what.clone(),
+            title: item.title.clone(),
+            phase,
+            done: item.done,
+            total: item.total,
+            rate: entry.last.rate,
+            note: note.chars().take(200).collect(),
+            error: error.chars().take(300).collect(),
+            updated: now_secs(),
+        }, !matches!(phase, Phase::Running));
+    }
+
+    /// Writes the small state file the browser extension polls.
+    fn publish_status(&self, job: StatusJob, force: bool) {
+        let mut state = lock(&self.status);
+        let same = |j: &StatusJob| (!job.id.is_empty() && j.id == job.id) || j.what == job.what;
+        if let Some(old) = state.jobs.iter_mut().find(|j| same(j)) {
+            *old = job;
+        } else {
+            state.jobs.push(job);
+        }
+        let active = |p: Phase| !p.is_over();
+        let now = now_secs();
+        state.jobs.retain(|j| active(j.phase) || now.saturating_sub(j.updated) <= 600);
+        while state.jobs.len() > 32 {
+            let Some(ix) = state.jobs.iter().position(|j| !active(j.phase)) else { break };
+            state.jobs.remove(ix);
+        }
+        if !force && state.written.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            return;
+        }
+        state.written = Some(Instant::now());
+        let data = serde_json::json!({ "updated": now, "jobs": &state.jobs });
+        if let Ok(json) = serde_json::to_vec(&data) {
+            let _ = write_private(&self.data.join("status.json"), &json);
+        }
     }
 
     /// Does a job that is over once more, with another link when there is one.
@@ -402,6 +471,8 @@ impl Queue {
         while Instant::now() < until && lock(&self.state).entries.iter().any(|e| e.ctl.is_some()) {
             std::thread::sleep(Duration::from_millis(30));
         }
+        // Nothing runs now: do not leave a stale progress for the browser.
+        let _ = std::fs::remove_file(self.data.join("status.json"));
         torrent::quit();
     }
 
@@ -412,7 +483,7 @@ impl Queue {
     fn progress(self: &Arc<Self>, id: &str, p: Progress, last: &Mutex<Option<Instant>>) {
         {
             let mut last = lock(last);
-            if p.title.is_empty() && last.is_some_and(|l| l.elapsed() < Duration::from_millis(250)) {
+            if p.title.is_empty() && last.is_some_and(|l| l.elapsed() < Duration::from_millis(400)) {
                 return;
             }
             *last = Some(Instant::now());
@@ -624,6 +695,20 @@ impl Run<'_> {
         }
     }
 
+    fn track(&self) -> &str {
+        if self.item.track.is_empty() { &self.config.track } else { &self.item.track }
+    }
+
+    fn audio_format(&self) -> &str {
+        if valid_audio_format(&self.item.audio_format) {
+            &self.item.audio_format
+        } else if valid_audio_format(&self.config.audio_format) {
+            &self.config.audio_format
+        } else {
+            "mp3"
+        }
+    }
+
     fn site_task<'b>(&'b self, (url, stream): (&'b str, bool), dir: &'b Path, scripts: Option<(&'b str, PathBuf)>) -> sites::Task<'b> {
         sites::Task {
             url,
@@ -631,6 +716,8 @@ impl Run<'_> {
             name: if stream { &self.item.name } else { "" },
             dir,
             quality: self.quality(),
+            track: self.track(),
+            audio_format: self.audio_format(),
             playlist: self.item.playlist,
             cookies: &self.item.cookies,
             agent: &self.item.agent,
@@ -776,6 +863,32 @@ mod tests {
         assert_eq!(std::fs::read(b.dir.join("out/a.zip")).unwrap(), b"ok");
         assert!(!b.dir.join(RESUME_FILE).exists() && !b.dir.join("queue.json").exists());
         std::fs::remove_dir_all(b.dir).unwrap();
+    }
+
+    #[test]
+    fn status_file_follows_a_job_to_the_end() {
+        let b = bench("status", 1);
+        let url = format!("{}/a.zip", serve(Duration::from_millis(150)));
+        b.queue.add(vec![link(url.clone())]);
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut done = None;
+        while Instant::now() < until {
+            let value: serde_json::Value = std::fs::read(b.dir.join("status.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            if let Some(job) = value["jobs"].as_array().and_then(|a| a.iter().find(|j| j["what"] == url.as_str())) {
+                if job["phase"] == "done" {
+                    done = Some(job.clone());
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let job = done.expect("finished job in status.json");
+        assert_eq!(job["done"], job["total"]);
+        assert_eq!(job["title"], "a.zip");
+        let _ = std::fs::remove_dir_all(&b.dir);
     }
 
     #[test]
