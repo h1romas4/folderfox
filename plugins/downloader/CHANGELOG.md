@@ -4,6 +4,10 @@ The plugin is released apart from FolderFox, by the tag `plugin-downloader-v<ver
 The section of a version becomes its release notes.
 Earlier versions came with FolderFox, see its CHANGELOG.
 
+## [0.5.1] - 2026-12-28
+
+- **Cover art in music files:** when only the sound is downloaded with ffmpeg, the thumbnail of the site (for example the YouTube cover) is embedded into MP3, M4A, Opus and FLAC files as the front cover.
+
 ## [0.5.0] - 2026-12-28
 
 - **Audio tracks on video sites:** choose the language track in the menu of the button over a video or in the extension window, and keep it as the default for the next videos. The plugin settings and the "Download by link" dialog also accept a track code. Tracks are listed with yt-dlp for sites that offer several (YouTube multi-language audio and others).

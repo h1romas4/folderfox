@@ -296,6 +296,10 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
             sound_format,
             "--audio-quality",
             "0",
+            // Cover art from the site (YouTube thumbnails and the like).
+            "--embed-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
         ]),
         // Without ffmpeg nothing can be converted: prefer the closest container.
         ("audio", None) => add(&["--format", &format!("{preferred}/b")]),
@@ -709,6 +713,9 @@ mod tests {
         let fmt = args.windows(2).find(|w| w[0] == "--format").unwrap();
         assert_eq!(fmt[1], "ba[language=en-US]/ba/b");
         assert!(args.windows(2).any(|w| w == ["--audio-format", "mp3"]));
+        assert!(args.iter().any(|a| a == "--embed-thumbnail"));
+        assert!(args.windows(2).any(|w| w == ["--convert-thumbnails", "jpg"]));
+        assert!(!video_args(&task(dir, "720"), None).iter().any(|a| a == "--embed-thumbnail"));
         let flac = Task {
             audio_format: "flac",
             ..Task { track: "en-US", ffmpeg: Some(ffmpeg), ..task(dir, "audio") }
