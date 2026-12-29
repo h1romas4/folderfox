@@ -60,6 +60,7 @@ pub struct Child {
 
 /// `DirState::mtime` of a folder that is gone (what the sweep reads for a
 /// missing folder, so it is not listed again every time).
+#[cfg_attr(windows, allow(dead_code))]
 pub const GONE: i64 = -1;
 
 /// The current state of a changed folder.

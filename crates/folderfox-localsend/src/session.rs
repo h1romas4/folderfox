@@ -85,6 +85,7 @@ pub struct ActiveSession {
     pub cancelled: AtomicBool,
     last_activity: Mutex<Instant>,
     partials: Mutex<HashSet<PathBuf>>,
+    in_flight: Mutex<HashSet<String>>,
     done: Mutex<HashSet<String>>,
 }
 
@@ -96,6 +97,7 @@ impl ActiveSession {
             cancelled: AtomicBool::new(false),
             last_activity: Mutex::new(now),
             partials: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashSet::new()),
             done: Mutex::new(HashSet::new()),
         }
     }
@@ -109,17 +111,40 @@ impl ActiveSession {
         now.saturating_duration_since(last)
     }
 
-    pub fn register_partial(&self, p: PathBuf) {
-        self.partials.lock().unwrap_or_else(|e| e.into_inner()).insert(p);
+    /// Registers a `.part` path unless the session was already cancelled.
+    pub fn register_partial(&self, p: PathBuf) -> bool {
+        let mut g = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        g.insert(p);
+        true
     }
 
     pub fn forget_partial(&self, p: &Path) {
         self.partials.lock().unwrap_or_else(|e| e.into_inner()).remove(p);
     }
 
+    /// Atomically claims `file_id` for upload; returns `false` if already
+    /// finished or currently uploading.
+    pub fn try_claim_file(&self, file_id: &str) -> bool {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if done.contains(file_id) {
+            return false;
+        }
+        let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        flight.insert(file_id.to_string())
+    }
+
+    pub fn release_file(&self, file_id: &str) {
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(file_id);
+    }
+
     /// Marks a file as fully received; false if it was already received.
     pub fn mark_done(&self, file_id: &str) -> bool {
-        self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(file_id.to_string())
+        let inserted = self.done.lock().unwrap_or_else(|e| e.into_inner()).insert(file_id.to_string());
+        self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).remove(file_id);
+        inserted
     }
 
     pub fn is_done(&self, file_id: &str) -> bool {
@@ -132,8 +157,10 @@ impl ActiveSession {
 
     /// Stops in-flight uploads and deletes every partial file.
     pub fn abort(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        let parts: Vec<PathBuf> = self.partials.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        let mut g = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancelled.store(true, Ordering::Release);
+        let parts: Vec<PathBuf> = g.drain().collect();
+        drop(g);
         for p in parts {
             let _ = std::fs::remove_file(p);
         }
@@ -157,6 +184,16 @@ impl SessionStore {
 
     pub fn insert(&self, id: String, s: Arc<ActiveSession>) {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id, s);
+    }
+
+    /// Atomically inserts a session only when fewer than `max` sessions exist.
+    pub fn try_insert_if_below(&self, id: String, max: usize, s: Arc<ActiveSession>) -> bool {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= max {
+            return false;
+        }
+        g.insert(id, s);
+        true
     }
 
     /// Looks a session up and refreshes its idle timer.

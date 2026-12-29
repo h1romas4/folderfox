@@ -223,6 +223,7 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Option<Duration>) -> 
     let stdout_rx = child.stdout.take().map(capture_pipe);
     let stderr_rx = child.stderr.take().map(capture_pipe);
     let started = Instant::now();
+    let mut poll = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -231,7 +232,10 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Option<Duration>) -> 
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(10));
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -369,7 +373,9 @@ pub fn inspect_repo(dir: &Path) -> Result<Option<RepoSummary>, String> {
 
     let mut ahead = 0u32;
     let mut behind = 0u32;
-    if let Ok(ab) = git_run(&root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"], true) {
+    if branch != "HEAD"
+        && let Ok(ab) = git_run(&root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"], true)
+    {
         let mut parts = ab.split_whitespace();
         behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -377,7 +383,8 @@ pub fn inspect_repo(dir: &Path) -> Result<Option<RepoSummary>, String> {
 
     // A failing `git status` is an error, never an empty ("clean") listing.
     // An untrusted repository is still summarised so the trust banner shows.
-    let (staged, unstaged) = if crate::gitcmd::auto_query_allowed(&root) {
+    let trusted = crate::gitcmd::auto_query_allowed(&root);
+    let (staged, unstaged) = if trusted {
         let raw = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", crate::gitcmd::IGNORE_SUBMODULES])?;
         parse_porcelain_z(&raw)?
     } else {

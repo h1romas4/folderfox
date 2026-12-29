@@ -286,6 +286,7 @@ fn system() -> String {
 }
 
 /// Parses the `VmRSS:` line of Linux `/proc/self/status`, returning kB.
+#[cfg(any(target_os = "linux", test))]
 fn parse_vm_rss_kb(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("VmRSS:")?;

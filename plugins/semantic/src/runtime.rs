@@ -167,26 +167,25 @@ impl EmbedRuntime {
                 cmd.env("LD_LIBRARY_PATH", ld);
             }
         }
-        cmd.args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--api-key",
-            api_key,
-            "--embeddings",
-            "--pooling",
-            "mean",
-            "--ctx-size",
-            "2048",
-            "--batch-size",
-            "2048",
-            "--ubatch-size",
-            "2048",
-            "--n-gpu-layers",
-            &gpu_layers.to_string(),
-            "-m",
-        ])
+        cmd.env("LLAMA_API_KEY", api_key)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--embeddings",
+                "--pooling",
+                "mean",
+                "--ctx-size",
+                "2048",
+                "--batch-size",
+                "2048",
+                "--ubatch-size",
+                "2048",
+                "--n-gpu-layers",
+                &gpu_layers.to_string(),
+                "-m",
+            ])
         .arg(models::text_model_path(cfg));
 
         if with_media {

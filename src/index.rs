@@ -1429,7 +1429,14 @@ pub fn search(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result
     let q_norm = if whole_path { q.replace('\\', "/") } else { q.clone() };
     let mut out = Vec::with_capacity(limit.min(256));
     let mut seen: HashSet<String> = HashSet::new();
-    let (mut idx, c) = open_snapshot(&file).map_err(|e| e.to_string())?;
+    let (mut idx, c) = {
+        let (idx, layer) = open_snapshot(&file).map_err(|e| e.to_string())?;
+        // Clone the change layer and drop the global mutex immediately so slow
+        // disk I/O and zstd block decompression never stall watchers or writers.
+        let snapshot = layer.clone();
+        drop(layer);
+        (idx, snapshot)
+    };
     for (n, (path, is_dir)) in c.entries().enumerate() {
         if out.len() >= limit || (n % 4096 == 0 && cancelled()) {
             return Ok(out);

@@ -637,6 +637,7 @@ impl Drop for StopOnUnwind<'_> {
 
 /// Searches `root` recursively, sending hits on `tx` until done, cancelled,
 /// the receiver is gone, or `options.max_hits` is reached.
+#[cfg(test)]
 pub fn search_blocking(
     root: &Path,
     matcher: &Matcher,

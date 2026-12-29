@@ -249,10 +249,13 @@ fn handle_connection<S: Read + Write>(
                 file_tokens.insert(id.clone(), tok.clone());
                 session_files.insert(id, (meta, tok));
             }
-            st.sessions.insert(
+            if !st.sessions.try_insert_if_below(
                 session_id.clone(),
+                st.limits.max_sessions,
                 Arc::new(ActiveSession::new(dest_dir, session_files, Instant::now())),
-            );
+            ) {
+                return write_response(reader.get_mut(), 429, "Too Many Requests", b"{\"message\":\"Busy\"}");
+            }
             let resp = serde_json::to_vec(&PrepareUploadResp {
                 session_id,
                 files: file_tokens,
@@ -273,9 +276,19 @@ fn handle_connection<S: Read + Write>(
             if *expected_tok != tok || session.cancelled.load(Ordering::Relaxed) {
                 return write_response(reader.get_mut(), 403, "Forbidden", b"{}");
             }
-            if session.is_done(&fid) {
+            if !session.try_claim_file(&fid) {
                 return write_response(reader.get_mut(), 409, "Conflict", b"{}");
             }
+            struct FlightGuard<'a> {
+                session: &'a ActiveSession,
+                fid: &'a str,
+            }
+            impl Drop for FlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.session.release_file(self.fid);
+                }
+            }
+            let _flight_guard = FlightGuard { session: &session, fid: &fid };
             let Some(len) = content_len_hdr else {
                 return write_response(reader.get_mut(), 411, "Length Required", b"{}");
             };
@@ -289,15 +302,21 @@ fn handle_connection<S: Read + Write>(
                 return write_response(reader.get_mut(), 400, "Bad Request", b"{}");
             };
             let base_target = session.dest_dir.join(&rel);
-            if let Some(p) = base_target.parent() {
-                let _ = std::fs::create_dir_all(p);
+            if let Some(parent_rel) = rel.parent() {
+                if !ensure_dir_no_symlink(&session.dest_dir, parent_rel) {
+                    return write_response(reader.get_mut(), 403, "Forbidden", b"{}");
+                }
             }
             // Atomically claim a brand-new .part file before registering it or entering
             // cleanup so a name collision can never delete someone else's file.
             let Ok((part, mut f)) = create_unique_part(&base_target, &st.seq) else {
                 return write_response(reader.get_mut(), 500, "Internal Server Error", b"");
             };
-            session.register_partial(part.clone());
+            if !session.register_partial(part.clone()) {
+                drop(f);
+                let _ = std::fs::remove_file(&part);
+                return write_response(reader.get_mut(), 403, "Forbidden", b"{}");
+            }
             let res = (|| -> Result<(), CopyError> {
                 let written = copy_limited(&mut reader, &mut f, len, meta.size, |done| {
                     session.touch();
@@ -459,6 +478,36 @@ pub fn send_files(
         }
     }
     Ok(())
+}
+
+/// Ensures `root/rel` exists as real directories without following any symlink
+/// component under `root`.
+fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if std::fs::create_dir(&cur).is_err() {
+                    // Re-check in case a concurrent upload created it cleanly.
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                        _ => return false,
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn create_unique_part(base_target: &Path, seq_gen: &AtomicU64) -> io::Result<(PathBuf, std::fs::File)> {
