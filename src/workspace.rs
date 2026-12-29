@@ -6021,7 +6021,8 @@ impl Render for Workspace {
             )
             // Tabs live in the window's title bar, next to the window buttons;
             // with tabs per pane each side has its own strip instead.
-            .child(TitleBar::new().pl_1().map(|bar| {
+            // Keep TitleBar's built-in macOS left padding (80 px) for traffic lights.
+            .child(TitleBar::new().when(!cfg!(target_os = "macos"), |bar| bar.pl_1()).map(|bar| {
                 // Browser-style tabs need a darker strip for the active sheet
                 // to stand out from, with no line between it and the toolbar.
                 let style = crate::settings::General::get(cx).ui.tab_style;
