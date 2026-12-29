@@ -215,7 +215,12 @@ pub fn set_pin_state(path: &Path, state: PinState, recurse: bool) -> std::io::Re
         )
     };
     if hr < 0 {
-        return Err(std::io::Error::from_raw_os_error((hr & 0xFFFF) as i32));
+        let code = if ((hr as u32) >> 16) & 0x1FFF == 7 {
+            (hr & 0xFFFF) as i32
+        } else {
+            hr
+        };
+        return Err(std::io::Error::from_raw_os_error(code));
     }
     Ok(())
 }

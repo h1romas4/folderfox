@@ -911,4 +911,32 @@ mod security_tests {
         many_headers.push_str("\r\n");
         assert!(read_http_response(many_headers.as_bytes()).is_err());
     }
+
+    #[test]
+    fn ensure_dir_no_symlink_creates_root_and_rejects_symlinks() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ff-ls-nosym-{}-{stamp}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing_root = base.join("incoming");
+        assert!(ensure_dir_no_symlink(&missing_root, Path::new("")));
+        assert!(missing_root.is_dir());
+        assert!(ensure_dir_no_symlink(&missing_root, Path::new("sub/dir")));
+        assert!(missing_root.join("sub/dir").is_dir());
+
+        #[cfg(unix)]
+        {
+            let target = base.join("outside");
+            std::fs::create_dir_all(&target).unwrap();
+            let sym_root = base.join("sym-root");
+            std::os::unix::fs::symlink(&target, &sym_root).unwrap();
+            assert!(!ensure_dir_no_symlink(&sym_root, Path::new("")));
+            let sym_sub = missing_root.join("link");
+            std::os::unix::fs::symlink(&target, &sym_sub).unwrap();
+            assert!(!ensure_dir_no_symlink(&missing_root, Path::new("link/nested")));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

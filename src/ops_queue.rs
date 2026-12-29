@@ -1282,27 +1282,22 @@ pub(super) fn start_pack_job(
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
-        struct ZeroizePackPassword(Option<String>);
-        impl Drop for ZeroizePackPassword {
+        struct ZeroizePacking(crate::fs::archive::Packing);
+        impl Drop for ZeroizePacking {
             fn drop(&mut self) {
-                if let Some(mut pw) = self.0.take() {
+                if let Some(mut pw) = self.0.password.take() {
                     zeroize::Zeroize::zeroize(&mut pw);
                 }
             }
         }
-        let mut how = how;
+        let how = ZeroizePacking(how);
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) =
             arc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let result = {
-            let mut pw_guard = ZeroizePackPassword(how.password.take());
-            how.password = pw_guard.0.take();
-            let res = match disk_scheduler().acquire(involved_disks(&sources, &dest), &job) {
-                Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how, &*job),
-                None => Err(folderfox_archive::CANCELLED.into()),
-            };
-            pw_guard.0 = how.password.take();
-            res
+        let result = match disk_scheduler().acquire(involved_disks(&sources, &dest), &job) {
+            Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how.0, &*job),
+            None => Err(folderfox_archive::CANCELLED.into()),
         };
+        drop(how);
         if let Ok(ref created) = result {
             job.record_result(created.clone());
         }
@@ -3772,6 +3767,42 @@ fn copy_file_chunks(
     let mut buf: Vec<u8> = Vec::new();
     let copy_buffered = |buf: &mut Vec<u8>, max_chunk: u64| -> std::io::Result<u64> {
         let want = usize::try_from(max_chunk).unwrap_or(256 * 1024).min(256 * 1024);
+        // Probe with a small stack buffer first so 0-byte files never allocate 256 KiB.
+        if buf.is_empty() {
+            let mut probe = [0u8; 4096];
+            let first_want = usize::try_from(max_chunk).unwrap_or(probe.len()).min(probe.len());
+            let first = loop {
+                match (&*input).read(&mut probe[..first_want]) {
+                    Ok(k) => break k,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if first == 0 {
+                return Ok(0);
+            }
+            (&*output).write_all(&probe[..first])?;
+            if (first as u64) >= max_chunk {
+                return Ok(first as u64);
+            }
+            let mut total = first as u64;
+            let mut left = max_chunk - total;
+            buf.resize(want, 0);
+            while left > 0 {
+                let n = usize::try_from(left).unwrap_or(want).min(want);
+                match (&*input).read(&mut buf[..n]) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        (&*output).write_all(&buf[..k])?;
+                        total += k as u64;
+                        left -= k as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(total);
+        }
         if buf.len() < want {
             buf.resize(want, 0);
         }

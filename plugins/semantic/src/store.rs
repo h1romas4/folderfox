@@ -1489,4 +1489,32 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn corrupt_base_with_valid_wal_preserves_wal_and_poisons_store() {
+        let dir = std::env::temp_dir().join(format!("ff-sem-corrupt-base-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("index.bin");
+        let wal = wal_path(&index_path);
+
+        let mut store = VectorStore::new(2);
+        store.save(&index_path).unwrap();
+        let file = IndexedFile {
+            path: PathBuf::from("/docs/a.txt"),
+            size: 1,
+            mtime_secs: 10,
+            kind: "text".into(),
+        };
+        store
+            .append_wal(&wal, &file, &[("a".into(), "L1".into())], &[1.0, 0.0])
+            .unwrap();
+        assert!(wal.exists());
+
+        fs::write(&index_path, b"corrupt-snapshot").unwrap();
+        let reloaded = VectorStore::load(&index_path);
+        assert!(reloaded.wal_poisoned, "corrupt index.bin with WAL must poison store");
+        assert!(wal.exists(), "valid WAL must NOT be quarantined when index.bin fails to load");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

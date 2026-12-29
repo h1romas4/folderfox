@@ -263,8 +263,17 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (C
     let mut had_err = false;
     // A secret that cannot be unlocked stays empty: the stored blob or
     // reference must never be sent to a server as a password.
-    #[cfg(windows)]
+    // Session secrets always win over a locked/rejected keychain entry and
+    // must not disable `UNLOCKED_PROFILES_CACHE` or flicker `LOCKED`.
     for p in &mut profiles.profiles {
+        if let Some(s) = session_secret_get(&p.id) {
+            p.secret = s;
+            if gen_matches() {
+                set_locked(&p.id, false);
+            }
+            continue;
+        }
+        #[cfg(windows)]
         match folderfox_win::vault::unprotect_secret(&p.secret) {
             Ok(plain) => {
                 p.secret = plain;
@@ -281,9 +290,7 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (C
                 }
             }
         }
-    }
-    #[cfg(target_os = "linux")]
-    for p in &mut profiles.profiles {
+        #[cfg(target_os = "linux")]
         match crate::linux_vault::unprotect_secret(&p.id, &p.secret) {
             Ok(plain) => {
                 p.secret = plain;
@@ -301,7 +308,6 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (C
             }
         }
     }
-    apply_session_secrets(&mut profiles, expected_gen);
     (profiles, had_err)
 }
 
@@ -1790,6 +1796,30 @@ mod evict_tests {
         let mut nc = p.clone();
         nc.kind = CloudKind::Nextcloud;
         assert_eq!(evict_targets_for_sftp(&nc, &hosts).len(), 1);
+    }
+
+    #[test]
+    fn session_secret_skips_keychain_and_never_flickers_locked() {
+        let id = "session-secret-test-id";
+        let mut profiles = CloudProfiles::default();
+        profiles.profiles.push(CloudProfile {
+            id: id.into(),
+            name: "Test".into(),
+            kind: CloudKind::WebDav,
+            endpoint: "https://example.invalid".into(),
+            username: "u".into(),
+            secret: "not-a-valid-keychain-blob".into(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        });
+        session_secret_set(id, "live-session-pw");
+        let (unlocked, had_err) = unlock_profiles(profiles, None);
+        session_secret_clear(id);
+        assert!(!had_err, "session secret must prevent unlock failure from disabling cache");
+        assert_eq!(unlocked.profiles[0].secret, "live-session-pw");
+        assert!(!is_locked(id));
     }
 }
 

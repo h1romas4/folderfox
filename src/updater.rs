@@ -1100,8 +1100,12 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
     for (path, _) in files {
         use std::os::unix::fs::PermissionsExt as _;
         let new_path = sidecar_path(path, "new");
-        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{}: {e}", new_path.display()))?;
+        if let Err(e) = std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755)) {
+            for (p, _) in files {
+                let _ = std::fs::remove_file(sidecar_path(p, "new"));
+            }
+            return Err(format!("{}: {e}", new_path.display()));
+        }
     }
     for (path, _) in files {
         let bak = sidecar_path(path, "bak");

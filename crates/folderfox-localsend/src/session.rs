@@ -402,4 +402,30 @@ mod tests {
         assert!(g.blocked(ip, t));
         assert!(!g.blocked(ip, t + PinGuard::WINDOW + Duration::from_secs(1)));
     }
+
+    #[test]
+    fn in_flight_claim_abort_and_atomic_session_cap() {
+        let dir = std::env::temp_dir().join(format!("ff-ls-flight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::default();
+        let now = Instant::now();
+        let s1 = Arc::new(ActiveSession::new(dir.clone(), HashMap::new(), now));
+        let s2 = Arc::new(ActiveSession::new(dir.clone(), HashMap::new(), now));
+
+        assert!(store.try_insert_if_below("s1".into(), 1, s1.clone()));
+        assert!(!store.try_insert_if_below("s2".into(), 1, s2));
+
+        assert!(s1.try_claim_file("f1"));
+        assert!(!s1.try_claim_file("f1"));
+        s1.release_file("f1");
+        assert!(s1.try_claim_file("f1"));
+        assert!(s1.mark_done("f1"));
+        assert!(!s1.try_claim_file("f1"));
+
+        let part = dir.join("late.part");
+        s1.abort();
+        assert!(!s1.register_partial(part));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

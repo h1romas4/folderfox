@@ -863,6 +863,8 @@ fn finish_stopping(id: &str, serial: u64) {
         sessions.remove(id);
         SESSION_CHANGE.notify_all();
     }
+    drop(sessions);
+    drop_plugin_waiters(id, serial);
 }
 
 /// Moves a live session to `Stopping`; the caller must call `leave()` and

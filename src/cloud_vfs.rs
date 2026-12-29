@@ -997,6 +997,7 @@ fn publish_copy(fresh: &Path, dest: &Path, keep_edits: bool) -> Result<Option<Pa
         return Err(e.to_string());
     }
     let _ = std::fs::write(stamp_path(dest), stamp_of(&made));
+    let _ = std::fs::remove_file(legacy_stamp_path(dest));
     crate::history::invalidate_replaced(std::slice::from_ref(&dest.to_path_buf()));
     Ok(kept)
 }
@@ -2148,7 +2149,8 @@ impl<'a> Ctx<'a> {
         match to {
             Place::Local(dir) => self.merges.ensure_dir(self.job, dir, name),
             Place::Remote { acc, rel } => {
-                match folder_kind(self.existing(acc, rel)?, name) {
+                let ci = self.prof(acc)?.kind == CloudKind::Ftp;
+                match folder_kind_for(self.existing(acc, rel)?, name, ci) {
                     Some(true) => return Ok(()),
                     Some(false) => return Err(trf("«{}» уже существует и это не папка", &[&name])),
                     None => {}
