@@ -660,38 +660,35 @@ impl PickerRoot {
         match self.req.mode {
             Mode::Open if !self.req.directory => {
                 let pane = self.pane(cx);
-                let mut paths = {
+                let (mut paths, single_cloud_folder) = {
                     let p = pane.read(cx);
                     let selected = p.selected_entries();
                     if selected.is_empty() {
-                        p.cursor_item().map(|(path, _)| vec![path]).unwrap_or_default()
+                        match p.cursor_item() {
+                            Some((path, entry)) => (vec![path.clone()], crate::cloud_vfs::is_cloud(&path) && entry.is_dir),
+                            None => (Vec::new(), false),
+                        }
                     } else if selected.len() == 1 {
-                        vec![p.entry_path(selected[0])]
+                        let path = p.entry_path(selected[0]);
+                        let is_cloud_dir = crate::cloud_vfs::is_cloud(&path) && selected[0].is_dir;
+                        (vec![path], is_cloud_dir)
                     } else {
-                        // In multi-select, skip cloud folders uniformly (matching Enter in `pane.rs`).
-                        selected
+                        // In multi-select, skip cloud folders uniformly (matching Enter in `pane.rs`)
+                        // and never treat the filtered survivor as a single-folder navigation.
+                        let filtered = selected
                             .into_iter()
                             .filter(|e| {
                                 let ep = p.entry_path(e);
                                 !crate::cloud_vfs::is_cloud(&ep) || !e.is_dir
                             })
                             .map(|e| p.entry_path(e))
-                            .collect()
+                            .collect();
+                        (filtered, false)
                     }
                 };
-                if paths.len() == 1 && crate::cloud_vfs::is_cloud(&paths[0]) {
-                    let is_folder = {
-                        let p = pane.read(cx);
-                        if p.selected_entries().is_empty() {
-                            p.cursor_item().is_some_and(|(_, e)| e.is_dir)
-                        } else {
-                            p.selected_entries().first().is_some_and(|e| e.is_dir)
-                        }
-                    };
-                    if is_folder {
-                        pane.update(cx, |p, cx| p.navigate(paths.remove(0), window, cx));
-                        return;
-                    }
+                if single_cloud_folder && paths.len() == 1 {
+                    pane.update(cx, |p, cx| p.navigate(paths.remove(0), window, cx));
+                    return;
                 }
                 self.begin_open_check(paths, true, window, cx);
             }

@@ -3878,20 +3878,20 @@ fn publish_replacement(
             };
             if rc == 0 { Ok(()) } else { Err(Error::last_os_error()) }
         };
+        // Capture our staged copy's identity BEFORE the first exchange so a
+        // concurrent replacement of `to` can never pass as our own file on rollback.
+        let our_part = FileStamp::of(&std::fs::symlink_metadata(part)?);
         match swap() {
             Ok(()) => {
                 *keep_part = true;
                 if matches(part) {
                     return std::fs::remove_file(part).map_err(|e| step_error(e, tr("Удаление"), part));
                 }
-                // Record the staged copy's identity before rolling back so we can
-                // detect if another writer replaced `to` between the two swaps.
-                let our_part = FileStamp::of(&std::fs::symlink_metadata(to)?);
                 swap().map_err(|e| preserved(part, e))?;
                 let restored_matches = std::fs::symlink_metadata(part)
                     .ok()
                     .map(|m| FileStamp::of(&m))
-                    .is_some_and(|s| s == our_part);
+                    .is_some_and(|s| our_part.same_published_file(&s));
                 if !restored_matches {
                     *keep_part = true;
                     return Err(preserved(part, changed()));
