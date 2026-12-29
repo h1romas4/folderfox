@@ -849,6 +849,9 @@ pub struct FilePane {
     timeline: timeline::Timeline,
     /// Typed classification of `self.path` (parsed immediately, refined with archive probe by loader).
     loc: crate::location::Location,
+    /// Per-render cached result of `self.loc.caps()`, avoiding repeated
+    /// `cloud_vfs::accounts()` cloning during drag-move and layout passes.
+    loc_caps_cache: Option<(crate::location::Location, crate::location::LocationCaps)>,
     /// Active embedded page view (at most one page entity exists at any time).
     page_view: PageView,
     /// Counts `refresh()` calls in tests so F5 is verifiably wired to embedded pages.
@@ -1091,6 +1094,7 @@ impl FilePane {
             rows_rev: 0,
             timeline: Default::default(),
             loc: crate::location::Location::parse(&path),
+            loc_caps_cache: None,
             page_view: PageView::List,
             #[cfg(test)]
             refresh_count: 0,
@@ -1118,7 +1122,27 @@ impl FilePane {
 
     /// Active capabilities combining [`Self::location`] with ephemeral search mode.
     pub fn caps(&self) -> crate::location::LocationCaps {
-        crate::location::ViewCtx { loc: &self.loc, searching: self.search.is_some() }.caps()
+        let base = self.cached_loc_caps();
+        if self.search.is_some() {
+            (base | crate::location::LocationCaps::ROWS)
+                .without(crate::location::LocationCaps::PASTE)
+                .without(crate::location::LocationCaps::MKDIR)
+        } else {
+            base
+        }
+    }
+
+    fn cached_loc_caps(&self) -> crate::location::LocationCaps {
+        match &self.loc_caps_cache {
+            Some((loc, caps)) if loc == &self.loc => *caps,
+            _ => self.loc.caps(),
+        }
+    }
+
+    fn refresh_loc_caps(&mut self) -> crate::location::LocationCaps {
+        let caps = self.loc.caps();
+        self.loc_caps_cache = Some((self.loc.clone(), caps));
+        caps
     }
 
     /// The folder shown, when it is one on disk: no archive, cloud or virtual page.
@@ -2225,6 +2249,7 @@ impl FilePane {
         self.search = None;
         self.path = path.clone();
         self.loc = parsed_loc.clone();
+        self.loc_caps_cache = None;
         self.listing.parent_row = self.wants_parent_row(cx);
         self.archive_drops_enabled = self.loc.is_on_disk();
         match &parsed_loc {
@@ -3735,6 +3760,11 @@ impl FilePane {
             return;
         }
         if entry.is_dir {
+            #[cfg(target_os = "macos")]
+            if self.loc.is_on_disk() && is_app_bundle(&target) {
+                ops::open_reporting(target, window, cx);
+                return;
+            }
             self.navigate(target, window, cx);
             return;
         }
@@ -3743,6 +3773,13 @@ impl FilePane {
             return;
         }
         ops::open_reporting(target, window, cx);
+    }
+
+    /// Opens a macOS `.app` bundle as a regular folder so users can inspect its
+    /// contents (e.g. from the context menu).
+    #[allow(dead_code)]
+    pub(super) fn browse_bundle(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(path, window, cx);
     }
 
     /// Opens a `.lnk` or an archive: the folder `find` gives for it in this
@@ -5169,7 +5206,7 @@ impl FilePane {
     /// Shows or updates the Ghost Drop Preview when Alt-dragging files over
     /// the pane. Pure apart from spawning the off-thread byte-size estimate.
     fn update_ghost_drop(&mut self, sources: Arc<[PathBuf]>, active: bool, cx: &mut Context<Self>) {
-        if !active || !self.loc.caps().has(crate::location::LocationCaps::PASTE) {
+        if !active || !self.cached_loc_caps().has(crate::location::LocationCaps::PASTE) {
             self.clear_ghost_drop(cx);
             return;
         }
@@ -5680,6 +5717,9 @@ impl FilePane {
             if avail >= crate::ui::sf(cols.width(COL_NAME) + self.other_columns_w(&cols, shown, cx)) {
                 break;
             }
+            if self.resizing.is_some_and(|(col, _, _)| col == drop) {
+                continue;
+            }
             shown[drop] = false;
         }
         shown
@@ -5790,17 +5830,14 @@ impl FilePane {
                     .border_color(transparent_black())
                     .children(order.into_iter().map(|c| {
                 let width = if c == COL_NAME { name_now } else { cols.width(c) };
-                h_flex()
+                let header_body = h_flex()
                     .id(("th", c))
-                    .relative()
-                    .h_full()
-                    .when(c == COL_NAME && name_w.is_none(), |d| {
-                        d.flex_1().min_w(crate::ui::s(cols.width(c))).overflow_hidden()
-                    })
-                    .when(c != COL_NAME || name_w.is_some(), |d| d.w(crate::ui::s(width)).flex_shrink_0().overflow_hidden())
+                    .size_full()
                     .px_2()
                     .gap_1()
+                    .overflow_hidden()
                     .cursor_pointer()
+                    .when(has_props || Some(c) != last_own, |d| d.border_r_1().border_color(border))
                     .when(c == COL_SIZE, |d| d.justify_end())
                     .child(match c {
                         COL_TYPE if self.search.is_some() => tr("Папка"),
@@ -5834,6 +5871,9 @@ impl FilePane {
                         )
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if this.resizing.is_some() {
+                            return;
+                        }
                         this.sort_by_with_shift(c, ev.modifiers().shift, cx)
                     }))
                     // A header dropped on another one takes its place.
@@ -5852,22 +5892,36 @@ impl FilePane {
                     .on_drop(cx.listener(move |_, col: &DraggedColumn, _, cx| {
                         let col = col.0;
                         change_columns(move |cols| cols.move_to(col, c), cx);
-                    }))
+                    }));
+                // Keep the resize handle outside `on_drag` and `overflow_hidden`
+                // so dragging a divider never gets hijacked by column reordering.
+                div()
+                    .relative()
+                    .h_full()
+                    .when(c == COL_NAME && name_w.is_none(), |d| {
+                        d.flex_1().min_w(crate::ui::s(cols.width(c)))
+                    })
+                    .when(c != COL_NAME || name_w.is_some(), |d| {
+                        d.w(crate::ui::s(width)).flex_shrink_0()
+                    })
+                    .child(header_body)
                     .child(
-                        // Drag the right edge to resize the column.
                         div()
                             .id(("resize", c))
                             .absolute()
                             .top_0()
-                            .right_0()
+                            .right(crate::ui::s(-4.))
                             .h_full()
-                            .w(crate::ui::s(6.))
-                            .when(has_props || Some(c) != last_own, |d| d.border_r_1().border_color(border))
+                            .w(crate::ui::s(10.))
                             .cursor_col_resize()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
+                                    window.prevent_default();
+                                    if cx.has_active_drag() {
+                                        cx.stop_active_drag(window);
+                                    }
                                     if ev.click_count == 2 {
                                         (this.resizing, this.col_live) = (None, None);
                                         change_columns(move |cols| cols.reset_width(c), cx);
@@ -5951,7 +6005,7 @@ impl FilePane {
                 this.pending_collapse = None;
                 if ev.click_count == 2 {
                     this.open_row(row, window, cx);
-                } else if ev.modifiers.control {
+                } else if ev.modifiers.control || ev.modifiers.secondary(cx) {
                     this.toggle_row(row, cx);
                 } else if !ev.modifiers.shift && this.is_selected(row) && this.selected.len() > 1 {
                     // Keep the selection for a possible drag.
@@ -6318,7 +6372,7 @@ impl FilePane {
                 let key = icons::key_for(e.dir().unwrap_or(&self.path), e);
                 match icons::pack_icon(key, size * 0.8, cx) {
                     Some(icon) => icon,
-                    None => Icon::new(if e.is_dir { IconName::Folder } else { IconName::File })
+                    None => icons::stock_asset_icon(icons::entry_fallback_icon(e))
                         .size(size * 0.7)
                         .text_color(color)
                         .into_any_element(),
@@ -6648,18 +6702,25 @@ impl FilePane {
         } else {
             0
         };
-        let visible_names: Vec<String> = if middle_cut {
-            range
+        let visible_disambig: Vec<Option<String>> = if middle_cut {
+            let names: Vec<Option<String>> = range
                 .clone()
-                .filter_map(|d| match self.listing.display.get(d).copied()? {
+                .map(|d| match self.listing.display.get(d).copied()? {
                     Disp::Item(r) => self.listing.entry(r).map(|e| e.shown(show_ext).to_string()),
                     Disp::Header(_) => None,
                 })
+                .collect();
+            let refs: Vec<&str> = names.iter().filter_map(|n| n.as_deref()).collect();
+            let map = disambiguate_middle_slice(&refs, name_budget_chars);
+            let mut next = map.into_iter();
+            names
+                .into_iter()
+                .map(|n| if n.is_some() { next.next().flatten() } else { None })
                 .collect()
         } else {
             Vec::new()
         };
-        let visible_refs: Vec<&str> = visible_names.iter().map(|s| s.as_str()).collect();
+        let range_start = range.start;
 
         range
             .filter_map(|d| {
@@ -6690,10 +6751,11 @@ impl FilePane {
                 let icon = if level.visual > crate::ui::sf(18.) {
                     self.big_visual(&e, px(level.visual), cx)
                 } else {
-                    icons::icon_sized(
-                        icons::key_for(e.dir().unwrap_or(&self.path), &e),
-                        if e.is_dir { IconName::Folder } else { IconName::File },
-                        if e.is_dir { primary } else { muted },
+                    icons::entry_icon_sized(
+                        e.dir().unwrap_or(&self.path),
+                        &e,
+                        primary,
+                        muted,
                         crate::ui::s(LIST_ICON),
                         cx,
                     )
@@ -6702,9 +6764,8 @@ impl FilePane {
                 // When HoverCard is enabled, it already renders the full wrapped name;
                 // only attach the single-line tooltip when HoverCard is turned off.
                 let long_name = (!hover_cards && e.name.chars().count() > 32).then(|| SharedString::from(e.name.clone()));
-                let shown_label = e.shown(show_ext);
                 let disambig = if middle_cut {
-                    disambiguate_middle_name(shown_label.as_ref(), &visible_refs, name_budget_chars)
+                    visible_disambig.get(d.saturating_sub(range_start)).and_then(|s| s.as_deref())
                 } else {
                     None
                 };
@@ -6789,7 +6850,7 @@ impl FilePane {
                                         Some(state) => self.inline_input_el(&state, cx),
                                         None => {
                                             let name =
-                                                name_el_with(&e, disambig.as_deref(), show_targets, true, cx);
+                                                name_el_with(&e, disambig, show_targets, true, cx);
                                             match snippet {
                                                 Some((line_no, text)) => v_flex()
                                                     .min_w_0()
@@ -7152,6 +7213,7 @@ impl Render for FilePane {
             }
         }
         self.row_height_scale = crate::design::resolve::ResolvedDesign::get(cx).row_height_scale;
+        let loc_caps = self.refresh_loc_caps();
         self.list_w.set(f32::from(self.scroll.0.borrow().base_handle.bounds().size.width));
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();
@@ -7290,7 +7352,6 @@ impl Render for FilePane {
             .pr(crate::ui::s(LIST_SCROLL_W));
 
         let drop_bg = cx.theme().drag_border;
-        let loc_caps = self.loc.caps();
         let pane_accepts_drop = loc_caps.has(crate::location::LocationCaps::PASTE)
             || loc_caps.has(crate::location::LocationCaps::DROP_RECYCLES);
         v_flex()
@@ -7415,7 +7476,8 @@ impl Render for FilePane {
                     return;
                 }
                 if let Some((col, start_x, start_w)) = this.resizing {
-                    let w = start_w + (ev.position.x - start_x) / crate::ui::scale();
+                    let scale = crate::ui::scale().max(0.01);
+                    let w = start_w + (ev.position.x - start_x) / scale;
                     let mut cols = this.columns(cx);
                     cols.resize(col, f32::from(w));
                     this.col_live = Some(cols);
@@ -7568,7 +7630,7 @@ impl Render for FilePane {
                 if this.hovered_tag.take().is_some() {
                     cx.notify();
                 }
-                if !ev.modifiers.control {
+                if !ev.modifiers.control && !ev.modifiers.secondary(cx) {
                     return;
                 }
                 // A mouse notch is one line; touchpads send small pixel deltas.
@@ -7745,16 +7807,21 @@ fn apply_band_selection(base: &HashSet<String>, in_band: &[String], ctrl: bool, 
 
 
 
+/// True for macOS application bundle paths (`*.app`, case-insensitive).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn is_app_bundle(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
 /// Simulates symmetric middle truncation (`head…tail`) at `budget` Unicode chars.
-fn symmetric_middle_preview(s: &str, budget: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
+fn symmetric_middle_preview_chars(chars: &[char], budget: usize) -> String {
     if chars.len() <= budget || budget < 6 {
-        return s.to_string();
+        return chars.iter().collect();
     }
     let keep = budget - 1;
     let head = keep / 2;
     let tail = keep - head;
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(budget * 4);
     for &c in &chars[..head] {
         out.push(c);
     }
@@ -7765,38 +7832,7 @@ fn symmetric_middle_preview(s: &str, budget: usize) -> String {
     out
 }
 
-/// When two visible long filenames share the same symmetric middle-truncated
-/// form (e.g. they differ right in the middle, like dates), returns a compact
-/// Unicode-safe label that preserves the differing segment + extension.
-fn disambiguate_middle_name(name: &str, visible: &[&str], budget: usize) -> Option<String> {
-    if budget < 12 {
-        return None;
-    }
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= budget {
-        return None;
-    }
-    let my_preview = symmetric_middle_preview(name, budget);
-    let mut first_diff: Option<usize> = None;
-    for &other in visible {
-        if other == name {
-            continue;
-        }
-        if symmetric_middle_preview(other, budget) != my_preview {
-            continue;
-        }
-        let diff_at = chars
-            .iter()
-            .zip(other.chars())
-            .position(|(a, b)| *a != b)
-            .unwrap_or_else(|| chars.len().min(other.chars().count()));
-        first_diff = Some(match first_diff {
-            Some(prev) => prev.min(diff_at),
-            None => diff_at,
-        });
-    }
-    let diff_at = first_diff?;
-
+fn format_disambiguated_middle(name: &str, chars: &[char], diff_at: usize, budget: usize) -> Option<String> {
     // Preserve extension/tail (up to 6 chars, e.g. ".txt" or ".docx") plus a short
     // leading prefix and a window centered on `diff_at`.
     let ext_len = name
@@ -7824,6 +7860,68 @@ fn disambiguate_middle_name(name: &str, visible: &[&str], budget: usize) -> Opti
         out.push(c);
     }
     Some(out)
+}
+
+/// Precomputes middle-disambiguated labels for a visible slice in a single pass
+/// using collision buckets, avoiding O(V²·len) repeated previews per frame.
+fn disambiguate_middle_slice(visible: &[&str], budget: usize) -> Vec<Option<String>> {
+    let mut out = vec![None; visible.len()];
+    if budget < 12 || visible.len() < 2 {
+        return out;
+    }
+    let mut long_chars: Vec<Option<Vec<char>>> = vec![None; visible.len()];
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, &name) in visible.iter().enumerate() {
+        // UTF-8 byte length is an upper bound on Unicode char count: skip short names in O(1).
+        if name.len() <= budget {
+            continue;
+        }
+        let chars: Vec<char> = name.chars().collect();
+        if chars.len() <= budget {
+            continue;
+        }
+        let preview = symmetric_middle_preview_chars(&chars, budget);
+        long_chars[idx] = Some(chars);
+        buckets.entry(preview).or_default().push(idx);
+    }
+    for indices in buckets.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for &i in &indices {
+            let name = visible[i];
+            let Some(chars) = long_chars[i].as_deref() else { continue };
+            let mut first_diff: Option<usize> = None;
+            for &j in &indices {
+                if visible[j] == name {
+                    continue;
+                }
+                let Some(other_chars) = long_chars[j].as_deref() else { continue };
+                let diff_at = chars
+                    .iter()
+                    .zip(other_chars.iter())
+                    .position(|(a, b)| *a != *b)
+                    .unwrap_or_else(|| chars.len().min(other_chars.len()));
+                first_diff = Some(match first_diff {
+                    Some(prev) => prev.min(diff_at),
+                    None => diff_at,
+                });
+            }
+            if let Some(diff_at) = first_diff {
+                out[i] = format_disambiguated_middle(name, chars, diff_at, budget);
+            }
+        }
+    }
+    out
+}
+
+/// When two visible long filenames share the same symmetric middle-truncated
+/// form (e.g. they differ right in the middle, like dates), returns a compact
+/// Unicode-safe label that preserves the differing segment + extension.
+#[cfg_attr(not(test), allow(dead_code))]
+fn disambiguate_middle_name(name: &str, visible: &[&str], budget: usize) -> Option<String> {
+    let idx = visible.iter().position(|&v| v == name)?;
+    disambiguate_middle_slice(visible, budget).into_iter().nth(idx).flatten()
 }
 
 /// Small muted lock badge shown next to entries inside encrypted archives.
@@ -8030,5 +8128,27 @@ mod selection_restore_tests {
 
         drop(held);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn app_bundle_detection_matches_macos_bundles() {
+        assert!(is_app_bundle(Path::new("/Applications/Safari.app")));
+        assert!(is_app_bundle(Path::new("/Users/me/My App.APP")));
+        assert!(!is_app_bundle(Path::new("/Applications/Safari")));
+        assert!(!is_app_bundle(Path::new("/Applications/archive.app.zip")));
+    }
+
+    #[test]
+    fn disambiguate_middle_slice_handles_collisions_and_short_names() {
+        let a = "Отчёт_по_продажам_за_январь_2026_финал.pdf";
+        let b = "Отчёт_по_продажам_за_февраль_2026_финал.pdf";
+        let unique = "Уникальный_файл_очень_длинного_названия_2026.pdf";
+        let short = "a.txt";
+        let out = disambiguate_middle_slice(&[a, short, b, unique], 28);
+        assert_eq!(out.len(), 4);
+        assert!(out[0].is_some() && out[2].is_some());
+        assert_ne!(out[0], out[2]);
+        assert!(out[1].is_none());
+        assert!(out[3].is_none());
     }
 }

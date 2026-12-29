@@ -63,27 +63,27 @@ impl RuntimeAsset {
     }
 }
 
-fn runtime_asset(os: &str, device: Device) -> Option<RuntimeAsset> {
-    Some(match (os, device) {
-        ("windows", Device::Auto) => RuntimeAsset {
+fn runtime_asset(os: &str, arch: &str, device: Device) -> Option<RuntimeAsset> {
+    Some(match (os, arch, device) {
+        ("windows", "x86_64", Device::Auto) => RuntimeAsset {
             variant: "win-vulkan",
             file: "llama-b13331-bin-win-vulkan-x64.zip",
             sha256: "b57f05cb6a60f286764aeb308232b0afa639eac00a1d446a2bc3c8c9b5af49d7",
             is_zip: true,
         },
-        ("windows", Device::Cpu) => RuntimeAsset {
+        ("windows", "x86_64", Device::Cpu) => RuntimeAsset {
             variant: "win-cpu",
             file: "llama-b13331-bin-win-cpu-x64.zip",
             sha256: "0bd6766ed70482cdc66a5cf51353df63129fdf85d85e963289ad05fcf413ff2f",
             is_zip: true,
         },
-        ("linux", Device::Auto) => RuntimeAsset {
+        ("linux", "x86_64", Device::Auto) => RuntimeAsset {
             variant: "linux-vulkan",
             file: "llama-b13331-bin-ubuntu-vulkan-x64.tar.gz",
             sha256: "e57c35533160f5f231a4b4041a66e1f2b9a15c26fd78a3eedff205256502e461",
             is_zip: false,
         },
-        ("linux", Device::Cpu) => RuntimeAsset {
+        ("linux", "x86_64", Device::Cpu) => RuntimeAsset {
             variant: "linux-cpu",
             file: "llama-b13331-bin-ubuntu-x64.tar.gz",
             sha256: "08fc96b1721f3ab3126757ed58be1ffee2761411e1b2e439040fad1b5098e3cf",
@@ -91,6 +91,32 @@ fn runtime_asset(os: &str, device: Device) -> Option<RuntimeAsset> {
         },
         _ => return None,
     })
+}
+
+pub fn runtime_supported() -> bool {
+    runtime_asset(std::env::consts::OS, std::env::consts::ARCH, Device::Cpu).is_some()
+}
+
+pub fn unsupported_runtime_message(cfg: &Config) -> String {
+    unsupported_runtime_message_for(cfg, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn unsupported_runtime_message_for(cfg: &Config, os: &str, arch: &str) -> String {
+    if os == "macos" {
+        cfg.t(
+            "Semantic search runtime (llama.cpp) is not yet supported on macOS.",
+            "Движок семантического поиска (llama.cpp) пока не поддерживается на macOS.",
+        )
+        .to_string()
+    } else {
+        format!(
+            "{} ({os}/{arch})",
+            cfg.t(
+                "No prebuilt llama.cpp runtime is available for this platform",
+                "Готовый движок llama.cpp недоступен для этой платформы",
+            )
+        )
+    }
 }
 
 #[derive(Default)]
@@ -123,7 +149,7 @@ pub fn media_model_path(cfg: &Config) -> PathBuf {
 }
 
 pub fn llama_server_path(cfg: &Config, device: Device) -> Option<PathBuf> {
-    let asset = runtime_asset(std::env::consts::OS, device)?;
+    let asset = runtime_asset(std::env::consts::OS, std::env::consts::ARCH, device)?;
     let dir = cfg.runtime_dir().join(format!("{LLAMA_TAG}-{}", asset.variant));
     let exe = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
     find_file_recursive(&dir, &exe)
@@ -239,8 +265,8 @@ pub fn ensure_assets(
     ctl: &JobControl,
     mut on_progress: impl FnMut(u64, u64, &str),
 ) -> Result<(), String> {
-    let asset = runtime_asset(std::env::consts::OS, cfg.device)
-        .ok_or_else(|| format!("No verified llama.cpp runtime for {}", std::env::consts::OS))?;
+    let asset = runtime_asset(std::env::consts::OS, std::env::consts::ARCH, cfg.device)
+        .ok_or_else(|| unsupported_runtime_message(cfg))?;
     let _one = ASSETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(cfg.models_dir()).map_err(|e| e.to_string())?;
     fs::create_dir_all(cfg.runtime_dir()).map_err(|e| e.to_string())?;
@@ -619,12 +645,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_linux_runtime_on_macos() {
+    fn no_linux_runtime_on_macos_or_arm64() {
         for device in [Device::Auto, Device::Cpu] {
-            assert!(runtime_asset("macos", device).is_none());
-            assert!(runtime_asset("linux", device).unwrap().file.contains("ubuntu"));
-            assert!(runtime_asset("windows", device).unwrap().file.contains("-win-"));
+            assert!(runtime_asset("macos", "aarch64", device).is_none());
+            assert!(runtime_asset("macos", "x86_64", device).is_none());
+            assert!(runtime_asset("linux", "aarch64", device).is_none());
+            assert!(runtime_asset("windows", "aarch64", device).is_none());
+            assert!(runtime_asset("linux", "x86_64", device).unwrap().file.contains("ubuntu"));
+            assert!(runtime_asset("windows", "x86_64", device).unwrap().file.contains("-win-"));
         }
+        let cfg = Config::from_hello("en".into(), PathBuf::new(), None, &Default::default());
+        assert!(unsupported_runtime_message_for(&cfg, "macos", "aarch64").contains("macOS"));
+        assert!(unsupported_runtime_message_for(&cfg, "linux", "aarch64").contains("linux/aarch64"));
     }
 
     #[test]

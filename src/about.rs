@@ -45,7 +45,7 @@ pub fn detect() -> Vec<Tool> {
     };
     let mut v = vec![
         t("libmpv", "видео и музыка в предпросмотре", crate::player::available()),
-        t("ffmpeg", "кадры видео, если система не даёт миниатюру", in_path("ffmpeg")),
+        t("ffmpeg", "кадры видео и конвертация аудио и видео", in_path("ffmpeg")),
         t("git", "состояние файлов в репозиториях", in_path("git")),
         t("fzf", "нечёткий поиск по папке (Ctrl+E)", crate::everything::fzf_available()),
     ];

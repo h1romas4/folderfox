@@ -456,9 +456,16 @@ jobs:
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
-          # Without the secret the release is published unsigned; the updater
-          # then only reports the new version and never installs it.
-          if [ -z "$MINISIGN_SECRET_KEY" ]; then echo "::warning::MINISIGN_SECRET_KEY is not set; release files are not signed"; exit 0; fi
+          # A tagged release must be signed; manual workflow_dispatch runs may
+          # still produce unsigned diagnostics.
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              echo "::error::MINISIGN_SECRET_KEY is not set; tagged releases must be signed" >&2
+              exit 1
+            fi
+            echo "::warning::MINISIGN_SECRET_KEY is not set; release files are not signed"
+            exit 0
+          fi
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minisign
           umask 077
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"

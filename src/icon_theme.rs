@@ -67,6 +67,11 @@ pub fn freedesktop_active() -> bool {
     matches!(*MODE.lock().unwrap_or_else(|e| e.into_inner()), Mode::System | Mode::Theme(_))
 }
 
+/// True while a custom folder icon pack supplies the icons.
+pub fn custom_pack_active() -> bool {
+    matches!(*MODE.lock().unwrap_or_else(|e| e.into_inner()), Mode::Folder(_))
+}
+
 /// Re-reads installed themes and the desktop setting.
 pub fn rescan() {
     *THEMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -545,5 +550,18 @@ mod tests {
         assert_eq!(l.theme, "Nonexistent-theme");
         let names = l.sample_names(&SAMPLES[2]);
         assert_eq!(names[0], "folder-download");
+    }
+
+    #[test]
+    fn parse_setting_handles_builtin_system_theme_and_folder() {
+        assert_eq!(parse_setting("builtin"), Mode::Builtin);
+        assert_eq!(parse_setting("system"), Mode::System);
+        assert_eq!(parse_setting("theme:Papirus"), Mode::Theme("Papirus".into()));
+        assert_eq!(parse_setting("my-pack"), Mode::Folder("my-pack".into()));
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            assert_eq!(parse_setting(""), Mode::System);
+        } else {
+            assert_eq!(parse_setting(""), Mode::Builtin);
+        }
     }
 }

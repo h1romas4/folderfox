@@ -40,5 +40,7 @@
     <string>FolderFox uses your Documents folder to browse, search and manage files there.</string>
     <key>NSDownloadsFolderUsageDescription</key>
     <string>FolderFox uses your Downloads folder to browse, search and manage downloaded files.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>FolderFox uses Apple Events to run package installation commands in your terminal app.</string>
 </dict>
 </plist>

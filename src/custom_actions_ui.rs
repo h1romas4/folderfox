@@ -361,19 +361,6 @@ impl ActionEntry {
     }
 }
 
-/// Enabled actions that apply to every item of the selection.
-#[allow(dead_code)]
-pub fn matching_entries(items: &[(PathBuf, bool)]) -> Vec<ActionEntry> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-    load_store()
-        .actions
-        .into_iter()
-        .filter(|entry| entry.enabled && items.iter().all(|(path, is_dir)| entry.applies_to(path, *is_dir)))
-        .collect()
-}
-
 /// Enabled actions that apply to every item of the selection. `files.len()`
 /// paths with `selection_dirs` folders is enough to decide without stat'ing
 /// any path again on the UI thread.

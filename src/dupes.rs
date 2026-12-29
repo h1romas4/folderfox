@@ -1,6 +1,5 @@
 //! 3-stage Duplicate File Finder modal: groups by size, head+tail hash, and full SHA-256.
 
-use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -159,21 +158,6 @@ pub fn open_view(
     cx: &mut App,
 ) -> Entity<DupesView> {
     cx.new(|cx| DupesView::new(dir, reveal, on_changed, cx))
-}
-
-/// Opens the duplicate finder modal for `dir`.
-#[allow(dead_code)]
-pub fn open(
-    dir: PathBuf,
-    reveal: RevealCallback,
-    on_changed: ChangedCallback,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let view = cx.new(|cx| DupesView::new(dir, reveal, on_changed, cx));
-    window.open_resizable_centered(cx, ResizableSpec::design(680., 600., 460., 340.), move |dialog, _, _| {
-        dialog.title(tr("Поиск дубликатов")).child(view.clone())
-    });
 }
 
 pub struct DupesView {

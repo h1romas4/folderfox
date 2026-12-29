@@ -1081,9 +1081,13 @@ fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, p
     }
     // PATH lookup only when some file is audio/video.
     let needs_ffmpeg = files.iter().any(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p)));
-    let offers = crate::convert::offers(files, needs_ffmpeg && crate::convert::ffmpeg_path(&g.convert).is_some());
+    let ffmpeg_found = crate::convert::ffmpeg_path(&g.convert).is_some();
+    let all_need_ffmpeg =
+        needs_ffmpeg && files.iter().all(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p)));
+    let offers = crate::convert::offers(files, needs_ffmpeg && ffmpeg_found);
     let photos = files.iter().all(|p| crate::convert_craft::is_photo(&crate::convert::ext_of(p)));
-    if offers.is_empty() && !photos {
+    let missing_ffmpeg = all_need_ffmpeg && !ffmpeg_found;
+    if offers.is_empty() && !photos && !missing_ffmpeg {
         return;
     }
     let (offers, files, pane) = (Rc::new(offers), files.to_vec(), pane.clone());
@@ -1091,6 +1095,15 @@ fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, p
         let (offers, files, pane) = (offers.clone(), files.clone(), pane.clone());
         let icon = Some(Lucide::ArrowRightLeft.into());
         menu.submenu_with_icon(icon, tr("Конвертировать в"), window, cx, move |mut sub, _, _| {
+            if missing_ffmpeg {
+                return sub.item(
+                    PopupMenuItem::new(tr("Нужен ffmpeg — см. Настройки → Программы"))
+                        .icon(Lucide::Settings)
+                        .on_click(|_, window, cx| {
+                            window.defer(cx, |window, cx| crate::settings::open_programs(window, cx));
+                        }),
+                );
+            }
             for offer in offers.iter() {
                 let label = if offer.lossy { trf("{} (с потерями)", &[&offer.label]) } else { offer.label.clone() };
                 let (offer, files) = (offer.clone(), files.clone());

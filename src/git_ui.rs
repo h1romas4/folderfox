@@ -589,11 +589,6 @@ pub fn title(page: &Path) -> String {
     }
 }
 
-#[allow(dead_code)]
-pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
-    open_at(dir, None, window, cx);
-}
-
 /// Opens the history of one file, or the authors of its lines.
 pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
     let path = path.to_path_buf();

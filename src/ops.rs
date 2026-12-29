@@ -609,7 +609,7 @@ fn run_inner(
             let _ = tx.send(Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into()));
             return rx;
         }
-        if sources.iter().any(|s| crate::util::path_starts_with(&arc, s)) {
+        if sources.iter().any(|s| crate::util::is_same_or_inside(&arc, s)) {
             let _ = tx.send(Err(tr("нельзя добавить архив в самого себя").into()));
             return rx;
         }
@@ -643,7 +643,7 @@ fn run_inner(
         .any(|p| matches!(crate::location::Location::parse(p), crate::location::Location::Shell(_)));
     if let (FileOp::Copy | FileOp::Move, Some(d)) = (op, &dest) {
         // A folder into itself or one of its subfolders would scramble it.
-        if sources.iter().any(|s| crate::util::path_starts_with(d, s)) {
+        if sources.iter().any(|s| crate::util::is_same_or_inside(d, s)) {
             let _ = tx.send(Err(tr("нельзя копировать или перемещать папку в саму себя").into()));
             return rx;
         }
@@ -952,8 +952,14 @@ impl<T> MtpPartialTracker<T> {
 /// Windows: Windows Terminal, else cmd; Linux: $TERMINAL and the usual terminals.
 pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    if custom == Some("/usr/bin/open -b com.apple.Terminal {dir}") {
-        return crate::macos::open(&["-b", "com.apple.Terminal"], &[dir.to_owned()]);
+    if let Some(custom) = custom.map(str::trim).filter(|c| !c.is_empty()) {
+        let parts = split_command(custom);
+        if parts.first().map(String::as_str) == Some(crate::macos::OPEN)
+            && matches!(parts.get(1).map(String::as_str), Some("-a" | "-b"))
+            && let Some(app_arg) = parts.get(2)
+        {
+            return crate::macos::open(&[&parts[1], app_arg], &[dir.to_owned()]);
+        }
     }
     use std::process::Command;
     #[cfg(not(windows))]
@@ -1020,7 +1026,7 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos::open(&["-b", "com.apple.Terminal"], &[dir.to_owned()])
+        crate::macos::open_in_terminal(dir)
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -2758,6 +2764,17 @@ mod imp {
                 Some(&job.done_files),
             );
         }
+        #[cfg(target_os = "macos")]
+        if op == FileOp::DeletePermanently {
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
+            return delete_tree_progress(
+                sources,
+                &|| job.proceed(),
+                Some(&job.total_files),
+                Some(&job.done_files),
+                Some(&job.current),
+            );
+        }
         job.total_files.store(sources.len() as u64, Relaxed);
         for src in sources {
             if !job.proceed() {
@@ -2773,6 +2790,118 @@ mod imp {
             job.done_files.fetch_add(1, Relaxed);
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn delete_tree_progress(
+        sources: &[PathBuf],
+        proceed: &dyn Fn() -> bool,
+        total_files: Option<&std::sync::atomic::AtomicU64>,
+        done_files: Option<&std::sync::atomic::AtomicU64>,
+        current: Option<&std::sync::Mutex<String>>,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Pass 1: count entries iteratively without following symlinks.
+        let mut count = 0u64;
+        let mut walk: Vec<PathBuf> = sources.iter().rev().cloned().collect();
+        while let Some(path) = walk.pop() {
+            if !proceed() {
+                return Err(tr("отменено").into());
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            count += 1;
+            if meta.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&path) {
+                    for entry in rd.flatten() {
+                        walk.push(entry.path());
+                    }
+                }
+            }
+        }
+        if let Some(total) = total_files {
+            total.store(count, Relaxed);
+        }
+        // Pass 2: iterative post-order deletion with pause/cancel checks.
+        let mut stack: Vec<(PathBuf, bool, bool)> = sources
+            .iter()
+            .rev()
+            .filter_map(|p| {
+                let meta = std::fs::symlink_metadata(p).ok()?;
+                Some((p.clone(), meta.is_dir(), false))
+            })
+            .collect();
+        while let Some((path, is_dir, entered)) = stack.pop() {
+            if !proceed() {
+                return Err(tr("отменено").into());
+            }
+            if is_dir && !entered {
+                stack.push((path.clone(), true, true));
+                let rd = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("{}: {e}", path.display())),
+                };
+                for entry in rd {
+                    let entry = entry.map_err(|e| format!("{}: {e}", path.display()))?;
+                    let child = entry.path();
+                    let child_is_dir = std::fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir());
+                    stack.push((child, child_is_dir, false));
+                }
+                continue;
+            }
+            if let Some(cur) = current {
+                *cur.lock().unwrap_or_else(|e| e.into_inner()) =
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            }
+            let res = if is_dir {
+                std::fs::remove_dir(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match res {
+                Ok(()) => {
+                    if let Some(done) = done_files {
+                        done.fetch_add(1, Relaxed);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn iterative_delete_reports_progress_respects_cancel_and_preserves_symlink_target() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target_file = outside.path().join("keep.txt");
+        std::fs::write(&target_file, b"keep").unwrap();
+
+        let root = dir.path().join("tree");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_file, root.join("link")).unwrap();
+
+        let total = AtomicU64::new(0);
+        let done = AtomicU64::new(0);
+        let cur = std::sync::Mutex::new(String::new());
+        delete_tree_progress(std::slice::from_ref(&root), &|| true, Some(&total), Some(&done), Some(&cur)).unwrap();
+        assert!(!root.exists());
+        assert!(target_file.exists(), "symlink target must not be deleted");
+        assert!(total.load(Relaxed) >= 4);
+        assert_eq!(done.load(Relaxed), total.load(Relaxed));
+
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("f.txt"), b"x").unwrap();
+        let err = delete_tree_progress(std::slice::from_ref(&blocked), &|| false, Some(&total), Some(&done), Some(&cur));
+        assert!(err.is_err());
+        assert!(blocked.join("f.txt").exists());
     }
 
     fn remove(path: &Path) -> std::io::Result<()> {

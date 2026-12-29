@@ -3152,3 +3152,19 @@ Alt — примерка (без записи)	Alt — preview drop (read-only)
 {}. Проверьте прежний файл в {} и {}	{}. Check the original file in {} and {}
 {}. Не удалось восстановить прежний файл из {} ({}), проверьте {} и {}	{}. Could not restore the original from {} ({}), check {} and {}
 Immich: добавление фото в альбом не подтверждено	Immich: the photo was not confirmed as added to the album
+Автоматически проверять обновления	Automatically check for updates
+Проверяет новые версии в фоне; установка выполняется вручную со страницы релиза.	Checks for new versions in the background; updates are installed manually from the release page.
+Нужен ffmpeg — см. Настройки → Программы	Requires ffmpeg — see Settings → Programs
+Время ожидания операции истекло	Operation timed out
+Homebrew	Homebrew
+{} — скопируйте команду и выполните в терминале.	{} — copy the command and run it in a terminal.
+кадры видео и конвертация аудио и видео	video thumbnails and audio/video conversion
+Не удалось подобрать свободное имя для «{}»	Could not find a free name for “{}”
+копирование метаданных	copying metadata
+Том занят	Volume is busy
+Том занят: {}	Volume is busy: {}
+Нет разрешения управлять Терминалом (Настройки → Конфиденциальность → Автоматизация)	Permission to control Terminal is denied (System Settings → Privacy & Security → Automation)
+Не удалось запустить команду в Терминале	Could not run the command in Terminal
+Ошибка поиска: {}	Search error: {}
+Не удалось открыть вывод процесса	Could not open process output
+Не удалось открыть поток ошибок процесса	Could not open process error stream

@@ -17,11 +17,19 @@ pub struct Page {
     /// Programs being downloaded or removed.
     busy: Vec<&'static str>,
     note: Option<(bool, SharedString)>,
+    #[cfg(target_os = "macos")]
+    has_brew: bool,
 }
 
 impl Page {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let page = Self { tools: None, busy: Vec::new(), note: None };
+        let page = Self {
+            tools: None,
+            busy: Vec::new(),
+            note: None,
+            #[cfg(target_os = "macos")]
+            has_brew: false,
+        };
         page.look(cx);
         page
     }
@@ -29,14 +37,23 @@ impl Page {
     /// Looks the programs up again, off the UI thread.
     pub fn look(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let tools = cx
+            let (tools, has_brew) = cx
                 .background_spawn(async {
+                    crate::player::look_again();
                     deps::warm();
-                    crate::about::detect()
+                    let tools = crate::about::detect();
+                    let has_brew = cfg!(target_os = "macos") && crate::util::find_executable("brew").is_some();
+                    (tools, has_brew)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.tools = Some(tools);
+                #[cfg(target_os = "macos")]
+                {
+                    this.has_brew = has_brew;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = has_brew;
                 cx.notify();
             });
         })
@@ -170,6 +187,7 @@ impl Render for Page {
         };
         list = list.child(v_flex().children(tools.iter().map(|t| self.row(t, cx)).collect::<Vec<_>>()));
         // Those without a download here: packages of the distribution.
+        let has_deps = tools.iter().any(|t| t.dep.is_some());
         let absent: Vec<&str> = tools.iter().filter(|t| !t.found && t.dep.is_none()).map(|t| t.name).collect();
         let command = (!cfg!(windows)).then(|| deps::packages(&absent)).flatten();
         self.tools = Some(tools);
@@ -191,14 +209,14 @@ impl Render for Page {
                 .clone()
                 .map(|(good, text)| div().text_sm().text_color(if good { muted } else { danger }).child(text)),
         );
-        list = list.child(small(tr("Скачиваются официальные сборки с GitHub в папку FolderFox, без прав администратора. Версия и контрольная сумма каждой записаны в самой программе: подменённый файл не установится. Ход виден в списке операций.").into()));
+        if has_deps {
+            list = list.child(small(tr("Скачиваются официальные сборки с GitHub в папку FolderFox, без прав администратора. Версия и контрольная сумма каждой записаны в самой программе: подменённый файл не установится. Ход виден в списке операций.").into()));
+        }
         let mut out = v_flex().gap_4().child(list);
         if let Some(command) = command {
             let copy = command.clone();
             #[cfg(target_os = "macos")]
-            let install_cmd = command.clone();
-            #[cfg(target_os = "macos")]
-            let has_brew = crate::util::find_executable("brew").is_some();
+            let (install_cmd, has_brew) = (command.clone(), self.has_brew);
             out = out.child(
                 card("Пакеты системы", cx)
                     .child(small(tr("Остальное ставится из пакетов вашей системы. Выполните в терминале:").into()))
@@ -210,14 +228,36 @@ impl Render for Page {
                             .when(cfg!(target_os = "macos"), |row| {
                                 #[cfg(target_os = "macos")]
                                 {
-                                    row.child(Button::new("programs-install").small().primary().label(tr("Установить")).on_click(
-                                        move |_, _, _| {
+                                    let label = if has_brew { tr("Установить") } else { tr("Homebrew") };
+                                    row.child(Button::new("programs-install").small().primary().label(label).on_click(
+                                        cx.listener(move |_, _, _, cx| {
                                             if has_brew {
-                                                let _ = crate::macos::run_in_terminal(&install_cmd);
+                                                let cmd = install_cmd.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_spawn(async move {
+                                                            crate::macos::run_in_terminal(&cmd)
+                                                        })
+                                                        .await;
+                                                    if let Err(e) = res {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            this.note = Some((
+                                                                false,
+                                                                format!(
+                                                                    "{} — скопируйте команду и выполните в терминале.",
+                                                                    crate::i18n::say(&e)
+                                                                )
+                                                                .into(),
+                                                            ));
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                })
+                                                .detach();
                                             } else {
                                                 let _ = crate::ops::open(std::path::Path::new("https://brew.sh"));
                                             }
-                                        },
+                                        }),
                                     ))
                                 }
                                 #[cfg(not(target_os = "macos"))]

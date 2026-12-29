@@ -57,6 +57,9 @@ impl Tool {
     }
 
     fn find_source(self, client: &ureq::Agent, ctl: &Ctl) -> Result<Source, Stop> {
+        if !can_auto_download(std::env::consts::OS, std::env::consts::ARCH, self) {
+            return Err(missing_manual_tool_error(self));
+        }
         let windows = cfg!(windows);
         match self {
             Tool::YtDlp => github(client, ctl, "yt-dlp/yt-dlp", if windows { "yt-dlp.exe" } else { "yt-dlp_linux" }, None),
@@ -126,12 +129,62 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Full path of a program in PATH.
+/// Whether the pinned release assets below match `(os, arch, tool)`.
+/// Every pinned download is x86_64-only; macOS and ARM64 platforms must use
+/// a system-installed binary instead of downloading a foreign-architecture one.
+fn can_auto_download(os: &str, arch: &str, tool: Tool) -> bool {
+    match (os, arch, tool) {
+        ("windows", "x86_64", _) => true,
+        ("linux", "x86_64", Tool::YtDlp | Tool::GalleryDl | Tool::Deno) => true,
+        _ => false,
+    }
+}
+
+fn missing_manual_tool_error(tool: Tool) -> Stop {
+    if cfg!(target_os = "macos") {
+        return Stop::Failed(format!("{} is required on PATH on macOS", tool.name()));
+    }
+    if tool == Tool::Aria2 && !cfg!(windows) {
+        let text = t(
+            "torrents and FTP need aria2: install the aria2 package",
+            "для торрентов и FTP нужен aria2: установите пакет aria2",
+        );
+        return Stop::Failed(text.into());
+    }
+    Stop::Failed(format!(
+        "{} ({}-{}): {}",
+        tool.name(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        t(
+            "no automatic download for this architecture; install it on PATH",
+            "для этой архитектуры нет автоскачивания; установите программу в PATH",
+        )
+    ))
+}
+
+fn search_dirs(path_env: Option<&std::ffi::OsStr>, include_macos_defaults: bool) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path_env
+        .map(|p| std::env::split_paths(p).filter(|d| d.is_absolute()).collect())
+        .unwrap_or_default();
+    if include_macos_defaults {
+        for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(extra);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Full path of a program in PATH (plus Homebrew prefixes on macOS, where GUI
+/// apps inherit a minimal PATH without `/opt/homebrew/bin` or `/usr/local/bin`).
 pub fn in_path(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|d| d.is_absolute())
+    let path = std::env::var_os("PATH");
+    search_dirs(path.as_deref(), cfg!(target_os = "macos"))
+        .into_iter()
         .map(|d| d.join(&file))
         .find(|p| {
             if !p.is_file() {
@@ -159,21 +212,8 @@ pub fn ensure(
     ctl: &Ctl,
     report: Report,
 ) -> Result<PathBuf, Stop> {
-    if cfg!(target_os = "macos") {
-        // The pinned download sources below are for Windows and Linux only.
-        return in_path(tool.name()).ok_or_else(|| {
-            Stop::Failed(format!("{} is required on PATH on macOS", tool.name()))
-        });
-    }
-    if tool == Tool::Aria2 && !cfg!(windows) {
-        // There are no official builds for Linux.
-        return in_path("aria2c").ok_or_else(|| {
-            let text = t(
-                "torrents and FTP need aria2: install the aria2 package",
-                "для торрентов и FTP нужен aria2: установите пакет aria2",
-            );
-            Stop::Failed(text.into())
-        });
+    if !can_auto_download(std::env::consts::OS, std::env::consts::ARCH, tool) {
+        return in_path(tool.name()).ok_or_else(|| missing_manual_tool_error(tool));
     }
     // Two downloads may want the same tool at once.
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -375,6 +415,29 @@ mod tests {
         assert_eq!(sum_of(&list, "gallery-dl.exe"), Some("b".repeat(64)));
         assert_eq!(sum_of(&list, "gallery-dl.bin"), Some(a));
         assert_eq!(sum_of(&list, "x"), None);
+    }
+
+    #[test]
+    fn auto_download_guards_architecture_and_os() {
+        for tool in [Tool::YtDlp, Tool::GalleryDl, Tool::Deno, Tool::Aria2] {
+            assert!(!can_auto_download("macos", "aarch64", tool));
+            assert!(!can_auto_download("macos", "x86_64", tool));
+            assert!(!can_auto_download("linux", "aarch64", tool));
+            assert!(!can_auto_download("windows", "aarch64", tool));
+            assert!(can_auto_download("windows", "x86_64", tool));
+            assert_eq!(can_auto_download("linux", "x86_64", tool), tool != Tool::Aria2);
+        }
+    }
+
+    #[test]
+    fn macos_search_dirs_include_homebrew_prefixes() {
+        let dirs = search_dirs(Some(std::ffi::OsStr::new("/usr/bin:/bin")), true);
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        let empty = search_dirs(None, true);
+        assert_eq!(empty, vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+        let linux = search_dirs(Some(std::ffi::OsStr::new("/usr/bin")), false);
+        assert_eq!(linux, vec![PathBuf::from("/usr/bin")]);
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub fn has_waiting_user_job() -> bool {
 pub fn disk_key(path: &Path) -> String {
     // One slot per cloud account: its link is the bottleneck.
     if let Some((acc, _)) = crate::cloud_vfs::parse(path) {
-        return format!("cloud:{acc}");
+        return format!("cloud:{}", crate::cloud_vfs::canonical(&acc));
     }
     #[cfg(windows)]
     {
@@ -2278,6 +2278,7 @@ fn run_relative_copy_impl(
                 job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+        let _ = preserve_file_metadata_fd(&src_file, &output, false);
         if let Some(t) = modified {
             let _ = output.set_modified(t);
         }
@@ -2742,6 +2743,7 @@ fn run_relative_copy_impl(
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
 
+    let motw = folderfox_archive::read_motw(&src_file_path);
     let publish_res = (|| -> std::io::Result<()> {
         loop {
             if !job.proceed() {
@@ -2862,7 +2864,7 @@ fn run_relative_copy_impl(
     } else if let Ok(post_meta) = output.metadata() {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&hasher.finalize());
-        let copied = crate::history::CopiedFile::from_open_file(target, &post_meta, Some(digest));
+        let copied = crate::history::CopiedFile::from_open_file(target.clone(), &post_meta, Some(digest));
         crate::history::record_for_window(
             job.window,
             crate::history::UndoEntry::CopyManifest {
@@ -2872,6 +2874,9 @@ fn run_relative_copy_impl(
         );
     }
     drop(output);
+    if let Some(motw) = motw {
+        folderfox_archive::write_motw(&target, &motw);
+    }
     drop(pinned_dirs);
     Ok(())
 }
@@ -3033,7 +3038,7 @@ fn run_planned_job(
                 if *cnt > 1 {
                     root_colliding = true;
                 }
-            } else if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
+            } else if std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
                 match job.decide_between(src, &target) {
                     Conflict::Skip => {
                         job.record_skipped(crate::fs::display_name(src));
@@ -3385,6 +3390,12 @@ fn run_planned_job(
                         replace_expected = None;
                     }
                     Conflict::Replace => {
+                        if tm.is_dir() {
+                            return Err(trf(
+                                "«{}» — это папка: заменить её файлом нельзя",
+                                &[&crate::fs::display_name(&to)],
+                            ));
+                        }
                         replace_expected = Some(FileStamp::of(&tm));
                     }
                 }
@@ -3985,6 +3996,162 @@ fn replacement_rechecks_displaced_file_and_restores_a_new_arrival() {
     assert!(!part.exists());
 }
 
+#[cfg(unix)]
+fn is_tolerable_metadata_err(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(code)
+            if code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::EINVAL
+                || code == libc::ENOSYS
+    )
+}
+
+/// Preserves extended attributes, ACLs, BSD flags, and stat metadata on macOS via
+/// `fcopyfile(..., COPYFILE_METADATA)`. Best-effort on Copy; on Move, errors other
+/// than unsupported filesystem (`ENOTSUP`/`EOPNOTSUPP`/`EINVAL`/`ENOSYS`) fail
+/// closed so the source file is preserved.
+#[cfg(target_os = "macos")]
+fn preserve_file_metadata_fd(
+    src: &std::fs::File,
+    dst: &std::fs::File,
+    strict_move: bool,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: both descriptors are open for the duration of the call and `state` is NULL.
+    let rc = unsafe {
+        libc::fcopyfile(src.as_raw_fd(), dst.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_METADATA)
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if !strict_move || is_tolerable_metadata_err(&err) {
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Copies `user.*` extended attributes between open file descriptors on Linux
+/// using `flistxattr` / `fgetxattr` / `fsetxattr` (no external crate required).
+#[cfg(target_os = "linux")]
+fn copy_user_xattrs_linux(src: &std::fs::File, dst: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    const MAX_LIST_BYTES: usize = 64 * 1024;
+    const MAX_VAL_BYTES: usize = 64 * 1024;
+    let (src_fd, dst_fd) = (src.as_raw_fd(), dst.as_raw_fd());
+
+    let mut list_buf: Vec<u8>;
+    let list_len = {
+        let mut attempt = 0;
+        loop {
+            // SAFETY: querying length with NULL buffer and 0 size is defined by flistxattr(2).
+            let need = unsafe { libc::flistxattr(src_fd, std::ptr::null_mut(), 0) };
+            if need < 0 {
+                let err = std::io::Error::last_os_error();
+                return if is_tolerable_metadata_err(&err) { Ok(()) } else { Err(err) };
+            }
+            if need == 0 {
+                return Ok(());
+            }
+            let cap = (need as usize).min(MAX_LIST_BYTES);
+            list_buf = vec![0u8; cap];
+            // SAFETY: `list_buf` is valid for `cap` writable bytes.
+            let got = unsafe { libc::flistxattr(src_fd, list_buf.as_mut_ptr().cast(), cap) };
+            if got >= 0 {
+                break got as usize;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) && attempt < 2 && cap < MAX_LIST_BYTES {
+                attempt += 1;
+                continue;
+            }
+            return if is_tolerable_metadata_err(&err) || err.raw_os_error() == Some(libc::ERANGE) {
+                Ok(())
+            } else {
+                Err(err)
+            };
+        }
+    };
+
+    let mut val_buf = Vec::new();
+    for raw_name in list_buf[..list_len].split(|&b| b == 0) {
+        if !raw_name.starts_with(b"user.") {
+            continue;
+        }
+        let Ok(cname) = std::ffi::CString::new(raw_name) else { continue };
+        // SAFETY: `cname` is NUL-terminated; querying value size with NULL buffer.
+        let need = unsafe { libc::fgetxattr(src_fd, cname.as_ptr(), std::ptr::null_mut(), 0) };
+        if need < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOENT))
+                || is_tolerable_metadata_err(&err)
+            {
+                continue;
+            }
+            return Err(err);
+        }
+        let need = need as usize;
+        if need > MAX_VAL_BYTES {
+            continue;
+        }
+        val_buf.resize(need, 0);
+        let got = if need == 0 {
+            0
+        } else {
+            // SAFETY: `cname` is NUL-terminated and `val_buf` holds `need` writable bytes.
+            let r = unsafe {
+                libc::fgetxattr(src_fd, cname.as_ptr(), val_buf.as_mut_ptr().cast(), need)
+            };
+            if r < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOENT | libc::ERANGE))
+                    || is_tolerable_metadata_err(&err)
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+            r as usize
+        };
+        // SAFETY: `cname` is NUL-terminated and `val_buf[..got]` is valid for reads.
+        let rc = unsafe {
+            libc::fsetxattr(dst_fd, cname.as_ptr(), val_buf.as_ptr().cast(), got, 0)
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if is_tolerable_metadata_err(&err) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn preserve_file_metadata_fd(
+    src: &std::fs::File,
+    dst: &std::fs::File,
+    strict_move: bool,
+) -> std::io::Result<()> {
+    match copy_user_xattrs_linux(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) if !strict_move => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn preserve_file_metadata_fd(
+    _src: &std::fs::File,
+    _dst: &std::fs::File,
+    _strict_move: bool,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn copy_file_via_checked(
     job: &Job,
     from: &Path,
@@ -4068,6 +4235,9 @@ fn copy_file_via_checked(
                 job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+        #[cfg(unix)]
+        preserve_file_metadata_fd(&input, &output, job.op == FileOp::Move)
+            .map_err(|e| step_error(e, tr("копирование метаданных"), to))?;
         if let Some(t) = modified {
             let _ = output.set_modified(t);
         }
@@ -4077,6 +4247,10 @@ fn copy_file_via_checked(
             output.sync_all().map_err(write)?;
         }
         drop(output);
+        #[cfg(windows)]
+        if let Some(motw) = folderfox_archive::read_motw(from) {
+            folderfox_archive::write_motw(&part, &motw);
+        }
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());
         }
@@ -5537,6 +5711,104 @@ mod unix_copy_tests {
         assert_eq!(std::fs::read(&target_file).unwrap(), b"payload");
         let entries: Vec<_> = std::fs::read_dir(r_dst.join("sub")).unwrap().collect();
         assert_eq!(entries.len(), 1, "no leftover .part files after replace");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_over_directory_rejects_immediately() {
+        let dir = std::env::temp_dir().join(format!("folderfox-replace-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(dst.join("item")).unwrap();
+        let src_file = src.join("item");
+        std::fs::write(&src_file, b"file-data").unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src_file), dst.clone());
+        *job.policy.lock().unwrap() = Some(Conflict::Replace);
+        let err = run_planned_job(&job, std::slice::from_ref(&src_file), &dst, &mut Done::default()).unwrap_err();
+        assert!(err.contains("папка"), "expected folder error, got: {err}");
+        assert!(dst.join("item").is_dir());
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "no leftover .part files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_directory_over_existing_file_uses_conflict_policy() {
+        let dir = std::env::temp_dir().join(format!("folderfox-copydir-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src").join("docs");
+        let dst = dir.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dst.join("docs"), b"existing-file").unwrap();
+
+        // Skip leaves the existing file untouched and skips the directory.
+        let job_skip = new_job(FileOp::Copy, std::slice::from_ref(&src_dir), dst.clone());
+        *job_skip.policy.lock().unwrap() = Some(Conflict::Skip);
+        run_planned_job(&job_skip, std::slice::from_ref(&src_dir), &dst, &mut Done::default()).unwrap();
+        assert_eq!(std::fs::read(dst.join("docs")).unwrap(), b"existing-file");
+        assert_eq!(job_skip.skipped_count.load(Ordering::Relaxed), 1);
+
+        // Rename copies the directory under a free name while keeping the existing file.
+        let job_ren = new_job(FileOp::Copy, std::slice::from_ref(&src_dir), dst.clone());
+        *job_ren.policy.lock().unwrap() = Some(Conflict::Rename);
+        run_planned_job(&job_ren, std::slice::from_ref(&src_dir), &dst, &mut Done::default()).unwrap();
+        assert_eq!(std::fs::read(dst.join("docs")).unwrap(), b"existing-file");
+        let copied_dir = std::fs::read_dir(&dst)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .expect("renamed directory must exist");
+        assert_eq!(std::fs::read(copied_dir.path().join("a.txt")).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_key_canonicalizes_cloud_account() {
+        assert_eq!(
+            disk_key(Path::new("cloud://plugin:rclone/remote/a.txt")),
+            "cloud:plugin:rclone"
+        );
+    }
+
+    #[test]
+    fn metadata_error_classification_and_linux_xattr_copy() {
+        assert!(is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::ENOTSUP)));
+        assert!(is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::ENOSYS)));
+        assert!(!is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::EIO)));
+        assert!(!is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::ENOSPC)));
+
+        let dir = std::env::temp_dir().join(format!("folderfox-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"payload").unwrap();
+        let f_src = std::fs::OpenOptions::new().read(true).write(true).open(&src).unwrap();
+        let name = std::ffi::CString::new("user.folderfox.tag").unwrap();
+        let val = b"important";
+        let rc = unsafe {
+            use std::os::fd::AsRawFd as _;
+            libc::fsetxattr(f_src.as_raw_fd(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
+        };
+        drop(f_src);
+        if rc == 0 {
+            let job = new_job(FileOp::Copy, std::slice::from_ref(&src), dir.clone());
+            let mut buf = vec![0u8; 4096];
+            let part = dir.join(".part-xattr");
+            copy_file_via_checked(&job, &src, &dst, &mut buf, part, None).unwrap();
+            let f_dst = std::fs::File::open(&dst).unwrap();
+            let mut got = vec![0u8; 64];
+            let n = unsafe {
+                use std::os::fd::AsRawFd as _;
+                libc::fgetxattr(f_dst.as_raw_fd(), name.as_ptr(), got.as_mut_ptr().cast(), got.len())
+            };
+            assert_eq!(n, val.len() as isize);
+            assert_eq!(&got[..val.len()], val);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3152,3 +3152,19 @@ Alt — примерка (без записи)	Alt — Ablagevorschau (schreibge
 {}. Проверьте прежний файл в {} и {}	{}. Bitte die ursprüngliche Datei in {} und {} prüfen
 {}. Не удалось восстановить прежний файл из {} ({}), проверьте {} и {}	{}. Wiederherstellung aus {} fehlgeschlagen ({}), bitte {} und {} prüfen
 Immich: добавление фото в альбом не подтверждено	Immich: Hinzufügen des Fotos zum Album wurde nicht bestätigt
+Автоматически проверять обновления	Automatisch nach Updates suchen
+Проверяет новые версии в фоне; установка выполняется вручную со страницы релиза.	Sucht im Hintergrund nach neuen Versionen; die Installation erfolgt manuell über die Release-Seite.
+Нужен ffmpeg — см. Настройки → Программы	ffmpeg erforderlich — siehe Einstellungen → Programme
+Время ожидания операции истекло	Zeitüberschreitung bei der Operation
+Homebrew	Homebrew
+{} — скопируйте команду и выполните в терминале.	{} — kopieren Sie den Befehl und führen Sie ihn im Terminal aus.
+кадры видео и конвертация аудио и видео	Videovorschaubilder sowie Audio- und Videokonvertierung
+Не удалось подобрать свободное имя для «{}»	Kein freier Name für „{}“ gefunden
+копирование метаданных	Metadaten kopieren
+Том занят	Volume ist belegt
+Том занят: {}	Volume ist belegt: {}
+Нет разрешения управлять Терминалом (Настройки → Конфиденциальность → Автоматизация)	Keine Berechtigung zur Steuerung von Terminal (Systemeinstellungen → Datenschutz & Sicherheit → Automation)
+Не удалось запустить команду в Терминале	Befehl konnte nicht im Terminal ausgeführt werden
+Ошибка поиска: {}	Suchfehler: {}
+Не удалось открыть вывод процесса	Prozessausgabe konnte nicht geöffnet werden
+Не удалось открыть поток ошибок процесса	Prozessfehlerausgabe konnte nicht geöffnet werden

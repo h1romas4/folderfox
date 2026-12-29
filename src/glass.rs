@@ -411,6 +411,18 @@ fn resolve(g: &Glass, bg: Rgb3, fg: Rgb3, muted: Rgb3, dark: bool, selection: Hs
     resolve_with(g, None, bg, fg, muted, dark, selection)
 }
 
+/// Forces an opaque backdrop when the OS Reduce Transparency setting is on.
+fn apply_reduce_transparency(
+    behind: WindowBackgroundAppearance,
+    reduce_transparency: bool,
+) -> WindowBackgroundAppearance {
+    if reduce_transparency {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        behind
+    }
+}
+
 fn resolve_with(
     g: &Glass,
     surface: Option<&crate::design::style::DesignSurface>,
@@ -419,6 +431,29 @@ fn resolve_with(
     muted: Rgb3,
     dark: bool,
     selection: Hsla,
+) -> Look {
+    resolve_with_accessibility(
+        g,
+        surface,
+        bg,
+        fg,
+        muted,
+        dark,
+        selection,
+        crate::sysaccent::reduce_transparency(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_accessibility(
+    g: &Glass,
+    surface: Option<&crate::design::style::DesignSurface>,
+    bg: Rgb3,
+    fg: Rgb3,
+    muted: Rgb3,
+    dark: bool,
+    selection: Hsla,
+    reduce_transparency: bool,
 ) -> Look {
     use crate::design::style::{ContrastPolicy, SurfaceMode};
 
@@ -513,6 +548,20 @@ fn resolve_with(
         opacity_pref = Some(1.0);
         raw_bottom = None;
         rim = 0.0;
+    }
+
+    let behind_before = m.behind;
+    m.behind = apply_reduce_transparency(m.behind, reduce_transparency);
+    if reduce_transparency && behind_before != WindowBackgroundAppearance::Opaque {
+        // Preserve theme background and contrast when disabling blur/transparency.
+        m.tint = bg;
+        m.weight = 1.0;
+        m.opacity = 1.0;
+        m.sheens.clear();
+        m.brushed = false;
+        m.use_wallpaper = false;
+        opacity_pref = Some(1.0);
+        raw_bottom = None;
     }
 
     let use_wallpaper = m.use_wallpaper;
@@ -1436,5 +1485,37 @@ mod tests {
             contrast_policy: ContrastPolicy::Warn,
         };
         assert!(!super::surface_is_active(&Glass { on: false, ..Default::default() }, Some(&off)));
+    }
+
+    #[test]
+    fn reduce_transparency_forces_opaque_and_preserves_blurred() {
+        use gpui_kit::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
+
+        assert_eq!(super::apply_reduce_transparency(Blurred, true), Opaque);
+        assert_eq!(super::apply_reduce_transparency(Blurred, false), Blurred);
+        assert_eq!(super::apply_reduce_transparency(Transparent, true), Opaque);
+        assert_eq!(super::apply_reduce_transparency(Transparent, false), Transparent);
+        assert_eq!(super::apply_reduce_transparency(MicaBackdrop, true), Opaque);
+        assert_eq!(super::apply_reduce_transparency(MicaBackdrop, false), MicaBackdrop);
+
+        let (bg, fg, muted) = (hex3(0x111111), hex3(0xE7E7E7), hex3(0xA1A1AA));
+        let sel = crate::themes::color(0xe5714a).opacity(0.18);
+        let g = Glass {
+            on: true,
+            preset: "frosted".into(),
+            opacity: Some(0.55),
+            contrast_policy: ContrastPolicy::Warn,
+            ..Default::default()
+        };
+        let reduced = super::resolve_with_accessibility(&g, None, bg, fg, muted, true, sel, true);
+        assert_eq!(reduced.behind, Opaque);
+        assert_eq!(reduced.opacity, 1.0);
+        assert_eq!(reduced.tint, bg);
+        assert!(!reduced.contrast_warning);
+        assert!(reduced.min_contrast >= TEXT);
+
+        let normal = super::resolve_with_accessibility(&g, None, bg, fg, muted, true, sel, false);
+        assert_eq!(normal.behind, Blurred);
+        assert_eq!(normal.opacity, 0.55);
     }
 }

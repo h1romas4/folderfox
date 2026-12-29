@@ -73,9 +73,103 @@ fn read_system_accent() -> Option<u32> {
         .and_then(|out| gnome_accent(&out))
 }
 
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+#[cfg(target_os = "macos")]
+fn read_system_accent() -> Option<u32> {
+    use objc2::msg_send;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    // Call via objc2 runtime so we do not rely on NSColor/NSColorSpace
+    // features that are not declared in Cargo.toml.
+    autoreleasepool(|_| {
+        let color_cls = AnyClass::get(c"NSColor")?;
+        let space_cls = AnyClass::get(c"NSColorSpace")?;
+        let accent: Option<Retained<AnyObject>> =
+            unsafe { msg_send![color_cls, controlAccentColor] };
+        let accent = accent?;
+        let srgb_space: Option<Retained<AnyObject>> =
+            unsafe { msg_send![space_cls, sRGBColorSpace] };
+        let srgb_space = srgb_space?;
+        let srgb: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*accent, colorUsingColorSpace: &*srgb_space] };
+        let srgb = srgb?;
+        let (mut r, mut g, mut b, mut a) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        unsafe {
+            let _: () = msg_send![
+                &*srgb,
+                getRed: &mut r as *mut f64,
+                green: &mut g as *mut f64,
+                blue: &mut b as *mut f64,
+                alpha: &mut a as *mut f64,
+            ];
+        }
+        srgb_to_rgb(r, g, b)
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn read_system_accent() -> Option<u32> {
     None
+}
+
+/// Converts finite sRGB channel values (clamped to `0.0..=1.0`) to `0xRRGGBB`.
+#[cfg(any(test, target_os = "macos"))]
+fn srgb_to_rgb(r: f64, g: f64, b: f64) -> Option<u32> {
+    if ![r, g, b].iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let q = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Some((q(r) << 16) | (q(g) << 8) | q(b))
+}
+
+/// Whether the OS accessibility setting asks apps to reduce transparency.
+#[cfg(target_os = "macos")]
+pub fn reduce_transparency() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+
+    // Call via msg_send! because the NSAccessibility category is not declared
+    // directly in Cargo.toml's objc2-app-kit features.
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceTransparency] }
+    })
+}
+
+/// Whether the OS accessibility setting asks apps to reduce transparency.
+#[cfg(not(target_os = "macos"))]
+pub fn reduce_transparency() -> bool {
+    false
+}
+
+/// Whether the OS accessibility setting asks apps to reduce motion.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn reduce_motion() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] }
+    })
+}
+
+/// Whether the OS accessibility setting asks apps to reduce motion.
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn reduce_motion() -> bool {
+    false
+}
+
+/// Whether macOS Liquid Glass (`NSGlassEffectView`) is available at runtime.
+/// Compile-safe on the macOS 15 SDK and deployment target 12.0.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn liquid_glass_available() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -218,5 +312,22 @@ mod tests {
     fn gnome_names() {
         assert_eq!(gnome_accent("'teal'\n"), Some(0x2190a4));
         assert_eq!(gnome_accent("'unknown'"), None);
+    }
+
+    #[test]
+    fn macos_srgb_conversion() {
+        assert_eq!(srgb_to_rgb(1.0, 0.0, 0.5), Some(0xff0080));
+        assert_eq!(srgb_to_rgb(-0.2, 0.5, 1.4), Some(0x0080ff));
+        assert_eq!(srgb_to_rgb(f64::NAN, 0.0, 0.0), None);
+        assert_eq!(srgb_to_rgb(0.0, f64::INFINITY, 0.0), None);
+    }
+
+    #[test]
+    fn accessibility_defaults_on_non_macos() {
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!reduce_transparency());
+            assert!(!reduce_motion());
+        }
     }
 }

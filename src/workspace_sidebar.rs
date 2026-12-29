@@ -7,6 +7,80 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 #[path = "sidebar_pins.rs"]
 mod sidebar_pins;
 
+#[cfg(not(target_os = "macos"))]
+static TRASH_REFRESH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_os = "macos"))]
+struct TrashRefreshGuard;
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for TrashRefreshGuard {
+    fn drop(&mut self) {
+        TRASH_REFRESH_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Starts at most one background timer task to refresh the Recycle Bin badge
+/// off the `render()` hot path, notifying windows only when the state flips.
+#[cfg(not(target_os = "macos"))]
+fn ensure_trash_refresh_loop(cx: &mut Context<Workspace>) {
+    if TRASH_REFRESH_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let _guard = TrashRefreshGuard;
+        let mut last = crate::trash::cached_non_empty();
+        loop {
+            crate::trash::refresh_non_empty_async();
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(5))
+                .await;
+            let now = crate::trash::cached_non_empty();
+            let alive = this
+                .update(cx, |_, cx| {
+                    if now != last {
+                        last = now;
+                        cx.refresh_windows();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Opens Finder's Trash folder on macOS.
+#[cfg(target_os = "macos")]
+fn open_macos_trash(window: &mut Window, cx: &mut App) {
+    let Some(trash_dir) = dirs::home_dir().map(|h| h.join(".Trash")) else {
+        window.push_notification(tr("Не удалось открыть"), cx);
+        return;
+    };
+    if let Err(e) = crate::macos::open(&["-a", "Finder"], &[trash_dir]) {
+        window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
+    }
+}
+
+/// True for a visible mounted volume directly under `/Volumes` on macOS.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_volume(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/Volumes"))
+        && path
+            .file_name()
+            .is_some_and(|name| !name.as_encoded_bytes().starts_with(b"."))
+}
+
 /// Maps an accent name (Russian or English) to its hex color.
 fn workspace_color_name(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
@@ -1562,11 +1636,12 @@ impl Workspace {
         let label_width = |text| crate::ui::text_width(window, text, &theme.font_family, 12., FontWeight::SEMIBOLD);
         let icon_switch = compact
             || self.sidebar_w < 120. + label_width(tr("Места").into()) + label_width(tr("Дерево").into());
-        let ui_dock = crate::settings::General::get(cx).ui;
-        if ui_dock.feat_recycle {
-            crate::trash::refresh_non_empty_async();
-        }
         let fg = theme.foreground;
+        let ui_dock = crate::settings::General::get(cx).ui;
+        #[cfg(not(target_os = "macos"))]
+        if ui_dock.feat_recycle {
+            ensure_trash_refresh_loop(cx);
+        }
         let switch: AnyElement = {
             h_flex()
                 .h(crate::ui::s(32.))
@@ -1822,14 +1897,24 @@ impl Workspace {
                 .border_color(border.opacity(0.6))
                 .child(tools)
                 .when(ui_dock.feat_recycle, |d| {
-                    let non_empty = crate::trash::cached_non_empty();
+                    let non_empty = !cfg!(target_os = "macos") && crate::trash::cached_non_empty();
                     let ws_open = cx.weak_entity();
                     let recycle = Button::new("sb-dock-recycle")
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .named_tooltip(trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)]))
+                        .named_tooltip(if cfg!(target_os = "macos") {
+                            tr("Корзина").to_string()
+                        } else {
+                            trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)])
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let _ = this;
+                                open_macos_trash(window, cx);
+                            }
+                            #[cfg(not(target_os = "macos"))]
                             this.navigate(PathBuf::from(crate::trash::URI), window, cx);
                         }))
                         .context_menu(move |mut menu, _, _| {
@@ -1838,18 +1923,28 @@ impl Workspace {
                                 PopupMenuItem::new(tr("Открыть корзину"))
                                     .icon(Lucide::Folder)
                                     .on_click(move |_, window, cx| {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let _ = open_ws;
+                                            open_macos_trash(window, cx);
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
                                         let _ = open_ws.update(cx, |this, cx| {
                                             this.navigate(PathBuf::from(crate::trash::URI), window, cx)
                                         });
                                     }),
                             );
-                            menu.item(
-                                PopupMenuItem::new(tr("Очистить корзину"))
-                                    .icon(Lucide::Trash)
-                                    .on_click(move |_, window, cx| {
-                                        crate::pane::confirm_empty_trash(None, None, window, cx);
-                                    }),
-                            )
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr("Очистить корзину"))
+                                        .icon(Lucide::Trash)
+                                        .on_click(move |_, window, cx| {
+                                            crate::pane::confirm_empty_trash(None, None, window, cx);
+                                        }),
+                                );
+                            }
+                            menu
                         });
                     d.child(
                         div()
@@ -2325,8 +2420,10 @@ impl Workspace {
                             let _ = this;
                         }))
                 });
-                // USB sticks and other removable drives known to udisks.
-                let unplug = (drive.kind == fs::DriveKind::Removable && drive.device.is_some()).then(|| {
+                // USB sticks and other removable drives known to udisks, plus
+                // mounted `/Volumes/*` entries on macOS (ejected via `fs::eject_device`).
+                let mac_volume = cfg!(target_os = "macos") && is_macos_volume(&drive.path);
+                let unplug = ((drive.kind == fs::DriveKind::Removable && drive.device.is_some()) || mac_volume).then(|| {
                     let d = drive.clone();
                     Button::new(("unplug", n))
                         .ghost()
@@ -2335,7 +2432,45 @@ impl Workspace {
                         .named_tooltip(tr("Извлечь"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.eject_removable(d.clone(), window, cx);
+                            if d.device.is_some() {
+                                this.eject_removable(d.clone(), window, cx);
+                                return;
+                            }
+                            let mut moved = false;
+                            for pane in this.all_panes() {
+                                if pane.read(cx).path.starts_with(&d.path) {
+                                    moved = true;
+                                    pane.update(cx, |p, cx| p.navigate(PathBuf::from(fs::HOME), window, cx));
+                                }
+                            }
+                            let target = d.path.to_string_lossy().into_owned();
+                            let disk = d.disk.clone();
+                            cx.spawn_in(window, async move |this, cx| {
+                                let result = cx
+                                    .background_spawn(async move { fs::eject_device(&target, disk.as_deref()) })
+                                    .await;
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    match result {
+                                        Ok(true) => window.push_notification(tr("Можно извлечь"), cx),
+                                        Ok(false) => {
+                                            window.push_notification(tr("Отключено, но питание не снято"), cx)
+                                        }
+                                        Err(e) => {
+                                            let mut msg =
+                                                trf("Не удалось извлечь: {}", &[&crate::i18n::say(&e)]);
+                                            if moved {
+                                                msg.push_str(&format!(
+                                                    " ({})",
+                                                    tr("панели переведены на главную")
+                                                ));
+                                            }
+                                            window.push_notification(msg, cx)
+                                        }
+                                    }
+                                    this.reload_drives(cx);
+                                });
+                            })
+                            .detach();
                         }))
                 });
                 let def_title = drive.title();

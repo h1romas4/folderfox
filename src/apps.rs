@@ -320,15 +320,16 @@ pub(crate) fn ext_mime(ext: &str) -> Option<&'static str> {
 /// MIME type of a file: `xdg-mime` (2 s limit), else by extension. Results are
 /// cached per path and mtime (content sniffing differs between files).
 pub fn mime_of(path: &Path) -> String {
-    if path.is_dir() {
-        return "inode/directory".into();
-    }
     static CACHE: Mutex<Vec<(PathBuf, Option<std::time::SystemTime>, String)>> = Mutex::new(Vec::new());
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let meta = std::fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     if let Ok(c) = CACHE.lock()
         && let Some((_, _, m)) = c.iter().find(|(p, t, _)| p == path && *t == mtime)
     {
         return m.clone();
+    }
+    if meta.is_some_and(|m| m.is_dir()) {
+        return "inode/directory".into();
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mime = xdg_mime(path)
@@ -524,31 +525,44 @@ fn parents(mime: &str) -> Vec<String> {
 }
 
 fn ranked(db: &Db, mime: &str) -> Vec<DesktopApp> {
-    let mut order: Vec<String> = Vec::new();
-    let removed = db.assoc.removed.get(mime);
-    let push = |id: &String, order: &mut Vec<String>| {
-        if !order.contains(id) && !removed.is_some_and(|r| r.contains(id)) {
-            order.push(id.clone());
+    use std::collections::HashSet;
+    let by_id: HashMap<&str, &DesktopApp> = db.apps.iter().map(|a| (a.id.as_str(), a)).collect();
+    let removed: HashSet<&str> = db
+        .assoc
+        .removed
+        .get(mime)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out: Vec<DesktopApp> = Vec::new();
+    let mut push = |id: &str| {
+        if let Some(app) = by_id.get(id)
+            && !removed.contains(app.id.as_str())
+            && seen.insert(app.id.as_str())
+        {
+            out.push((*app).clone());
         }
     };
     for id in db.assoc.default.get(mime).into_iter().flatten() {
-        push(id, &mut order);
+        push(id);
     }
     for id in db.assoc.added.get(mime).into_iter().flatten() {
-        push(id, &mut order);
+        push(id);
     }
     for a in db.apps.iter().filter(|a| a.mime.iter().any(|m| m == mime)) {
-        push(&a.id, &mut order);
+        push(&a.id);
     }
     for p in parents(mime) {
         for id in db.assoc.default.get(&p).into_iter().flatten().chain(db.assoc.added.get(&p).into_iter().flatten()) {
-            push(id, &mut order);
+            push(id);
         }
-        for a in db.apps.iter().filter(|a| a.mime.contains(&p)) {
-            push(&a.id, &mut order);
+        for a in db.apps.iter().filter(|a| a.mime.iter().any(|m| m == &p)) {
+            push(&a.id);
         }
     }
-    order.iter().filter_map(|id| db.apps.iter().find(|a| &a.id == id).cloned()).collect()
+    out
 }
 
 /// Applications that can open `path`, best first. May run `xdg-mime`; call

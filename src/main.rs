@@ -93,7 +93,6 @@ mod mft_build;
 mod new_file;
 mod model3d;
 mod motion;
-mod nav_touch;
 mod netcache;
 mod ops;
 mod organizer;
@@ -832,6 +831,7 @@ impl gpui_kit::AssetSource for FolderFoxAssets {
     }
 
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let path = path.strip_prefix("stock/").unwrap_or(path);
         let mut out = gpui_kit::assets::Assets.list(path)?;
         out.extend(ExtraIcons.list(path)?);
         Ok(out)
@@ -865,6 +865,31 @@ mod asset_tests {
             assert!(loaded.is_some(), "missing icon asset: {path}");
         }
     }
+
+    #[test]
+    fn stock_icons_load_through_folderfox_assets() {
+        use gpui_kit::component::IconNamed as _;
+        for name in [
+            gpui_kit::component::IconName::Folder,
+            gpui_kit::component::IconName::File,
+            gpui_kit::component::IconName::Globe,
+        ] {
+            let path = format!("stock/{}", name.path());
+            let bytes = FolderFoxAssets
+                .load(&path)
+                .expect("stock icon load")
+                .unwrap_or_else(|| panic!("missing stock icon asset: {path}"));
+            assert!(bytes.windows(4).any(|w| w == b"<svg"), "not an SVG: {path}");
+        }
+        for &name in crate::icons::STOCK_ENTRY_ICONS {
+            let path = format!("stock/{}", name.path());
+            let bytes = FolderFoxAssets
+                .load(&path)
+                .expect("stock entry icon load")
+                .unwrap_or_else(|| panic!("missing stock entry icon asset: {path}"));
+            assert!(bytes.windows(4).any(|w| w == b"<svg"), "not an SVG: {path}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -885,6 +910,81 @@ fn install_sigterm_handler() {
     }
 }
 
+#[cfg(target_os = "macos")]
+actions!(folderfox_app, [About, Quit]);
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_menu_bar() -> Vec<Menu> {
+    #[cfg(target_os = "macos")]
+    let (about_action, quit_action) = (About, Quit);
+    #[cfg(not(target_os = "macos"))]
+    let (about_action, quit_action) = (workspace::OpenSettings, workspace::OpenSettings);
+    vec![
+        Menu::new("FolderFox").items([
+            MenuItem::action(i18n::tr("О программе"), about_action),
+            MenuItem::separator(),
+            MenuItem::action(i18n::tr("Настройки"), workspace::OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(i18n::tr("Выход"), quit_action),
+        ]),
+        Menu::new(i18n::tr("Изменить")).items([
+            MenuItem::os_action(i18n::tr("Отменить"), workspace::Undo, OsAction::Undo),
+            MenuItem::os_action(i18n::tr("Повторить"), workspace::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action(i18n::tr("Вырезать"), pane::CutFiles, OsAction::Cut),
+            MenuItem::os_action(i18n::tr("Копировать"), pane::CopyFiles, OsAction::Copy),
+            MenuItem::os_action(i18n::tr("Вставить"), pane::PasteFiles, OsAction::Paste),
+            MenuItem::os_action(i18n::tr("Выделить всё"), pane::SelectAll, OsAction::SelectAll),
+        ]),
+    ]
+}
+
+/// Opens a centered About dialog on the active window (or opens a window if none exist).
+#[cfg(target_os = "macos")]
+fn open_about_dialog(cx: &mut App) {
+    let Some(window) = cx.active_window().or_else(|| cx.windows().into_iter().next()) else {
+        workspace::open_main_window(cx);
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| {
+        use crate::ui::CenteredDialog as _;
+        use gpui_kit::component::button::Button;
+        use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex};
+        let _ = window.open_centered(cx, |dialog, _, cx| {
+            dialog
+                .title(i18n::tr("О программе"))
+                .w(ui::s(420.))
+                .child(about::header(cx))
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("mac-about-close")
+                            .small()
+                            .label(i18n::tr("Закрыть"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    });
+}
+
+/// Installs the native macOS menu bar and global `Cmd+Q` / About handlers.
+#[cfg(target_os = "macos")]
+fn install_macos_menu(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| {
+        settings::flush_general_save();
+        if has_active_jobs() {
+            wait_for_jobs_then_quit(cx, true);
+        } else {
+            cx.quit();
+        }
+    });
+    cx.on_action(|_: &About, cx| open_about_dialog(cx));
+    cx.set_menus(macos_menu_bar());
+}
+
 /// Shared GPUI + FolderFox initialization used by the main window and Linux picker.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
@@ -903,6 +1003,8 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
         preview::ThumbCache::init(cx);
         // After gpui_kit::init: the keymap snapshots the library's bindings.
         keymap::init(cx);
+        #[cfg(target_os = "macos")]
+        install_macos_menu(cx);
         f(cx);
     });
 }
@@ -913,6 +1015,15 @@ mod tests {
         QuitDecision, QuitWait, WaitAction, any_active_job, redact_home_with, redact_path_prefix, tray_quit_decision,
         waiting_quit_action, window_closed_decision,
     };
+
+    #[test]
+    fn macos_menu_bar_has_app_and_edit_menus() {
+        let menus = super::macos_menu_bar();
+        assert_eq!(menus.len(), 2);
+        assert_eq!(menus[0].name.as_ref(), "FolderFox");
+        assert!(menus[0].items.len() >= 5);
+        assert!(menus[1].items.len() >= 6);
+    }
 
     #[test]
     fn active_jobs_cover_operations_downloads_and_updates() {

@@ -1,7 +1,8 @@
 # FolderFox on Apple Silicon
 
-**Engineering preview for a future v0.10.0.** The app and worker remain at `0.9.2`.
-This audit starts at `40bd02e` on `dev/0.9.2` and targets native `aarch64-apple-darwin`.
+**Engineering preview for v0.10.0 on `dev/0.10.0`.** Package versions are bumped during
+release preparation. This audit started at `40bd02e` on `dev/0.9.2` and targets native
+`aarch64-apple-darwin`; the follow-up v0.10.0 state is folded in below.
 Line numbers refer to the prepared worktree unless marked as the baseline.
 The release decision still requires a native build, M-series desktop testing and Apple distribution signing.
 
@@ -37,6 +38,15 @@ Each candidate was checked in context. For example, `src/history.rs:71` mentions
   `cargo check --offline --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml`.
   Build the worker before host tests and point `FOLDERFOX_PREBUILT_WORKER` at the result.
   Run both test suites with `--locked`. The native commands below show the same ordering.
+* **v0.10.0 follow-ups.** Optional tools are usable soon after the first native launch:
+  `deps::LIST` downloads fzf directly from the `darwin_arm64` release archive with a
+  pinned SHA-256, while missing ffmpeg/mpv/git tools show a Homebrew `brew install`
+  command with an `Установить` button in Settings → Programs (launching Terminal, or
+  opening brew.sh when Homebrew is absent). Previews fall back to `qlmanage -t` for a
+  video frame and to `mdls`/`afinfo` for media metadata when ffmpeg/ffprobe are missing.
+  Mounted volumes can be unmounted with `diskutil`. The workspace title bar preserves
+  `TitleBar`'s built-in macOS traffic-light padding, `cmd-*` (Command) defaults are
+  wired for shortcuts, and `Info.plist` declares `NSAppleEventsUsageDescription`.
 
 ## P0 — build and launch gates
 
@@ -83,7 +93,7 @@ Verify startup on the proposed minimum OS before advertising it. The initial
 | `src/ops_queue.rs:578`, `src/ops_queue.rs:2191`, `src/ops_queue.rs:2219`, `src/ops_queue.rs:2294`, `src/ops_queue.rs:2318`, `src/ops_queue.rs:3749`, `src/ops_queue.rs:3798` | Linux device numbers, `O_TMPFILE`, `/proc/self/fd` publication, `FICLONE` and `copy_file_range` stay gated. Darwin uses exclusive named parts, directory descriptors and buffered copies. Verify cancellation, space exhaustion and no-clobber publication including the hard-link fallback. Shared race tests start at `src/ops_queue.rs:5247`. |
 | `src/ops_mv.rs:459`, `src/ops_mv.rs:515`, `src/ops_mv.rs:797`, `src/ops_queue.rs:2985`, `src/ops.rs:1223` | The Linux move fast path and reflink ioctl are platform specific. Other Unix systems decline the fast path via `Moved::NotDone` so the regular queue handles the operation. Check cross-volume moves with interruptions and metadata preservation. |
 | `crates/folderfox-archive/src/lib.rs:53`, `crates/folderfox-archive/src/zip_arc.rs:46`, `crates/folderfox-preview-protocol/src/lib.rs:50`, `crates/folderfox-cloud/src/known_hosts.rs:193` | Unix statvfs, raw-path IPC and private file modes are portable. ZIP already deduplicates macOS targets ignoring case. Exercise composed/decomposed Unicode, case-only renames, APFS case-sensitive images, symlink parents and conflicting archives. |
-| `src/fs.rs:86`, `src/fs.rs:546`, `src/fs.rs:558`, `src/fs.rs:578`, `src/fs.rs:1190`, `src/fs.rs:1212`, `src/fs.rs:1244`, `src/fs.rs:1251` | Darwin [getfsstat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getfsstat.2) with `MNT_NOWAIT` replaces `/proc/mounts` and lsblk. List `/` and visible direct mounts in `/Volumes`. Hidden mounts still participate in network detection. Skip capacity probes for known network shares. Finder owns mounting and ejection for now. Check USB, DMG, SMB reconnects, NFS, network privacy prompts and disappearing mounts. |
+| `src/fs.rs:86`, `src/fs.rs:546`, `src/fs.rs:558`, `src/fs.rs:578`, `src/fs.rs:1190`, `src/fs.rs:1212`, `src/fs.rs:1244`, `src/fs.rs:1251` | Darwin [getfsstat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getfsstat.2) with `MNT_NOWAIT` replaces `/proc/mounts` and lsblk. List `/` and visible direct mounts in `/Volumes`. Hidden mounts still participate in network detection. Skip capacity probes for known network shares. Finder owns mounting; ejecting/unmounting uses `diskutil` (`unmount`/`unmountDisk`) and reports failures. Check USB, DMG, SMB reconnects, NFS, network privacy prompts and disappearing mounts. |
 | `src/ops.rs:730`, `src/ops.rs:745`, `src/disk_cleanup.rs:65`, `src/disk_cleanup.rs:304`, `src/disk_cleanup.rs:361`, `src/disk_cleanup.rs:677`, `src/disk_usage.rs:1342` | Block permanent removal of system and volume roots. The cleanup scanner and plan validation skip app bundles, system paths and Trash. Suppress the XDG leftover category because `.desktop` files cannot identify installed Mac apps. Test with disposable folders, including `/private/var/folders` paths used by native tests. |
 | `crates/folderfox-core/src/organize.rs:90`, `crates/folderfox-core/src/organize.rs:115`, `src/organizer.rs:105`, `src/organizer.rs:217` | Share the Mac tree exclusions between disk cleanup and automatic organization. Test that a new rule cannot place files in a signed bundle and that per-user temporary paths work under both `/var/folders` and `/private/var/folders`. |
 | `crates/folderfox-preview-worker/Cargo.toml:56`, `crates/folderfox-preview-worker/src/main.rs:50`, `crates/folderfox-preview-worker/src/main.rs:56`, `crates/folderfox-preview-worker/src/main.rs:78`, `src/preview_client.rs:234` | Linux retains `PR_SET_NO_NEW_PRIVS`, `PR_SET_PDEATHSIG` and the 3 GiB `RLIMIT_AS` cap. The Mac closes inherited descriptors 3–1023, exits on IPC EOF and polls `getppid` once per second, including during blocked decoding. The host watchdog kills stalled jobs. This provides lifetime management only. |
@@ -119,15 +129,18 @@ before claiming isolation parity. Preserve frame limits and fail-closed protocol
 | `src/plugin_updates.rs:79`, `src/plugin_updates.rs:94`, `src/plugin_updates.rs:144`, `src/plugin_updates.rs:171`, `src/plugin_updates.rs:199`, `src/plugins.rs:285`, `src/plugins.rs:351` | Only published x64 Linux and Windows plugin targets use automatic installation or updates. Never accept a Linux legacy signature for a Mac package. Introduce a dedicated `macos-arm64` build, native code signature, target-bound package signature and release index entry before enabling distribution. |
 | `plugins/downloader/src/tools.rs:162`, `plugins/downloader/src/browser.rs:151`, `plugins/downloader/src/browser.rs:158` | Use installed executables from absolute PATH entries only. Resolve [Chrome and Chromium](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging) manifests below their own `~/Library/Application Support` folders and [Firefox](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_manifests) below `Mozilla/NativeMessagingHosts`. Verify registration and removal with disposable browser profiles. |
 | `plugins/semantic/src/models.rs:66`, `plugins/semantic/src/models.rs:126`, `plugins/semantic/src/models.rs:242` | Refuse an unavailable ONNX runtime before fetching assets. A future native build needs a pinned Apple Silicon runtime, verified provenance, dylib signing and CPU tests before enabling any acceleration. |
-| `src/deps.rs:73`, `src/deps.rs:85`, `src/deps.rs:463`, `src/about.rs:58`, `src/player.rs:106` | Do not offer the Linux fzf archive, distro installers or Linux libmpv names. Check plain file opening without optional media dependencies. Review licensing, relocation and signing before bundling a native dylib. |
+| `src/deps.rs:73`, `src/deps.rs:85`, `src/deps.rs:474`, `src/programs_ui.rs:199`, `src/about.rs:48`, `src/player.rs:106` | macOS downloads fzf 0.75.0 directly from the `darwin_arm64` release archive with a pinned SHA-256. Other missing programs (ffmpeg, mpv/libmpv, git, fzf) use a `brew install …` command shown in Settings → Programs with an `Установить` button that runs it in Terminal, or opens brew.sh when Homebrew is missing. Do not offer the Linux fzf archive, distro installers or Linux libmpv names. Check plain file opening without optional media dependencies. Review licensing, relocation and signing before bundling a native dylib. |
+| `src/viewers/ffmpeg.rs:79`, `src/preview.rs:2660`, `src/preview.rs:2669` | Without ffmpeg, video frames fall back to `/usr/bin/qlmanage -t`; media metadata falls back to `/usr/bin/mdls`, then `/usr/bin/afinfo`, instead of ffprobe. Parser tests cover mdls/afinfo output. Check real thumbnails, media info and privacy prompts on a native Mac. |
 | `crates/folderfox-localsend/src/lib.rs:22`, `packaging/macos/Info.plist.in:31` | Announce macOS to LocalSend peers. Test discovery and transfer on a real LAN with privacy access accepted and denied. Confirm local, network and removable-volume prompts with the final bundle identity. |
 
 ## P2 — desktop polish after the first native build
 
-* Check Command-key shortcuts, menu roles, Quit versus Close, file opening from Finder,
-  Open Recent, window restoration, accessibility and permission-denied messaging.
-  `src/dragout.rs:423` has no native drag-out implementation. Plan NSDraggingSession,
-  file promises where necessary and a Finder round-trip test.
+* macOS shortcut defaults use `cmd-*` (Command); check conflicts, menu roles, Quit versus
+  Close, file opening from Finder, Open Recent, window restoration, accessibility and
+  permission-denied messaging. The workspace header keeps `TitleBar`'s built-in 80 px
+  traffic-light padding (`src/workspace.rs:6024`) across tab styles. `src/dragout.rs:423`
+  has no native drag-out implementation. Plan NSDraggingSession, file promises where
+  necessary and a Finder round-trip test.
 * The default at `src/icon_theme.rs:35` uses built-in icons. Explicit Freedesktop themes
   can still use the GTK/KDE readers at `src/icon_fd.rs:391`. Investigate NSWorkspace
   icons and NSColor accent changes. `src/sysaccent.rs:76` currently falls back to the
@@ -160,8 +173,8 @@ gh run download "$RUN_ID" --dir macos-artifacts
 ```
 
 The [GitHub-hosted runner table](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
-lists the native ARM runner. Use `macos-15` and log the
-[image and Xcode version](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-arm64-Readme.md).
+lists the native ARM runner. Use `macos-26` (macOS 26 Tahoe SDK) and log the
+image and Xcode version.
 The workflow verifies `uname -m`, the Rust host triple and the SDK before building.
 If the image changes, keep the same checks when trying `macos-latest`.
 
@@ -214,7 +227,9 @@ packaging/macos/bundle.sh "$CARGO_TARGET_DIR/$TARGET/release" "$CARGO_TARGET_DIR
   [Desktop](https://developer.apple.com/documentation/bundleresources/information-property-list/nsdesktopfolderusagedescription),
   [Documents](https://developer.apple.com/documentation/bundleresources/information-property-list/nsdocumentsfolderusagedescription)
   and [Downloads](https://developer.apple.com/documentation/bundleresources/information-property-list/nsdownloadsfolderusagedescription).
-  They grant no permissions. Test each denial and confirm the identifier before distribution.
+  The plist also declares `NSAppleEventsUsageDescription` for the Terminal/osascript
+  automation used by the Homebrew install button. They grant no permissions. Test each
+  denial and confirm the identifier before distribution.
 * `packaging/macos/bundle.sh:16` reads both versions. `packaging/macos/bundle.sh:34`
   checks executable bits, thin arm64 Mach-O, platform, deployment version and dynamic
   dependencies. Only system frameworks and system libraries are expected. If a third-party
@@ -230,8 +245,8 @@ packaging/macos/bundle.sh "$CARGO_TARGET_DIR/$TARGET/release" "$CARGO_TARGET_DIR
   and confirm the signatures again after first launch and a settings change.
 * `packaging/macos/bundle.sh:77` creates a ZIP preserving the app and a verified
   compressed DMG with an Applications link. The script prints the fresh staging
-  and artifact paths. The current outputs are `FolderFox-0.9.2-macos-arm64-adhoc.zip`,
-  `FolderFox-0.9.2-macos-arm64-adhoc.dmg` and `SHA256SUMS`. Run
+  and artifact paths. The current outputs are `FolderFox-<version>-macos-arm64-adhoc.zip`,
+  `FolderFox-<version>-macos-arm64-adhoc.dmg` and `SHA256SUMS`. Run
   `shasum -a 256 -c SHA256SUMS` in the downloaded artifact directory. Inspect the
   mounted DMG, copy to Applications and test the ZIP separately. Gatekeeper can reject
   downloaded ad-hoc code. Use a locally built copy for development and retain Gatekeeper

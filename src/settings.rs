@@ -24,6 +24,15 @@ mod pages;
 use pages::Page;
 pub use schema::*;
 
+/// Set before dispatching `OpenSettings` so the new view opens on the
+/// page where the external tools (ffmpeg, mpv, fzf) are installed.
+static OPEN_PROGRAMS_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens Settings directly on the Programs section.
+pub fn open_programs(window: &mut Window, cx: &mut App) {
+    OPEN_PROGRAMS_NEXT.store(true, std::sync::atomic::Ordering::Release);
+    window.dispatch_action(Box::new(crate::workspace::OpenSettings), cx);
+}
 
 /// Post-import restart waits for running transfers instead of aborting them.
 fn restart_blocked_note(active_jobs: bool) -> Option<&'static str> {
@@ -63,6 +72,24 @@ const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
     (Page::About, "Обновления", "О программе", "about version updates"),
     (Page::About, "Сообщить о проблеме", "Диагностика", "report bug feedback"),
 ];
+
+/// Whether a supplemental search link points at a card that exists on this OS.
+fn search_link_available(page: Page, title: &'static str, keywords: &'static str) -> bool {
+    if cfg!(target_os = "macos") {
+        return !(page == Page::System
+            && (title == "Файловый менеджер по умолчанию" || keywords.contains("Фоновый режим")));
+    }
+    true
+}
+
+/// Label of the automatic update toggle, matching what the OS actually does.
+fn auto_update_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Автоматически проверять обновления"
+    } else {
+        "Тихие фоновые обновления"
+    }
+}
 
 /// Look up both source and translated labels regardless of the active locale.
 fn matches_setting(text: &'static str, query: &str) -> bool {
@@ -583,7 +610,7 @@ pub fn collect_changed_settings(
             &mut out,
             "auto_update",
             Page::System,
-            "Тихие фоновые обновления",
+            auto_update_label(),
             bool_summary(g.auto_update),
             bool_summary(dg.auto_update),
             ChangedReset::General("auto_update"),
@@ -1142,6 +1169,7 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new(workspace: WeakEntity<crate::workspace::Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let open_programs = OPEN_PROGRAMS_NEXT.swap(false, std::sync::atomic::Ordering::AcqRel);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Найти команду")));
         let terminal_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder(tr("Терминал (пусто — автоматически)"));
@@ -1354,7 +1382,7 @@ impl SettingsView {
             });
         })
         .detach();
-        Self {
+        let mut view = Self {
             tab: Page::General,
             dev_tools: None,
             plugins_page: None,
@@ -1431,7 +1459,11 @@ impl SettingsView {
             _index_poll: None,
             save_error_rev: init_save_error_rev,
             _subs: subs,
+        };
+        if open_programs {
+            view.open_page(Page::Extensions, cx);
         }
+        view
     }
 
     /// Starts rendering the preview of icon pack `value` unless it is cached
@@ -1585,7 +1617,7 @@ impl Render for SettingsView {
             .gap_1();
         for page in Page::ALL {
             let active = self.tab == page && !searching && !self.only_changed;
-            let icon = page.icon().size_4().text_color(if self.tab == page { primary } else { muted });
+            let icon = page.icon().size_4().text_color(if active { primary } else { muted });
             nav_list = nav_list.child(
                 h_flex()
                     .id(("set-nav", page as usize))
@@ -1656,7 +1688,7 @@ impl Render for SettingsView {
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.only_changed = !this.only_changed;
+                                this.only_changed = !show_changed;
                                 this.search_scroll.set_offset(Default::default());
                                 cx.notify();
                             })),
@@ -3955,7 +3987,10 @@ impl SettingsView {
         let mut any = keys > 0;
         for tab in Page::ALL {
             let links: Vec<_> = SEARCH_LINKS.iter().enumerate().filter_map(|(i, &(page, title, keywords, aliases))| {
-                if page != tab || !(matches_setting(title, query) || matches_setting(keywords, query) || aliases.contains(query)) {
+                if page != tab
+                    || !search_link_available(page, title, keywords)
+                    || !(matches_setting(title, query) || matches_setting(keywords, query) || aliases.contains(query))
+                {
                     return None;
                 }
                 Some(Button::new(("settings-link", i)).ghost().small().label(tr(title))
@@ -5016,19 +5051,6 @@ impl SettingsView {
         let general = General::get(cx);
         let muted = cx.theme().muted_foreground;
 
-        let tray_body = v_flex().child(self.toggle_row(
-            "keep-in-tray",
-            general.keep_in_tray,
-            "Фоновый режим в трее (быстрый старт)",
-            Some("При закрытии окна освобождает кэши и рабочий набор ОЗУ."),
-            |_, cx| {
-                let mut g = General::get(cx);
-                g.keep_in_tray = !g.keep_in_tray;
-                set_general(g, cx);
-            },
-            cx,
-        ));
-
         let win_card = if cfg!(windows) {
             let catch_on = general.catch_explorer;
             let open_in_on = crate::defaultfm::is_open_in_menu();
@@ -5109,8 +5131,6 @@ impl SettingsView {
             None
         };
 
-        let fm_body = v_flex().child(self.render_default_fm(cx));
-
         let mut ops_body = v_flex().gap_2();
         if cfg!(windows) {
             ops_body = ops_body.child(self.toggle_row(
@@ -5161,13 +5181,18 @@ impl SettingsView {
             ops_body = ops_body.child(slots);
         }
 
+        let auto_update_hint = if cfg!(target_os = "macos") {
+            "Проверяет новые версии в фоне; установка выполняется вручную со страницы релиза."
+        } else {
+            "Проверка цифровой подписи, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке."
+        };
         let updates_body = v_flex()
             .gap_2()
             .child(self.toggle_row(
                 "auto-update",
                 general.auto_update,
-                "Тихие фоновые обновления",
-                Some("Проверка цифровой подписи, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке."),
+                auto_update_label(),
+                Some(auto_update_hint),
                 |_, cx| {
                     let mut g = General::get(cx);
                     g.auto_update = !g.auto_update;
@@ -5210,9 +5235,26 @@ impl SettingsView {
             .child(self.settings_card("Файловые операции и очередь дисков", ops_body, cx))
             .child(self.settings_card("Обновления", updates_body, cx))
             .child(self.settings_card("Перенос настроек", self.render_transfer(cx), cx))
-            .when(!cfg!(target_os = "macos"), |v| v.child(self.settings_card("Фоновый режим", tray_body, cx)))
+            .when(!cfg!(target_os = "macos"), |v| {
+                let tray_body = v_flex().child(self.toggle_row(
+                    "keep-in-tray",
+                    general.keep_in_tray,
+                    "Фоновый режим в трее (быстрый старт)",
+                    Some("При закрытии окна освобождает кэши и рабочий набор ОЗУ."),
+                    |_, cx| {
+                        let mut g = General::get(cx);
+                        g.keep_in_tray = !g.keep_in_tray;
+                        set_general(g, cx);
+                    },
+                    cx,
+                ));
+                v.child(self.settings_card("Фоновый режим", tray_body, cx))
+            })
             .children(win_card)
-            .when(!cfg!(target_os = "macos"), |v| v.child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx)))
+            .when(!cfg!(target_os = "macos"), |v| {
+                let fm_body = v_flex().child(self.render_default_fm(cx));
+                v.child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx))
+            })
             .child(self.settings_card("Диагностика", tools_body, cx))
             .child(self.related(
                 &[(Page::Workspace, "своё или системное меню"), (Page::About, "версия и отчёт о проблеме")],
@@ -5458,9 +5500,11 @@ impl SettingsView {
                             })),
                     ),
             )
-            .child(div().text_xs().text_color(muted).child(tr(
-                "Индекс лежит на диске и почти не занимает память. Пока FolderFox запущен, новые, удалённые и переименованные файлы попадают в поиск за долю секунды; то, что изменилось, пока он был закрыт, подхватывается при запуске (на Windows — из журнала NTFS). «Быстро через MFT» один раз строит индекс за секунды с правами администратора и сразу завершается. Папку можно исключить в её «Свойствах» (Alt+Enter).",
-            )))
+            .when(cfg!(windows), |d| {
+                d.child(div().text_xs().text_color(muted).child(tr(
+                    "Индекс лежит на диске и почти не занимает память. Пока FolderFox запущен, новые, удалённые и переименованные файлы попадают в поиск за долю секунды; то, что изменилось, пока он был закрыт, подхватывается при запуске (на Windows — из журнала NTFS). «Быстро через MFT» один раз строит индекс за секунды с правами администратора и сразу завершается. Папку можно исключить в её «Свойствах» (Alt+Enter).",
+                )))
+            })
             .when(has_excluded, |d| {
                 d.child(div().text_xs().text_color(muted).child(tr("Не индексируются:"))).child(excluded)
             })

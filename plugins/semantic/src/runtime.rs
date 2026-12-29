@@ -73,6 +73,10 @@ impl EmbedRuntime {
             self.stop();
         }
 
+        if !models::runtime_supported() {
+            return Err(models::unsupported_runtime_message(cfg));
+        }
+
         let text_model = models::text_model_path(cfg);
         if !text_model.is_file() {
             return Err(cfg
@@ -159,12 +163,19 @@ impl EmbedRuntime {
             cmd.current_dir(dir);
             #[cfg(unix)]
             {
-                let mut ld = dir.as_os_str().to_os_string();
-                if let Some(prev) = std::env::var_os("LD_LIBRARY_PATH") {
-                    ld.push(":");
-                    ld.push(prev);
-                }
-                cmd.env("LD_LIBRARY_PATH", ld);
+                let prepend_env = |var: &str| {
+                    let mut val = dir.as_os_str().to_os_string();
+                    if let Some(prev) = std::env::var_os(var)
+                        && !prev.is_empty()
+                    {
+                        val.push(":");
+                        val.push(prev);
+                    }
+                    val
+                };
+                cmd.env("LD_LIBRARY_PATH", prepend_env("LD_LIBRARY_PATH"));
+                #[cfg(target_os = "macos")]
+                cmd.env("DYLD_LIBRARY_PATH", prepend_env("DYLD_LIBRARY_PATH"));
             }
         }
         cmd.env("LLAMA_API_KEY", api_key)

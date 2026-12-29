@@ -355,10 +355,35 @@ pub fn release_window(window_id: u64) {
     closed.insert(window_id);
 }
 
+fn entry_archive_path(entry: &UndoEntry) -> Option<&Path> {
+    match entry {
+        UndoEntry::ArchiveAdd { archive, .. } | UndoEntry::ArchiveRename { archive, .. } => Some(archive),
+        UndoEntry::Partial { reversible: Some(inner), .. } => entry_archive_path(inner),
+        _ => None,
+    }
+}
+
 fn trim_stack(stack: &mut Vec<ScopedEntry>) {
     if stack.len() > MAX_STACK {
         let extra = stack.len() - MAX_STACK;
-        stack.drain(..extra);
+        let pruned: Vec<(PathBuf, u64)> = stack
+            .drain(..extra)
+            .filter_map(|se| entry_archive_path(&se.entry).map(|arc| (archive_key(arc), se.id)))
+            .collect();
+        if !pruned.is_empty() {
+            let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
+            for (key, entry_id) in pruned {
+                if let Some(v) = stamps.get_mut(&key) {
+                    v.retain(|r| r.entry_id != entry_id);
+                    if let Some(first) = v.first_mut() {
+                        first.contiguous_with_prev = false;
+                    }
+                    if v.is_empty() {
+                        stamps.remove(&key);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2076,6 +2101,32 @@ mod tests {
         assert!(redo_for_window(101).is_err());
         assert_eq!(std::fs::read(&a).unwrap(), b"extracted-replacement");
         assert!(!b.exists());
+    }
+
+    #[test]
+    fn trim_stack_prunes_evicted_archive_stamps() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("trim.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("a.txt", b"a")]).unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+        }
+        archive_stamps().lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let key = archive_key(&zip);
+        record_archive_add(202, &zip, archive_stamp_of(&zip), vec!["a.txt".into()]);
+        assert!(archive_stamps().lock().unwrap().contains_key(&key));
+
+        for i in 0..MAX_STACK {
+            record_for_window(202, UndoEntry::NewFolder(dir.path().join(format!("d{i}"))));
+        }
+        assert!(
+            !archive_stamps().lock().unwrap().contains_key(&key),
+            "evicted archive entry's stamp must be pruned from archive_stamps"
+        );
     }
 
 }

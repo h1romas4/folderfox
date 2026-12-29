@@ -509,13 +509,27 @@ fn out_path(target: &Path, inner: &str, path: &str) -> Option<PathBuf> {
     Some(target.join(rel))
 }
 
-fn free_name(path: PathBuf) -> PathBuf {
-    if std::fs::symlink_metadata(&path).is_err() {
-        return path;
+fn free_name(path: PathBuf) -> io::Result<PathBuf> {
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    (1..).map(|n| dir.join(format!("{name} ({n})"))).find(|p| std::fs::symlink_metadata(p).is_err()).unwrap()
+    const MAX_CANDIDATES: u32 = 100_000;
+    for n in 1..=MAX_CANDIDATES {
+        let candidate = dir.join(format!("{name} ({n})"));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        trf("Не удалось подобрать свободное имя для «{}»", &[&name]),
+    ))
 }
 
 /// Extracts `inner` (a file or a folder) into the folder `dest`; returns
@@ -584,7 +598,7 @@ pub fn extract_observed(
         return Err(ArchiveError::Cancelled);
     }
     let name = out.file_name().ok_or_else(|| ArchiveError::Other(tr("недопустимое имя в архиве").to_string()))?;
-    let target = free_name(dest.join(name));
+    let target = free_name(dest.join(name))?;
     folderfox_core::fsmove::rename_no_replace(&out, &target)?;
     Ok(target)
 }
@@ -609,7 +623,7 @@ fn extract_limited_observed(
     let name = inner.rsplit('/').next().unwrap_or(inner);
     let safe_name = safe_archive_rel(name)
         .ok_or_else(|| ArchiveError::Other(tr("недопустимое имя в архиве").to_string()))?;
-    let target = free_name(dest.join(safe_name));
+    let target = free_name(dest.join(safe_name))?;
     if !crate::util::path_starts_with(&target, dest) {
         return Err(ArchiveError::Other(tr("недопустимое имя в архиве").to_string()));
     }
@@ -945,7 +959,7 @@ impl<'a> ExtractResolver<'a> {
                 Ok(None)
             }
             ExtractConflict::Rename => {
-                let renamed = free_name(actual);
+                let renamed = free_name(actual)?;
                 if is_dir {
                     self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(logical.to_path_buf(), renamed.clone());
                 }
@@ -955,7 +969,7 @@ impl<'a> ExtractResolver<'a> {
                 // Only an existing regular file may be replaced: a symlink or
                 // folder (or a folder entry colliding with a file) is renamed.
                 if is_dir || !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                    let renamed = free_name(actual);
+                    let renamed = free_name(actual)?;
                     if is_dir {
                         self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(logical.to_path_buf(), renamed.clone());
                     }
@@ -984,8 +998,22 @@ impl<'a> ExtractResolver<'a> {
             // Never follow or replace a symlink/folder that appeared meanwhile.
             let target_now = match std::fs::symlink_metadata(target) {
                 Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => target.clone(),
-                Ok(_) => free_name(target.clone()),
-                Err(_) => target.clone(),
+                Ok(_) => match free_name(target.clone()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for (rest, _) in pending.iter().skip(i) {
+                            let _ = std::fs::remove_file(rest);
+                        }
+                        return Err(e.into());
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => target.clone(),
+                Err(e) => {
+                    for (rest, _) in pending.iter().skip(i) {
+                        let _ = std::fs::remove_file(rest);
+                    }
+                    return Err(e.into());
+                }
             };
             if let Err(e) = replace_file(tmp, &target_now) {
                 let _ = std::fs::remove_file(tmp);
@@ -1087,7 +1115,7 @@ fn extract_all_with_resolver(
                         Some(p) => p,
                         None => return Ok(base),
                     },
-                    None => free_name(base),
+                    None => free_name(base)?,
                 }
             } else {
                 dest.to_path_buf()
@@ -1112,7 +1140,7 @@ fn extract_all_with_resolver(
                         Some(p) => p,
                         None => return Ok(base),
                     },
-                    None => free_name(base),
+                    None => free_name(base)?,
                 }
             } else {
                 dest.to_path_buf()
@@ -1159,7 +1187,7 @@ fn extract_all_with_resolver(
                 Some(p) => p,
                 None => return Ok(base),
             },
-            None => free_name(base),
+            None => free_name(base)?,
         };
         let existed = std::fs::symlink_metadata(&target).is_ok();
         std::fs::create_dir_all(&target)?;
@@ -1240,7 +1268,7 @@ fn extract_all_with_resolver(
                         let mut n = 1;
                         while tops.values().any(|v| crate::util::path_eq(v, &place)) {
                             n += 1;
-                            place = free_name(dest.join(format!("{top} ({n})")));
+                            place = free_name(dest.join(format!("{top} ({n})")))?;
                         }
                         tops.insert(key.clone(), place);
                     }
@@ -1249,12 +1277,12 @@ fn extract_all_with_resolver(
                     }
                 }
             } else {
-                let mut place = free_name(dest.join(top));
+                let mut place = free_name(dest.join(top))?;
                 // Two tops may not get the same free name ("a (1)" and "a").
                 let mut n = 1;
                 while tops.values().any(|v| crate::util::path_eq(v, &place)) {
                     n += 1;
-                    place = free_name(dest.join(format!("{top} ({n})")));
+                    place = free_name(dest.join(format!("{top} ({n})")))?;
                 }
                 tops.insert(key.clone(), place);
             }
@@ -4362,5 +4390,32 @@ mod tests {
         assert_eq!(cache[0].0, PathBuf::from("huge.iso"));
         assert_eq!(CACHE_MAX_ARCHIVES, 8);
         assert_eq!(CACHE_MAX_ENTRIES, 250_000);
+    }
+
+    #[test]
+    fn free_name_propagates_non_not_found_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        assert_eq!(free_name(file.clone()).unwrap(), file);
+        std::fs::write(&file, b"one").unwrap();
+        assert_eq!(free_name(file.clone()).unwrap(), dir.path().join("a.txt (1)"));
+
+        // Probing below a regular file produces a non-NotFound error (ENOTDIR),
+        // which must be propagated instead of treating the name as free.
+        let impossible = file.join("child.txt");
+        let err = free_name(impossible).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = dir.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::write(locked.join("secret.txt"), b"x").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = free_name(locked.join("secret.txt"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(res.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 }

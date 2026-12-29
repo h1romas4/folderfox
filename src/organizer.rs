@@ -1,6 +1,5 @@
 //! Rule-based Folder Organizer UI with safe Dry-Run preview and Apply.
 
-use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -45,16 +44,6 @@ pub fn open_view(
     cx: &mut App,
 ) -> Entity<OrganizerModal> {
     cx.new(|cx| OrganizerModal::new(dir, on_close, window, cx))
-}
-
-#[allow(dead_code)]
-pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
-    let view = open_view(dir, None, window, cx);
-    window.open_resizable_centered(cx, ResizableSpec::design(680., 560., 460., 340.), move |dialog, _, _| {
-        dialog
-            .title(tr("Автоорганизатор папки (правила)"))
-            .child(view.clone())
-    });
 }
 
 pub struct OrganizerModal {

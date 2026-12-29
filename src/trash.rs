@@ -103,6 +103,15 @@ pub fn is_trash(path: &Path) -> bool {
     path.to_str().is_some_and(|s| s.strip_prefix("trash:").is_some_and(|rest| rest.chars().all(|c| c == '/')))
 }
 
+/// Opens the user's Trash folder in Finder. macOS has no in-app trash
+/// management, so this is the safe place to show its contents.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn open_finder_trash() -> Result<(), String> {
+    let home = dirs::home_dir().ok_or_else(|| tr("Недопустимый путь").to_string())?;
+    crate::macos::open(&[], &[home.join(".Trash")])
+}
+
 type Done = futures::channel::oneshot::Receiver<Result<(), String>>;
 
 /// One deleted item. `stored` is where it lies now.

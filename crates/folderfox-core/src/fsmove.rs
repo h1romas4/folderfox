@@ -58,7 +58,10 @@ fn wide_long(path: &Path) -> Vec<u16> {
 ///
 /// - Linux: `renameat2(RENAME_NOREPLACE)` (atomic); falls back to an
 ///   existence check + rename when the kernel or filesystem lacks support.
-/// - macOS: `renamex_np(RENAME_EXCL)` (atomic). Unsupported volumes fail closed.
+/// - macOS: `renamex_np(RENAME_EXCL)` (atomic); when the volume reports
+///   `ENOTSUP`/`EOPNOTSUPP`/`EINVAL` (e.g. exFAT/SMB), falls back to an atomic
+///   `linkat` + `unlink` that still checks `AlreadyExists` and fails closed if
+///   neither works so existing destinations are never overwritten.
 /// - Other Unix: existence check + rename (small race window).
 /// - Windows: `MoveFileExW` with flags `0` (strictly same-volume, never
 ///   replaces and never silently falls back to copy+delete).
@@ -125,6 +128,55 @@ mod imp {
     }
 }
 
+/// True when macOS `renamex_np(..., RENAME_EXCL)` failed because the underlying
+/// volume does not implement exclusive rename (e.g. exFAT or SMB).
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn is_rename_excl_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP || code == libc::EINVAL
+    )
+}
+
+/// Safe no-replace fallback for volumes without `RENAME_EXCL`: creates an
+/// atomic hard link at `dst` (without following symlinks at `src`) and unlinks
+/// `src`. Never falls back to a replacing `rename`, so an existing `dst` is
+/// never overwritten.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn link_then_unlink_no_replace(
+    src: &Path,
+    dst: &Path,
+    src_c: &std::ffi::CString,
+    dst_c: &std::ffi::CString,
+) -> io::Result<()> {
+    if dst.symlink_metadata().is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    // SAFETY: both pointers are valid NUL-terminated strings for the call.
+    // Flags = 0 avoids following a symlink at `src`.
+    let rc = unsafe {
+        libc::linkat(libc::AT_FDCWD, src_c.as_ptr(), libc::AT_FDCWD, dst_c.as_ptr(), 0)
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::EEXIST) {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: `src_c` is a valid NUL-terminated path.
+    if unsafe { libc::unlink(src_c.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    let unlink_err = io::Error::last_os_error();
+    // Roll back the link we just created so `src` remains the sole copy.
+    // SAFETY: `dst_c` is a valid NUL-terminated path we just created.
+    let _ = unsafe { libc::unlink(dst_c.as_ptr()) };
+    let _ = src;
+    Err(unlink_err)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -132,11 +184,24 @@ mod imp {
     use std::os::unix::ffi::OsStrExt as _;
 
     pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-        let src = CString::new(src.as_os_str().as_bytes())?;
-        let dst = CString::new(dst.as_os_str().as_bytes())?;
+        let (Ok(src_c), Ok(dst_c)) =
+            (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes()))
+        else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
         // SAFETY: both paths are NUL-terminated and live for the call.
-        let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
-        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        let rc = unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EEXIST) {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        if is_rename_excl_unsupported(&err) {
+            return link_then_unlink_no_replace(src, dst, &src_c, &dst_c);
+        }
+        Err(err)
     }
 }
 
@@ -221,6 +286,50 @@ mod tests {
             );
         }
         assert!(d.join("a").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_excl_unsupported_error_classification() {
+        assert!(is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::ENOTSUP)));
+        assert!(is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(!is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EEXIST)));
+        assert!(!is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::ENOENT)));
+        assert!(!is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EXDEV)));
+        assert!(!is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(!is_rename_excl_unsupported(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_then_unlink_fallback_never_overwrites_existing() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = tmp("link-fallback");
+        let a = d.join("a");
+        let b = d.join("b");
+        let c = d.join("c");
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        let cstr = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let err = link_then_unlink_no_replace(&a, &b, &cstr(&a), &cstr(&b)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "B");
+        assert!(a.exists());
+
+        link_then_unlink_no_replace(&a, &c, &cstr(&a), &cstr(&c)).unwrap();
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "A");
+        assert!(!a.exists());
+
+        // Directories fail closed rather than falling back to replacing rename.
+        let src_dir = d.join("src-dir");
+        let dst_dir = d.join("dst-dir");
+        std::fs::create_dir(&src_dir).unwrap();
+        assert!(link_then_unlink_no_replace(&src_dir, &dst_dir, &cstr(&src_dir), &cstr(&dst_dir)).is_err());
+        assert!(src_dir.is_dir());
+        assert!(!dst_dir.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

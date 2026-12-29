@@ -33,25 +33,25 @@ pub fn search(query: String, root: std::path::PathBuf, engine: Engine) -> future
         Engine::Builtin => builtin(query, root, tx),
         Engine::Fzf => fzf(query, root, tx),
         Engine::FolderFox => own_index(query, tx),
-        Engine::Index => imp::search(query, tx),
+        Engine::Index => imp::search(query, Some(root), tx),
         Engine::Auto => {
             // Priority:
             // 1. FolderFox's own index when built (kept live by its change layer);
-            // 2. System index (Everything on Windows, locate on Linux);
+            // 2. System index (Everything on Windows, Spotlight on macOS, locate on Linux);
             // 3. fzf or plain folder walk.
             if crate::index::exists() {
                 own_index(query, tx);
                 return rx;
             }
             let (itx, irx) = futures::channel::oneshot::channel();
-            imp::search(query.clone(), itx);
+            imp::search(query.clone(), Some(root.clone()), itx);
             std::thread::spawn(move || {
                 let res = futures::executor::block_on(irx);
                 if tx.is_canceled() {
                     return;
                 }
                 match res {
-                    Ok(Ok(found)) => {
+                    Ok(Ok(found)) if !(cfg!(target_os = "macos") && found.is_empty()) => {
                         let _ = tx.send(Ok(found));
                     }
                     _ if fzf_available() => fzf(query, root, tx),
@@ -351,7 +351,7 @@ mod imp {
         reply: Sender<SearchResult>,
     }
 
-    pub fn search(query: String, reply: Sender<SearchResult>) {
+    pub fn search(query: String, _root: Option<std::path::PathBuf>, reply: Sender<SearchResult>) {
         let host = {
             let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(h) = *g
@@ -538,9 +538,152 @@ mod imp {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn escape_mdfind_literal(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Builds argv for `/usr/bin/mdfind`. Uses `-0` for lossless NUL-delimited
+/// output, optional `-onlyin <root>` when scoped to a non-root absolute path,
+/// and escapes Spotlight predicates when wildcards or leading dashes are used.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mdfind_args(query: &str, root: Option<&std::path::Path>) -> Option<Vec<std::ffi::OsString>> {
+    let q = query.trim();
+    if q.is_empty() || q.contains('\0') {
+        return None;
+    }
+    let mut args: Vec<std::ffi::OsString> = vec!["-0".into()];
+    if let Some(dir) = root
+        && dir.is_absolute()
+        && dir != std::path::Path::new("/")
+    {
+        args.push("-onlyin".into());
+        args.push(dir.as_os_str().to_owned());
+    }
+    if q.contains(['*', '?']) {
+        args.push(format!("kMDItemFSName == '{}'cd", escape_mdfind_literal(q)).into());
+    } else if q.starts_with('-') {
+        args.push(format!("kMDItemFSName == '*{}*'cd", escape_mdfind_literal(q)).into());
+    } else {
+        args.push("-name".into());
+        args.push(q.into());
+    }
+    Some(args)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_mdfind_output(stdout: &[u8], limit: usize) -> Vec<std::path::PathBuf> {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|raw| !raw.is_empty())
+        .take(limit)
+        .map(|raw| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+            }
+            #[cfg(not(unix))]
+            {
+                std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+            }
+        })
+        .collect()
+}
+
+/// macOS: Spotlight search via `/usr/bin/mdfind`.
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::{MAX_RESULTS, SearchResult, mdfind_args, parse_mdfind_output, resolve_walk_root};
+    use crate::fs::Entry;
+    use crate::i18n::tr;
+    use futures::channel::oneshot::Sender;
+    use std::io::Read as _;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+
+    pub fn search(query: String, root: Option<PathBuf>, reply: Sender<SearchResult>) {
+        std::thread::Builder::new()
+            .name("folderfox-mdfind".into())
+            .spawn(move || {
+                let scope = root.map(resolve_walk_root).filter(|p| p.is_dir());
+                let res = mdfind(&query, scope.as_deref(), &|| reply.is_canceled());
+                if !reply.is_canceled() {
+                    let _ = reply.send(res);
+                }
+            })
+            .ok();
+    }
+
+    fn mdfind(query: &str, root: Option<&std::path::Path>, canceled: &dyn Fn() -> bool) -> SearchResult {
+        let Some(args) = mdfind_args(query, root) else {
+            return Ok(Vec::new());
+        };
+        let mut child = Command::new("/usr/bin/mdfind")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(tr("не удалось запустить поток поиска").into());
+        };
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            buf
+        });
+        let start = Instant::now();
+        let status = loop {
+            if canceled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(tr("отменено").into());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if start.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(tr("Время ожидания операции истекло").into());
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e.to_string());
+                }
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        if !status.success() {
+            return Err(crate::i18n::trf("Ошибка поиска: {}", &[&status]));
+        }
+        Ok(parse_mdfind_output(&out, MAX_RESULTS as usize)
+            .into_iter()
+            .map(|path| {
+                let meta = std::fs::metadata(&path).ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let size = meta.as_ref().map_or(0, |m| m.len());
+                let modified = meta.and_then(|m| m.modified().ok());
+                let hidden = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+                Entry::found(path, is_dir, hidden, size, modified)
+            })
+            .collect())
+    }
+}
+
 /// Linux and other systems: the `locate` database (plocate or mlocate),
 /// case-insensitive substring match.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 mod imp {
     use crate::i18n::tr;
     use super::{MAX_RESULTS, SearchResult};
@@ -549,7 +692,7 @@ mod imp {
     use std::path::PathBuf;
     use std::process::Command;
 
-    pub fn search(query: String, reply: Sender<SearchResult>) {
+    pub fn search(query: String, _root: Option<PathBuf>, reply: Sender<SearchResult>) {
         std::thread::spawn(move || {
             let _ = reply.send(locate(&query));
         });
@@ -666,5 +809,41 @@ mod tests {
         }
         assert!(parse_list2(&d).is_none());
         assert!(parse_list2(&[0u8; 8]).is_none());
+    }
+
+    #[test]
+    fn mdfind_formats_queries_and_parses_nul_output() {
+        use std::ffi::OsStr;
+        assert!(mdfind_args("   ", None).is_none());
+        assert_eq!(
+            mdfind_args("report", Some(std::path::Path::new("/Users/me/Docs"))).unwrap(),
+            vec![
+                OsStr::new("-0"),
+                OsStr::new("-onlyin"),
+                OsStr::new("/Users/me/Docs"),
+                OsStr::new("-name"),
+                OsStr::new("report"),
+            ]
+        );
+        assert_eq!(
+            mdfind_args("report", Some(std::path::Path::new("/"))).unwrap(),
+            vec![OsStr::new("-0"), OsStr::new("-name"), OsStr::new("report")]
+        );
+        assert_eq!(
+            mdfind_args("a'b\\*.pdf", None).unwrap(),
+            vec![OsStr::new("-0"), OsStr::new("kMDItemFSName == 'a\\'b\\\\*.pdf'cd")]
+        );
+        assert_eq!(
+            mdfind_args("-draft", None).unwrap(),
+            vec![OsStr::new("-0"), OsStr::new("kMDItemFSName == '*-draft*'cd")]
+        );
+        let paths = parse_mdfind_output(b"/Users/a b/file1.txt\0\0/Users/c/file2.pdf\0/Users/d/file3.md", 2);
+        assert_eq!(
+            paths,
+            vec![
+                std::path::PathBuf::from("/Users/a b/file1.txt"),
+                std::path::PathBuf::from("/Users/c/file2.pdf"),
+            ]
+        );
     }
 }

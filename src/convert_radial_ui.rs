@@ -56,10 +56,15 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
     }
     let g = crate::settings::General::get(cx);
     let needs_ffmpeg = files.iter().any(|p| convert::wants_ffmpeg(&convert::ext_of(p)));
+    let all_need_ffmpeg = needs_ffmpeg && files.iter().all(|p| convert::wants_ffmpeg(&convert::ext_of(p)));
     let ffmpeg_ok = needs_ffmpeg && convert::ffmpeg_path(&g.convert).is_some();
     let mut offers = convert::offers(&files, ffmpeg_ok);
     if offers.is_empty() {
-        window.push_notification(tr("Для выбранных файлов нет доступных форматов конвертации"), cx);
+        if all_need_ffmpeg && !ffmpeg_ok {
+            show_missing_ffmpeg(window, cx);
+        } else {
+            window.push_notification(tr("Для выбранных файлов нет доступных форматов конвертации"), cx);
+        }
         return;
     }
     offers.truncate(MAX_RING_OFFERS);
@@ -85,6 +90,33 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
             .child(view.clone())
     });
     window.focus(&focus, cx);
+}
+
+/// Explains why audio/video cannot be converted yet and offers to open
+/// Settings → Programs, where ffmpeg can be installed.
+fn show_missing_ffmpeg(window: &mut Window, cx: &mut App) {
+    window.open_centered(cx, |dialog, _, _| {
+        dialog
+            .title(tr("Быстрая конвертация"))
+            .width(s(440.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(div().text_sm().child(tr("Нужен ffmpeg — см. Настройки → Программы")))
+                    .child(
+                        h_flex().w_full().justify_end().child(
+                            Button::new("radial-needs-ffmpeg")
+                                .small()
+                                .primary()
+                                .label(tr("Скачать ffmpeg, mpv, fzf"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                    window.defer(cx, |window, cx| crate::settings::open_programs(window, cx));
+                                }),
+                        ),
+                    ),
+            )
+    });
 }
 
 struct RadialConvertView {

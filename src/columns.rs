@@ -12,6 +12,8 @@ pub const COL_CLOUD_STATUS: usize = 5;
 
 /// Least width of any column (design px).
 const MIN_W: f32 = 50.;
+/// Greatest width of any column (design px).
+const MAX_W: f32 = 2400.;
 /// Least width of the name column.
 const NAME_MIN: f32 = 160.;
 /// Default width of the optional link-target column.
@@ -150,12 +152,14 @@ impl Columns {
     }
 
     pub fn resize(&mut self, col: usize, w: f32) {
+        let min = if col == COL_NAME { NAME_MIN } else { MIN_W };
+        let clamped = if w.is_finite() { w.clamp(min, MAX_W) } else { min };
         if col == COL_LINK_TARGET {
-            self.link_width = w.max(MIN_W);
+            self.link_width = clamped;
         } else if col == COL_CLOUD_STATUS {
-            self.cloud_width = w.max(MIN_W);
-        } else {
-            self.widths[col] = w.max(if col == COL_NAME { NAME_MIN } else { MIN_W });
+            self.cloud_width = clamped;
+        } else if let Some(slot) = self.widths.get_mut(col) {
+            *slot = clamped;
         }
     }
 
@@ -230,6 +234,16 @@ mod tests {
         assert_eq!(c.width(COL_TYPE), 260.);
         c.resize(COL_TYPE, 300.);
         assert_eq!(c.width(COL_TYPE), 300.);
+        // Non-finite, negative, huge and out-of-range inputs are handled safely.
+        c.resize(COL_SIZE, f32::NAN);
+        assert_eq!(c.width(COL_SIZE), MIN_W);
+        c.resize(COL_SIZE, f32::INFINITY);
+        assert_eq!(c.width(COL_SIZE), MIN_W);
+        c.resize(COL_SIZE, 9999.);
+        assert_eq!(c.width(COL_SIZE), MAX_W);
+        c.resize(COL_NAME, -50.);
+        assert_eq!(c.name_width(4000., 400., 20), Some(NAME_MIN));
+        c.resize(99, 200.);
     }
 
     #[test]

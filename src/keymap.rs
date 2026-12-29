@@ -48,10 +48,46 @@ macro_rules! def {
 
 pub const GROUPS: [&str; 5] = ["Навигация", "Файлы", "Выделение", "Вкладки и панели", "Вид и поиск"];
 
+/// macOS-native defaults applied on top of `actions()`. Windows and Linux
+/// bindings remain untouched.
+#[cfg(any(target_os = "macos", test))]
+fn macos_defaults_for(id: &str) -> Option<&'static [&'static str]> {
+    Some(match id {
+        "CopyFiles" => &["cmd-c"],
+        "CutFiles" => &["cmd-x"],
+        "PasteFiles" => &["cmd-v"],
+        "SelectAll" => &["cmd-a"],
+        "Undo" => &["cmd-z"],
+        "Redo" => &["cmd-shift-z"],
+        "CloseTab" => &["cmd-w"],
+        "NewTab" => &["cmd-t"],
+        "ReopenTab" => &["cmd-shift-t"],
+        "NewWindow" => &["cmd-n"],
+        "NewFolder" => &["cmd-shift-n"],
+        "FocusFilter" => &["cmd-f"],
+        "FocusSearch" => &["cmd-e"],
+        "FocusAddress" => &["cmd-l", "alt-d"],
+        "GoToClipboardPath" => &["cmd-shift-l"],
+        "OpenSettings" => &["cmd-,"],
+        "Refresh" => &["cmd-r"],
+        "CopyPath" => &["cmd-shift-c"],
+        "ZoomIn" => &["cmd-=", "cmd-+"],
+        "ZoomOut" => &["cmd--"],
+        "ZoomReset" => &["cmd-0"],
+        "OpenPalette" => &["cmd-shift-p", "cmd-k"],
+        "QuickJumpOpen" => &["cmd-p"],
+        // Cmd+H is reserved for macOS Hide Application.
+        "ToggleHidden" => &["cmd-shift-."],
+        "DeleteToTrash" => &["cmd-backspace", "delete"],
+        "DeletePermanently" => &["shift-delete", "cmd-alt-backspace"],
+        _ => return None,
+    })
+}
+
 pub fn actions() -> Vec<ActionDef> {
     use pane::*;
     use workspace::*;
-    vec![
+    let defs = vec![
         def!("Open", "Открыть", "Навигация", PANE, ["enter"], Open),
         def!("GoUp", "Вверх", "Навигация", PANE, ["backspace", "alt-up"], GoUp),
         def!("GoBack", "Назад", "Навигация", WS_NO_INPUT, ["alt-left"], GoBack),
@@ -174,7 +210,18 @@ pub fn actions() -> Vec<ActionDef> {
         def!("CreateTestData", "Создать тестовые данные", "Файлы", WS, [], CreateTestData),
         #[cfg(feature = "dev")]
         def!("OpenDesignGallery", "Галерея компонентов FolderFox", "Вид и поиск", WS, [], OpenDesignGallery),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    let defs = defs
+        .into_iter()
+        .map(|mut def| {
+            if let Some(mac) = macos_defaults_for(def.id) {
+                def.defaults = mac;
+            }
+            def
+        })
+        .collect();
+    defs
 }
 
 pub struct Keymap {
@@ -491,7 +538,8 @@ pub fn keystroke_string(ks: &Keystroke) -> Option<String> {
     }
     let m = &ks.modifiers;
     let mut s = String::new();
-    for (on, name) in [(m.control, "ctrl"), (m.alt, "alt"), (m.shift, "shift"), (m.platform, "win"), (m.function, "fn")] {
+    let platform = if cfg!(target_os = "macos") { "cmd" } else { "win" };
+    for (on, name) in [(m.control, "ctrl"), (m.alt, "alt"), (m.shift, "shift"), (m.platform, platform), (m.function, "fn")] {
         if on {
             s.push_str(name);
             s.push('-');
@@ -514,7 +562,7 @@ pub fn display(key: &str) -> String {
             ("shift-", "Shift"),
             ("win-", "Win"),
             ("super-", "Win"),
-            ("cmd-", "Win"),
+            ("cmd-", if cfg!(target_os = "macos") { "Cmd" } else { "Win" }),
             ("fn-", "Fn"),
         ] {
             if rest.len() > prefix.len() && rest.starts_with(prefix) {
@@ -672,6 +720,54 @@ mod tests {
                 def.context.contains("!Input"),
                 "action {id} must exclude Input context, got {:?}",
                 def.context
+            );
+        }
+    }
+
+    #[test]
+    fn macos_defaults_are_complete_and_collision_free() {
+        let mut defs = super::actions();
+        for def in &mut defs {
+            if let Some(mac) = super::macos_defaults_for(def.id) {
+                def.defaults = mac;
+            }
+        }
+        let mut seen: Vec<(String, &'static str, &'static str)> = Vec::new();
+        for def in &defs {
+            for key in def.defaults {
+                let key = key.to_ascii_lowercase();
+                for (prev_key, prev_id, prev_ctx) in &seen {
+                    assert!(
+                        *prev_key != key || !contexts_overlap(def.context, prev_ctx),
+                        "macOS {key} is bound to both {prev_id} ({prev_ctx}) and {} ({})",
+                        def.id,
+                        def.context
+                    );
+                }
+                seen.push((key, def.id, def.context));
+            }
+        }
+        for (id, expected) in [
+            ("CopyFiles", "cmd-c"),
+            ("PasteFiles", "cmd-v"),
+            ("CutFiles", "cmd-x"),
+            ("SelectAll", "cmd-a"),
+            ("Undo", "cmd-z"),
+            ("Redo", "cmd-shift-z"),
+            ("CloseTab", "cmd-w"),
+            ("NewTab", "cmd-t"),
+            ("FocusFilter", "cmd-f"),
+            ("FocusSearch", "cmd-e"),
+            ("FocusAddress", "cmd-l"),
+            ("NewWindow", "cmd-n"),
+            ("OpenSettings", "cmd-,"),
+            ("DeleteToTrash", "cmd-backspace"),
+        ] {
+            let def = defs.iter().find(|d| d.id == id).unwrap();
+            assert!(
+                def.defaults.contains(&expected),
+                "macOS action {id} missing {expected}, got {:?}",
+                def.defaults
             );
         }
     }

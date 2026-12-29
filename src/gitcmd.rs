@@ -75,6 +75,26 @@ fn plain(p: &Path) -> std::ffi::OsString {
     p.as_os_str().to_os_string()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn prepend_macos_path(path_var: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    const EXTRA: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
+    let existing: Vec<PathBuf> = path_var.map(std::env::split_paths).into_iter().flatten().collect();
+    let mut parts: Vec<PathBuf> = EXTRA
+        .iter()
+        .map(PathBuf::from)
+        .filter(|dir| !existing.iter().any(|e| e == dir))
+        .collect();
+    parts.extend(existing);
+    std::env::join_paths(parts).unwrap_or_else(|_| std::ffi::OsString::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"))
+}
+
+fn apply_macos_path(cmd: &mut Command) {
+    #[cfg(target_os = "macos")]
+    cmd.env("PATH", prepend_macos_path(std::env::var_os("PATH").as_deref()));
+    #[cfg(not(target_os = "macos"))]
+    let _ = cmd;
+}
+
 fn build(dir: &Path, allow_hooks: bool) -> Command {
     let mut cmd = Command::new("git");
     for kv in HARDENING {
@@ -96,6 +116,7 @@ fn build(dir: &Path, allow_hooks: bool) -> Command {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .stdin(std::process::Stdio::null());
+    apply_macos_path(&mut cmd);
     no_console(&mut cmd);
     cmd
 }
@@ -230,6 +251,7 @@ fn settings(file: &Path) -> std::io::Result<Vec<(String, String)>> {
         .current_dir(std::env::temp_dir())
         .env("GIT_DIR", NULL_HOOKS)
         .stdin(std::process::Stdio::null());
+    apply_macos_path(&mut cmd);
     no_console(&mut cmd);
     let out = cmd.output()?;
     if !out.status.success() {
@@ -776,5 +798,23 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", real.display())).unwrap();
         assert_eq!(repo_risk(&wt), vec!["filter.a.clean".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_path_prepends_homebrew_without_duplicates() {
+        let out = prepend_macos_path(Some(std::ffi::OsStr::new("/usr/bin:/usr/local/bin:/bin")));
+        let parts: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+        let empty = prepend_macos_path(None);
+        let empty_parts: Vec<PathBuf> = std::env::split_paths(&empty).collect();
+        assert_eq!(empty_parts, vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
     }
 }

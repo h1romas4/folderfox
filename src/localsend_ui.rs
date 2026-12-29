@@ -16,7 +16,7 @@ use folderfox_localsend::proto::Peer;
 use folderfox_localsend::session::Limits;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -239,8 +239,17 @@ struct LocalSendModal {
     node: Result<Arc<LocalSendNode>, String>,
     pin_input: Entity<InputState>,
     status: Arc<Mutex<String>>,
+    sending: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     _poll: Task<()>,
+}
+
+struct SendingGuard(Arc<AtomicBool>);
+
+impl Drop for SendingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl LocalSendModal {
@@ -248,6 +257,7 @@ impl LocalSendModal {
         let node = ensure_started(cx);
         let pin_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("PIN (если требуется)")));
         let status = Arc::new(Mutex::new(String::new()));
+        let sending = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let poll = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(800)).await;
@@ -255,7 +265,7 @@ impl LocalSendModal {
                 return;
             }
         });
-        Self { files, node, pin_input, status, cancel, _poll: poll }
+        Self { files, node, pin_input, status, sending, cancel, _poll: poll }
     }
 
     fn send_to(&self, peer: Peer, cx: &mut Context<Self>) {
@@ -266,15 +276,20 @@ impl LocalSendModal {
             *self.status.lock().unwrap_or_else(|e| e.into_inner()) = tr("Сначала выделите файлы для отправки.").into();
             return;
         }
+        if self.sending.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let files = self.files.clone();
         let pin = self.pin_input.read(cx).value().trim().to_string();
         let status = self.status.clone();
+        let sending = self.sending.clone();
         let cancel = self.cancel.clone();
         cancel.store(false, Ordering::Relaxed);
         *status.lock().unwrap_or_else(|e| e.into_inner()) = trf("Отправка на {}…", &[&peer.info.alias]);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("folderfox-localsend-send".into())
             .spawn(move || {
+                let _guard = SendingGuard(sending);
                 let st_prog = status.clone();
                 let pin_opt = (!pin.is_empty()).then_some(pin.as_str());
                 let res = node.send(&peer, &files, pin_opt, &cancel, move |p| {
@@ -285,10 +300,13 @@ impl LocalSendModal {
                 });
                 *status.lock().unwrap_or_else(|e| e.into_inner()) = match res {
                     Ok(()) => trf("Отправлено на {}", &[&peer.info.alias]),
-                    Err(e) => e,
+                    Err(e) => crate::i18n::say(&e),
                 };
-            })
-            .ok();
+            });
+        if let Err(e) = spawned {
+            self.sending.store(false, Ordering::SeqCst);
+            *self.status.lock().unwrap_or_else(|e| e.into_inner()) = crate::i18n::say(&e.to_string());
+        }
     }
 }
 
@@ -297,6 +315,7 @@ impl Render for LocalSendModal {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sending = self.sending.load(Ordering::SeqCst);
         let recent_in = received_log().lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let (header, peers) = match &self.node {
@@ -349,6 +368,7 @@ impl Render for LocalSendModal {
                             Button::new(("ls-send", i))
                                 .small()
                                 .primary()
+                                .disabled(sending)
                                 .label(trf("Отправить ({})", &[&self.files.len()]))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.send_to(p_send.clone(), cx);
@@ -389,6 +409,19 @@ impl Render for LocalSendModal {
                 h_flex()
                     .justify_end()
                     .gap_2()
+                    .when(sending, |row| {
+                        row.child(
+                            Button::new("ls-cancel")
+                                .small()
+                                .label(tr("Отмена"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel.store(true, Ordering::Relaxed);
+                                    *this.status.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        format!("{}…", tr("Отмена"));
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("ls-close")
                             .small()

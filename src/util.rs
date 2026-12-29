@@ -280,6 +280,54 @@ pub fn path_starts_with(path: &Path, base: &Path) -> bool {
     }
 }
 
+/// Checks whether `path` is the same entry as `base` or lives inside it.
+/// Uses the fast lexical check first, then compares `(dev, ino)` across real
+/// ancestors on Unix (catching APFS case-insensitivity and firmlinks/aliases
+/// when paths exist) and case-insensitive components on macOS.
+pub fn is_same_or_inside(path: &Path, base: &Path) -> bool {
+    if path_starts_with(path, base) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(base_meta) = std::fs::symlink_metadata(base) {
+            let target = (base_meta.dev(), base_meta.ino());
+            for (depth, ancestor) in path.ancestors().enumerate() {
+                let meta = if depth == 0 {
+                    std::fs::symlink_metadata(ancestor)
+                } else {
+                    std::fs::metadata(ancestor)
+                };
+                if let Ok(meta) = meta
+                    && (meta.dev(), meta.ino()) == target
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pc = path.components();
+        let mut matched = true;
+        for bc in base.components() {
+            let Some(c) = pc.next() else {
+                matched = false;
+                break;
+            };
+            if c.as_os_str().to_string_lossy().to_lowercase() != bc.as_os_str().to_string_lossy().to_lowercase() {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
 /// Canonical lookup key for a path or filename (lowercased on Windows).
 pub fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -377,6 +425,29 @@ mod tests {
         {
             assert!(!path_eq(Path::new("/tmp/Foo"), Path::new("/tmp/foo")));
             assert!(path_starts_with(Path::new("/tmp/a/b"), Path::new("/tmp/a")));
+        }
+    }
+
+    #[test]
+    fn is_same_or_inside_checks_file_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let sub = base.join("sub");
+        let sibling = dir.path().join("base2");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(is_same_or_inside(&base, &base));
+        assert!(is_same_or_inside(&sub, &base));
+        assert!(!is_same_or_inside(&sibling, &base));
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&base, &alias).unwrap();
+            // Even when lexical paths differ, an existing path under base matches via dev/ino.
+            assert!(is_same_or_inside(&dir.path().join("base/./sub/missing"), &base));
+            assert!(!is_same_or_inside(&alias, &base));
+            // Resolving parent through a symlink to `base` matches `base` via dev/ino on ancestor.
+            assert!(is_same_or_inside(&alias.join("sub"), &base));
         }
     }
 }

@@ -577,8 +577,8 @@ pub fn mount_device(dev: &str) -> Result<PathBuf, String> {
 pub fn eject_device(dev: &str, disk: Option<&str>) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (dev, disk);
-        Err(tr("Для управления томами используйте Finder.").into())
+        let _ = disk;
+        crate::macos::unmount_volume(Path::new(dev), true)
     }
     #[cfg(windows)]
     {
@@ -1147,6 +1147,8 @@ mod imp {
     pub(super) struct Mount {
         pub(super) point: PathBuf,
         pub(super) fstype: String,
+        #[cfg(target_os = "macos")]
+        pub(super) flags: u32,
     }
 
     /// How long a mount-table snapshot is reused for hot paths such as
@@ -1205,6 +1207,24 @@ mod imp {
             && point.file_name().is_some_and(|name| !name.as_encoded_bytes().starts_with(b"."))
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn classify_macos_volume(
+        point: &Path,
+        flags: u32,
+        fstype: &str,
+        local_flag: u32,
+        rootfs_flag: u32,
+    ) -> super::DriveKind {
+        use super::DriveKind;
+        if NET_FS.contains(&fstype) || (flags != 0 && flags & local_flag == 0) {
+            DriveKind::Network
+        } else if point != Path::new("/") && flags & rootfs_flag == 0 && is_macos_volume(point) {
+            DriveKind::Removable
+        } else {
+            DriveKind::Fixed
+        }
+    }
+
     /// MNT_NOWAIT returns the kernel's cached records even for offline
     /// shares. Read actual mounts, never directories or symlinks left under
     /// /Volumes. Hidden mounts still matter for longest-prefix lookup.
@@ -1231,7 +1251,7 @@ mod imp {
             }
             let kind = m.f_fstypename.map(|c| c as u8);
             let fstype = std::ffi::CStr::from_bytes_until_nul(&kind).ok()?.to_str().ok()?.to_owned();
-            Some(Mount { point, fstype })
+            Some(Mount { point, fstype, flags: m.f_flags })
         }).collect()
     }
 
@@ -1251,12 +1271,28 @@ mod imp {
     pub fn drive_info(path: PathBuf) -> super::DriveInfo {
         use super::DriveKind;
         let label = if path == Path::new("/") { tr("Система").to_string() } else { String::new() };
-        let (kind, space) = if is_network(&path) {
-            (DriveKind::Network, None)
-        } else {
-            (DriveKind::Fixed, statvfs(&path))
-        };
-        super::DriveInfo { path, kind, label, space, device: None, disk: None, mounted: true }
+        let table = cached_mounts();
+        let kind = longest_mount(&table, &path).map_or_else(
+            || {
+                if is_macos_volume(&path) {
+                    DriveKind::Removable
+                } else {
+                    DriveKind::Fixed
+                }
+            },
+            |m| {
+                classify_macos_volume(
+                    &path,
+                    m.flags,
+                    &m.fstype,
+                    libc::MNT_LOCAL as u32,
+                    libc::MNT_ROOTFS as u32,
+                )
+            },
+        );
+        let space = if kind == DriveKind::Network { None } else { statvfs(&path) };
+        let device = is_macos_volume(&path).then(|| path.to_string_lossy().into_owned());
+        super::DriveInfo { path, kind, label, space, device, disk: None, mounted: true }
     }
 
     fn longest_mount<'a>(table: &'a [Mount], path: &Path) -> Option<&'a Mount> {
@@ -2023,11 +2059,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn macos_sidebar_only_lists_direct_visible_volume_mounts() {
-        use super::imp::is_macos_volume;
+        use super::imp::{classify_macos_volume, is_macos_volume};
+        use super::DriveKind;
         assert!(is_macos_volume(Path::new("/Volumes/External SSD")));
         for path in ["/", "/System/Volumes/Data", "/Volumes", "/Volumes/.hidden", "/Volumes/A/private", "/Volumes2/A"] {
             assert!(!is_macos_volume(Path::new(path)), "{path}");
         }
+        const LOCAL: u32 = 0x1000;
+        const ROOTFS: u32 = 0x4000;
+        assert_eq!(classify_macos_volume(Path::new("/"), LOCAL | ROOTFS, "apfs", LOCAL, ROOTFS), DriveKind::Fixed);
+        assert_eq!(classify_macos_volume(Path::new("/Volumes/USB"), LOCAL, "exfat", LOCAL, ROOTFS), DriveKind::Removable);
+        assert_eq!(classify_macos_volume(Path::new("/Volumes/NAS"), 0, "smbfs", LOCAL, ROOTFS), DriveKind::Network);
+        assert_eq!(classify_macos_volume(Path::new("/Volumes/SSH"), 0x0001, "fuse", LOCAL, ROOTFS), DriveKind::Network);
     }
 
     #[cfg(target_os = "macos")]

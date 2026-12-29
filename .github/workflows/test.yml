@@ -2,6 +2,8 @@ name: test
 
 # Tests of every change on both systems. build.yml also calls it for a tag
 # and publishes the release only when it passed. Hosted runners only.
+# macOS checks live in the manual macos-check.yml workflow: GitHub's arm64
+# runner pool has long capacity queues, so they are not part of every PR.
 on:
   push:
     branches: [main]

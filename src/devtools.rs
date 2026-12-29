@@ -1,9 +1,7 @@
 //! Programs of a developer: code editors and terminals found on this
 //! computer, and starting the editor chosen in the settings.
 
-#[cfg(any(test, not(target_os = "macos")))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::i18n::{tr, trf};
 
@@ -99,6 +97,52 @@ fn has_flatpak_app(app_id: &str) -> bool {
     user_dir.is_some_and(|d| d.is_dir()) || sys_dir.is_dir()
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn quote_macos_arg(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.contains(char::is_whitespace) {
+        format!("\"{s}\"")
+    } else {
+        s.into_owned()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_app_name(parts: &[String]) -> Option<String> {
+    if parts.first().map(String::as_str) != Some("/usr/bin/open") {
+        return None;
+    }
+    let pos = parts.iter().position(|p| p == "-a" || p == "-b")?;
+    let flag = parts.get(pos)?.as_str();
+    let target = parts.get(pos + 1)?;
+    if flag == "-b" {
+        return Some(
+            match target.as_str() {
+                "com.apple.TextEdit" => "TextEdit",
+                "com.apple.Terminal" => "Terminal",
+                "dev.warp.Warp-Stable" => "Warp",
+                "com.googlecode.iterm2" => "iTerm2",
+                "com.mitchellh.ghostty" => "Ghostty",
+                "com.github.wez.wezterm" => "WezTerm",
+                "net.kovidgoyal.kitty" => "kitty",
+                "org.alacritty" => "Alacritty",
+                other => other.rsplit('.').next().unwrap_or(other),
+            }
+            .to_string(),
+        );
+    }
+    let stem = Path::new(target).file_stem()?.to_str()?;
+    Some(
+        match stem {
+            "Visual Studio Code" => "VS Code",
+            "iTerm" => "iTerm2",
+            "WarpPreview" => "Warp",
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
 /// Installed editors. Looks at the disk: not for the UI thread.
 pub fn editors() -> Vec<Tool> {
     #[cfg(windows)]
@@ -130,7 +174,13 @@ pub fn editors() -> Vec<Tool> {
     }
     #[cfg(target_os = "macos")]
     {
-        vec![Tool { name: "TextEdit".into(), command: "/usr/bin/open -b com.apple.TextEdit {path}".into() }]
+        crate::macos::installed_editors()
+            .into_iter()
+            .map(|(name, bundle)| Tool {
+                name,
+                command: format!("/usr/bin/open -a {} {{path}}", quote_macos_arg(&bundle)),
+            })
+            .collect()
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -222,7 +272,10 @@ pub fn terminals() -> Vec<Tool> {
     }
     #[cfg(target_os = "macos")]
     {
-        vec![tool("Terminal", "/usr/bin/open -b com.apple.Terminal {dir}".into())]
+        crate::macos::installed_terminals()
+            .into_iter()
+            .map(|(name, bundle)| tool(&name, format!("/usr/bin/open -a {} {{dir}}", quote_macos_arg(&bundle))))
+            .collect()
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -258,12 +311,11 @@ pub fn terminals() -> Vec<Tool> {
 
 /// What a command is called in a menu: the known name, else the program.
 pub fn name_of(command: &str) -> String {
-    match command {
-        "/usr/bin/open -b com.apple.TextEdit {path}" => return "TextEdit".into(),
-        "/usr/bin/open -b com.apple.Terminal {dir}" => return "Terminal".into(),
-        _ => {}
-    }
     let parts = crate::ops::split_command(command);
+    #[cfg(any(target_os = "macos", test))]
+    if let Some(name) = macos_open_app_name(&parts) {
+        return name;
+    }
     if parts.first().map(String::as_str) == Some("flatpak")
         && parts.get(1).map(String::as_str) == Some("run")
         && let Some(app_id) = parts.get(2)
@@ -391,6 +443,16 @@ pub fn open_editor(command: &str, targets: &[PathBuf]) -> Result<(), String> {
     if command == "/usr/bin/open -b com.apple.TextEdit {path}" {
         return crate::macos::open(&["-b", "com.apple.TextEdit"], targets);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let parts = crate::ops::split_command(command);
+        if parts.first().map(String::as_str) == Some(crate::macos::OPEN)
+            && matches!(parts.get(1).map(String::as_str), Some("-a" | "-b"))
+            && let Some(app_arg) = parts.get(2)
+        {
+            return crate::macos::open(&[&parts[1], app_arg], targets);
+        }
+    }
     let (program, args) = editor_args(command, targets).ok_or_else(|| tr("Редактор не задан").to_string())?;
     #[cfg(not(windows))]
     if is_tui_editor(&program) {
@@ -433,6 +495,10 @@ mod tests {
     fn editors_are_called_by_name() {
         assert_eq!(name_of("/usr/bin/open -b com.apple.TextEdit {path}"), "TextEdit");
         assert_eq!(name_of("/usr/bin/open -b com.apple.Terminal {dir}"), "Terminal");
+        assert_eq!(name_of("/usr/bin/open -a \"/Applications/Visual Studio Code.app\" {path}"), "VS Code");
+        assert_eq!(name_of("/usr/bin/open -a /Applications/Warp.app {dir}"), "Warp");
+        assert_eq!(name_of("/usr/bin/open -a /Applications/iTerm.app {dir}"), "iTerm2");
+        assert_eq!(super::quote_macos_arg(std::path::Path::new("/Applications/Sublime Text.app")), "\"/Applications/Sublime Text.app\"");
         assert_eq!(name_of(r#""C:\Program Files\Microsoft VS Code\Code.exe" -n"#), "VS Code");
         assert_eq!(name_of("zeditor"), "Zed");
         assert_eq!(name_of("/usr/bin/nvim-qt"), "nvim-qt");

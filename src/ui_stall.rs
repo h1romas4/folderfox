@@ -8,7 +8,7 @@
 use std::io::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 static WORST_STALL_US: AtomicU64 = AtomicU64::new(0);
 static STALL_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -59,24 +59,4 @@ pub fn stats() -> (u64, f64) {
         STALL_COUNT.load(Ordering::Relaxed),
         WORST_STALL_US.load(Ordering::Relaxed) as f64 / 1000.0,
     )
-}
-
-/// RAII scope guard that reports a UI stall if dropped after exceeding the limit.
-#[allow(dead_code)]
-pub struct StallGuard {
-    label: &'static str,
-    start: Instant,
-}
-
-impl StallGuard {
-    #[allow(dead_code)]
-    pub fn new(label: &'static str) -> Self {
-        Self { label, start: Instant::now() }
-    }
-}
-
-impl Drop for StallGuard {
-    fn drop(&mut self) {
-        record(self.label, self.start.elapsed());
-    }
 }

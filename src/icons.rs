@@ -394,15 +394,38 @@ pub fn icon_sized(key: IconKey, fallback: IconName, color: Hsla, size: Pixels, c
     }
 }
 
-/// The icon of the active freedesktop theme for tiles and grid cells, if one
-/// is in use and loaded; callers draw their own fallback otherwise.
+/// The icon of the active freedesktop theme or custom folder pack for tiles
+/// and grid cells, if one is in use and loaded; callers draw their own
+/// fallback otherwise.
 pub fn pack_icon(key: IconKey, size: Pixels, cx: &mut App) -> Option<AnyElement> {
-    if !crate::icon_theme::freedesktop_active() {
+    if !crate::icon_theme::freedesktop_active() && !crate::icon_theme::custom_pack_active() {
         return None;
     }
     let cache = IconCache::global(cx);
     let image = cache.update(cx, |cache, cx| cache.get_sized(key, f32::from(size), cx))?;
     Some(img(image).size(size).flex_shrink_0().into_any_element())
+}
+
+/// Native/theme/custom icon for a file entry, or a crisp extension-aware
+/// built-in vector icon when no platform or pack icon is available (such as
+/// on macOS in built-in mode).
+pub fn entry_icon_sized(
+    dir: &Path,
+    entry: &Entry,
+    primary: Hsla,
+    muted: Hsla,
+    size: Pixels,
+    cx: &mut App,
+) -> AnyElement {
+    let key = key_for(dir, entry);
+    let cache = IconCache::global(cx);
+    match cache.update(cx, |cache, cx| cache.get_sized(key, f32::from(size), cx)) {
+        Some(image) => img(image).size(size).flex_shrink_0().into_any_element(),
+        None => {
+            let color = if entry.is_dir { primary } else { muted };
+            stock_asset_icon(entry_fallback_icon(entry)).size(size).text_color(color).into_any_element()
+        }
+    }
 }
 
 pub fn icon(key: IconKey, fallback: IconName, color: Hsla, cx: &mut App) -> AnyElement {
@@ -608,10 +631,98 @@ mod tests {
         let d = Entry::new("DCIM".into(), true, false, 0, None);
         assert_eq!(key_for(Path::new("cloud://acc/tel"), &d), IconKey::Folder);
     }
+
+    #[test]
+    fn fallback_icons_distinguish_common_file_kinds_and_bundles() {
+        use gpui_kit::assets::IconName as L;
+        let app = Entry::new("Safari.app".into(), true, false, 0, None);
+        let dir = Entry::new("Docs".into(), true, false, 0, None);
+        let pdf = Entry::new("report.pdf".into(), false, false, 1, None);
+        let img = Entry::new("photo.png".into(), false, false, 1, None);
+        let rs = Entry::new("main.rs".into(), false, false, 1, None);
+        let zip = Entry::new("arch.zip".into(), false, false, 1, None);
+        let dmg = Entry::new("App.dmg".into(), false, false, 1, None);
+        let bin = Entry::new("unknown".into(), false, false, 1, None);
+        assert_eq!(entry_fallback_icon(&app), L::AppWindow);
+        assert_eq!(entry_fallback_icon(&dir), L::Folder);
+        assert_eq!(entry_fallback_icon(&pdf), L::FileText);
+        assert_eq!(entry_fallback_icon(&img), L::Image);
+        assert_eq!(entry_fallback_icon(&rs), L::Code);
+        assert_eq!(entry_fallback_icon(&zip), L::Archive);
+        assert_eq!(entry_fallback_icon(&dmg), L::Disc3);
+        assert_eq!(entry_fallback_icon(&bin), L::File);
+    }
+}
+
+/// Every bundled Lucide asset used by [`entry_fallback_icon`]. Tested against
+/// `FolderFoxAssets::load("stock/...")` so built-in file icons never turn blank.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const STOCK_ENTRY_ICONS: &[gpui_kit::assets::IconName] = {
+    use gpui_kit::assets::IconName as L;
+    &[
+        L::Folder,
+        L::AppWindow,
+        L::File,
+        L::Image,
+        L::Video,
+        L::Music,
+        L::Archive,
+        L::FileText,
+        L::Table2,
+        L::Code,
+        L::Terminal,
+        L::Disc3,
+        L::Package,
+    ]
+};
+
+/// Chooses a crisp built-in vector icon for an entry when no native shell,
+/// freedesktop theme, or custom pack icon is loaded.
+pub fn entry_fallback_icon(entry: &Entry) -> gpui_kit::assets::IconName {
+    use gpui_kit::assets::IconName as L;
+    let ext = entry.ext.as_str();
+    if entry.is_dir {
+        if ext.eq_ignore_ascii_case("app")
+            || (entry.name.len() > 4 && entry.name.as_bytes()[entry.name.len() - 4..].eq_ignore_ascii_case(b".app"))
+        {
+            return L::AppWindow;
+        }
+        return L::Folder;
+    }
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg" | "ico"
+        | "heic" | "heif" | "avif" | "jxl" | "jp2" | "psd" | "raw" | "dng" | "cr2" | "nef"
+        | "arw" | "exr" | "hdr" | "tga" | "qoi" | "dds" => L::Image,
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg"
+        | "ogv" | "3gp" => L::Video,
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma" | "aiff" | "mid"
+        | "midi" => L::Music,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "lz4" | "cab"
+        | "cbz" | "cbr" => L::Archive,
+        "pdf" | "txt" | "md" | "markdown" | "rst" | "log" | "doc" | "docx" | "odt" | "rtf"
+        | "epub" | "eml" | "msg" | "tex" | "pages" => L::FileText,
+        "csv" | "tsv" | "xls" | "xlsx" | "ods" | "numbers" | "parquet" => L::Table2,
+        "rs" | "py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "go" | "c" | "h" | "cc"
+        | "cpp" | "hpp" | "java" | "kt" | "kts" | "swift" | "m" | "mm" | "rb" | "php" | "cs"
+        | "lua" | "zig" | "sql" | "html" | "htm" | "css" | "scss" | "sass" | "xml" | "json"
+        | "jsonc" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "vue" | "svelte" => L::Code,
+        "sh" | "bash" | "zsh" | "fish" | "command" | "bat" | "cmd" | "ps1" => L::Terminal,
+        "dmg" | "iso" | "img" | "toast" | "cdr" | "sparseimage" | "sparsebundle" => L::Disc3,
+        "pkg" | "mpkg" | "deb" | "rpm" | "msi" | "appimage" | "flatpak" | "apk" | "ipa" => {
+            L::Package
+        }
+        "exe" | "app" | "bin" | "elf" | "dylib" | "so" | "dll" => L::AppWindow,
+        _ => L::File,
+    }
 }
 
 /// File fallbacks must stay independent of the UI icon resolver.
 pub fn stock_icon(name: IconName) -> Icon {
     use gpui_kit::component::IconNamed as _;
+    Icon::default().path(format!("stock/{}", name.path()))
+}
+
+/// Built-in Lucide fallback independent of the UI icon resolver.
+pub fn stock_asset_icon(name: gpui_kit::assets::IconName) -> Icon {
     Icon::default().path(format!("stock/{}", name.path()))
 }

@@ -76,15 +76,36 @@ fn grab(ffmpeg: &Path, path: &Path, at: f64, side: u32) -> Option<Bgra> {
     Some(rgba_to_bgra(img.to_rgba8()))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const QL_VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "m2ts", "ts", "3gp"];
+
+#[cfg(any(target_os = "macos", test))]
+fn quicklook_supports_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| QL_VIDEO_EXTS.iter().any(|ok| ext.eq_ignore_ascii_case(ok)))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_png_in_dir(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let is_png = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        (is_png && entry.file_type().is_ok_and(|ft| ft.is_file())).then_some(path)
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn macos_quicklook_frame(path: &Path, side: u32) -> Option<Bgra> {
+    if !quicklook_supports_ext(path) {
+        return None;
+    }
     let dir = tempfile::tempdir().ok()?;
     let abs = std::path::absolute(path).ok()?;
     let mut cmd = Command::new("/usr/bin/qlmanage");
     cmd.arg("-t").arg("-s").arg(side.to_string()).arg("-o").arg(dir.path()).arg(&abs);
     let _ = run_captured(&mut cmd, TIMEOUT, 64 * 1024)?;
-    let name = abs.file_name()?;
-    let png_path = dir.path().join(format!("{}.png", name.to_string_lossy()));
+    let png_path = find_png_in_dir(dir.path())?;
     let file = std::fs::File::open(png_path).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_OUTPUT).read_to_end(&mut buf).ok()?;
@@ -132,5 +153,20 @@ mod tests {
         assert!(run_captured(Command::new("sh").args(["-c", "sleep 5"]), Duration::from_millis(200), 100).is_none());
         assert!(t.elapsed() < Duration::from_secs(3));
         assert!(run_captured(Command::new("sh").args(["-c", "exit 3"]), Duration::from_secs(5), 100).is_none());
+    }
+
+    #[test]
+    fn quicklook_filters_extensions_and_discovers_png() {
+        for ok in ["a.mp4", "b.M4V", "c.mov", "d.m2ts", "e.ts", "f.3gp"] {
+            assert!(quicklook_supports_ext(Path::new(ok)), "{ok}");
+        }
+        for bad in ["a.mkv", "b.avi", "c.webm", "d.flv", "e"] {
+            assert!(!quicklook_supports_ext(Path::new(bad)), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_png_in_dir(dir.path()).is_none());
+        let expected = dir.path().join("clip.mp4.PNG");
+        std::fs::write(&expected, b"png").unwrap();
+        assert_eq!(find_png_in_dir(dir.path()), Some(expected));
     }
 }

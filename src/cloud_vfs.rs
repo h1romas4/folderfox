@@ -486,7 +486,6 @@ pub fn dirty_revision() -> u64 {
 
 /// Revision for one account, so a window can reload only panes of the
 /// account that changed.
-#[allow(dead_code)] // windows still poll the global revision until wired
 pub fn dirty_revision_for(account: &str) -> u64 {
     let id = canonical(account);
     let global = GLOBAL_DIRTY_REV.load(Ordering::Acquire);
@@ -1037,17 +1036,23 @@ fn part_name() -> String {
     format!(".folderfox-cloud-{}-{}.part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
+#[cfg(unix)]
+fn is_tolerable_dir_sync_err(e: &io::Error) -> bool {
+    // Virtual / FUSE / network filesystems may not support fsync on directories.
+    // Never ignore `EROFS`: a volume that remounted read-only must fail closed
+    // so Cloud -> Local Move never deletes the cloud original.
+    matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EBADF))
+}
+
 fn sync_parent_dir(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         if let Some(parent) = path.parent() {
             let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
-            if let Err(e) = dir.sync_all() {
-                // Virtual / FUSE / network filesystems may not support fsync on directories.
-                let ignore = matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EROFS | libc::EBADF));
-                if !ignore {
-                    return Err(e.to_string());
-                }
+            if let Err(e) = dir.sync_all()
+                && !is_tolerable_dir_sync_err(&e)
+            {
+                return Err(e.to_string());
             }
         }
     }
@@ -1101,11 +1106,7 @@ fn download_to(
     folderfox_cloud::download_with(prof, entry, &part, progress)?;
     let result = (|| {
         let got = std::fs::metadata(&part).map(|m| m.len()).map_err(|e| e.to_string())?;
-        if durable {
-            if got != entry.size {
-                return Err(trf("получено {} байт из {}", &[&got, &entry.size]));
-            }
-        } else if !size_matches(got, entry.size) {
+        if !download_size_ok(prof.kind, got, entry.size, durable) {
             return Err(trf("получено {} байт из {}", &[&got, &entry.size]));
         }
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
@@ -1143,6 +1144,42 @@ fn download_to(
 /// A download is complete when it has the announced size (unknown = 0).
 pub fn size_matches(got: u64, announced: u64) -> bool {
     announced == 0 || got == announced
+}
+
+/// Checks whether a downloaded byte count satisfies the durability requirement.
+/// Non-durable downloads (Copy / cache) treat `announced == 0` as unknown size.
+/// Durable downloads (Move) require an exact match, except for Immich where
+/// `entry.size == 0` means EXIF size has not been extracted yet (require `got > 0`).
+fn download_size_ok(kind: CloudKind, got: u64, announced: u64, durable: bool) -> bool {
+    if !durable {
+        return size_matches(got, announced);
+    }
+    if announced > 0 {
+        got == announced
+    } else if kind == CloudKind::Immich {
+        got > 0
+    } else {
+        got == 0
+    }
+}
+
+/// Expected uploaded byte count when moving from a cloud entry to another remote.
+/// Immich may report `announced == 0` before EXIF extraction finishes, in which
+/// case a non-empty downloaded payload gives the authoritative byte length.
+fn remote_transfer_expected_size(src_kind: CloudKind, announced: u64, got: u64) -> Option<u64> {
+    if announced == 0 {
+        if src_kind == CloudKind::Immich {
+            (got > 0).then_some(got)
+        } else if got == 0 {
+            Some(0)
+        } else {
+            None
+        }
+    } else if got == announced {
+        Some(got)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1192,13 +1229,55 @@ fn local_file_stamp(path: &Path) -> std::io::Result<LocalFileStamp> {
     })
 }
 
-/// Strict upload verification for cloud Move: exact byte match required (never accepts 0 for non-empty files).
-fn verify_remote_entry_size(found: Option<&RemoteEntry>, name: &str, expected: u64) -> Result<(), String> {
+/// Strict upload verification for cloud Move: exact byte match required for
+/// standard backends; Immich may still report `size == 0` before EXIF extraction
+/// finishes, so `0` is tolerated there while a non-zero mismatch still fails.
+fn verify_remote_entry_size_for(
+    kind: CloudKind,
+    found: Option<&RemoteEntry>,
+    name: &str,
+    expected: u64,
+) -> Result<(), String> {
     match found {
-        Some(e) if e.size == expected => Ok(()),
+        Some(e) if e.size == expected || (kind == CloudKind::Immich && e.size == 0) => Ok(()),
         Some(e) => Err(trf("«{}»: на сервере {} байт вместо {}", &[&name, &e.size, &expected])),
         None => Err(trf("«{}»: загруженный файл не найден на сервере", &[&name])),
     }
+}
+
+/// Strict upload verification for non-Immich / plugin Move: exact byte match required
+/// (never accepts 0 for non-empty files).
+fn verify_remote_entry_size(found: Option<&RemoteEntry>, name: &str, expected: u64) -> Result<(), String> {
+    verify_remote_entry_size_for(CloudKind::WebDav, found, name, expected)
+}
+
+/// Immich virtual feeds (`All photos`, `Recent`, `Favorites`) are paginated and
+/// may number duplicate names; `immich::put` already verified HTTP 2xx, JSON
+/// `{ "id": ... }`, and exact `Content-Length` framing. Avoid pulling the whole
+/// library via `list_complete` for those feeds.
+fn immich_skip_post_upload_list(rel: &str) -> bool {
+    !rel.trim_matches('/').starts_with("Albums/")
+}
+
+fn verify_cloud_upload(
+    prof: &CloudProfile,
+    rel: &str,
+    name: &str,
+    expected: Option<u64>,
+) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&name]));
+    };
+    if prof.kind == CloudKind::Immich && immich_skip_post_upload_list(rel) {
+        return Ok(());
+    }
+    let list = folderfox_cloud::list_complete(prof, rel).map_err(|e| describe_err(&e))?;
+    verify_remote_entry_size_for(
+        prof.kind,
+        list.iter().find(|e| !e.is_dir && e.name == name),
+        name,
+        expected,
+    )
 }
 
 fn plugin_thumbnail_source(key: &str, pid: &str, rel: &str) -> Option<PathBuf> {
@@ -1268,7 +1347,7 @@ fn plugin_fetch(job: &Job, key: &str, pid: &str, rel: &str) -> Result<PathBuf, S
             return Err(describe_err(&e));
         }
     };
-    if got != remote.size {
+    if !size_matches(got, remote.size) {
         let _ = std::fs::remove_file(&fresh);
         return Err(trf("«{}»: скачано {} байт вместо {}", &[&found.name, &got, &remote.size]));
     }
@@ -1279,7 +1358,7 @@ fn plugin_fetch(job: &Job, key: &str, pid: &str, rel: &str) -> Result<PathBuf, S
             return Err(describe_err(&e));
         }
     };
-    job.done_bytes.store(remote.size, Ordering::Relaxed);
+    job.done_bytes.store(got, Ordering::Relaxed);
     job.done_files.fetch_add(1, Ordering::Relaxed);
     if let Some(kept) = kept {
         *job.error.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -2159,15 +2238,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// After a move, checks the uploaded file really is on the server with the exact expected size.
-    /// Never treats an unknown or zero server size as matching a non-empty source file.
+    /// After a move, checks the uploaded file really is on the server with the expected size.
+    /// Non-Immich backends never accept zero for a non-empty source; Immich feeds rely on
+    /// `put_to`'s `Created { id }` response and album listings tolerate unextracted EXIF size `0`.
     fn verify_upload(&mut self, acc: &str, rel: &str, name: &str, expected: Option<u64>) -> Result<(), String> {
-        let Some(expected) = expected else {
-            return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&name]));
-        };
         let prof = self.prof(acc)?;
-        let list = folderfox_cloud::list_complete(&prof, rel).map_err(|e| describe_err(&e))?;
-        verify_remote_entry_size(list.iter().find(|e| !e.is_dir && e.name == name), name, expected)
+        verify_cloud_upload(&prof, rel, name, expected)
     }
 
     fn do_file(&mut self, from: &Src, to: &Place, name: &str) -> Result<(), String> {
@@ -2246,7 +2322,7 @@ impl<'a> Ctx<'a> {
                 });
                 let _ = std::fs::remove_file(&tmp);
                 let got = res.map_err(fail)?;
-                let expected = if entry.size == 0 && got > 0 { None } else { Some(got) };
+                let expected = remote_transfer_expected_size(sprof.kind, entry.size, got);
                 verify = Some((dacc.clone(), rel.clone(), expected));
             }
             (Src::Local(_), Place::Local(_)) => return Err(tr("для облака это действие недоступно").into()),
@@ -2455,11 +2531,10 @@ impl<'a> PluginTf<'a> {
                 }
             } else {
                 let prof = self.prof(acc)?;
-                if let Some(list) = folderfox_cloud::list_existing(&prof, &rel).map_err(|e| describe_err(&e))? {
-                    remember(acc, &rel, &list);
-                    for e in list {
-                        map.insert(e.name, e.is_dir);
-                    }
+                if (prof.kind != CloudKind::Immich || rel == "Albums")
+                    && let Some(list) = folderfox_cloud::list_existing(&prof, &rel).map_err(|e| describe_err(&e))?
+                {
+                    map.extend(folder_names(list));
                 }
             }
             self.names.insert(key.clone(), map);
@@ -2599,6 +2674,9 @@ impl<'a> PluginTf<'a> {
                 .map_err(|e| format!("{}: {}", entry.name, describe_err(&e)))?;
             for child in children {
                 if !valid_plugin_entry_name(&child.name) {
+                    if self.notes.len() < 50 {
+                        self.notes.push(trf("{} (пропущено)", &[&child.name.escape_debug().to_string()]));
+                    }
                     self.skipped = true;
                     continue;
                 }
@@ -2748,7 +2826,8 @@ impl<'a> PluginTf<'a> {
                         return Err(fail(e));
                     }
                 };
-                if got != size {
+                let size_ok = if self.moving { got == size } else { size_matches(got, size) };
+                if !size_ok {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(trf("«{}»: скачано {} байт вместо {}", &[&target, &got, &size]));
                 }
@@ -2808,7 +2887,8 @@ impl<'a> PluginTf<'a> {
                         return Err(fail(e));
                     }
                 };
-                if got != size {
+                let size_ok = if self.moving { got == size } else { size_matches(got, size) };
+                if !size_ok {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(trf("«{}»: скачано {} байт вместо {}", &[&target, &got, &size]));
                 }
@@ -2875,8 +2955,29 @@ impl<'a> PluginTf<'a> {
                     job.done_bytes.fetch_add(got, Ordering::Relaxed);
                     bytes = got;
                     bytes_already_counted = true;
-                    verify_expected = if entry.size == 0 && got > 0 { None } else { Some(got) };
+                    verify_expected = remote_transfer_expected_size(prof.kind, entry.size, got);
                 } else {
+                    if self.moving
+                        && sacc == dacc
+                        && !overwrite
+                        && folderfox_cloud::can_move_within(prof.kind)
+                    {
+                        match folderfox_cloud::move_within(&prof, entry, drel, &target) {
+                            Ok(()) => {
+                                if let Ok(map) = self.names_for(to) {
+                                    map.insert(target.clone(), false);
+                                }
+                                let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                    Some(n.saturating_sub(entry.size))
+                                });
+                                job.done_bytes.fetch_add(entry.size, Ordering::Relaxed);
+                                job.done_files.fetch_add(1, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            Err(e) if folderfox_cloud::is_unsupported(&e) => {}
+                            Err(e) => return Err(fail(e)),
+                        }
+                    }
                     let dprof = self.prof(dacc)?;
                     let res = download_to(&prof, entry, &tmp, true, false, None, &progress).and_then(|(got, _)| {
                         folderfox_cloud::put_to(
@@ -2893,7 +2994,7 @@ impl<'a> PluginTf<'a> {
                     let _ = std::fs::remove_file(&tmp);
                     bytes = res.map_err(fail)?;
                     bytes_already_counted = true;
-                    verify_expected = if entry.size == 0 && bytes > 0 { None } else { Some(bytes) };
+                    verify_expected = remote_transfer_expected_size(prof.kind, entry.size, bytes);
                 }
             }
             (PSrc::Local(_), Place::Local(_)) => return Err(tr("для облака это действие недоступно").into()),
@@ -2913,10 +3014,10 @@ impl<'a> PluginTf<'a> {
             }
             // Verify uploaded size on remote destination before deleting the source.
             if let Place::Remote { acc: dacc, rel: drel } = to {
-                let Some(expected) = verify_expected else {
-                    return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&target]));
-                };
                 if let Some(dpid) = plugin_vfs_id(dacc) {
+                    let Some(expected) = verify_expected else {
+                        return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&target]));
+                    };
                     let list = crate::plugins::vfs_list(dpid, drel.trim_matches('/'), &prefs)
                         .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
                     let found = list
@@ -2926,9 +3027,8 @@ impl<'a> PluginTf<'a> {
                     verify_remote_entry_size(found.as_ref(), &target, expected)?;
                 } else {
                     let dprof = self.prof(dacc)?;
-                    let list = folderfox_cloud::list_complete(&dprof, drel)
-                        .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
-                    verify_remote_entry_size(list.iter().find(|e| !e.is_dir && e.name == target), &target, expected)?;
+                    verify_cloud_upload(&dprof, drel, &target, verify_expected)
+                        .map_err(|e| format!("{target}: {e}"))?;
                 }
             }
             match &from {
@@ -2965,6 +3065,39 @@ impl<'a> PluginTf<'a> {
             }
         }
         Ok(())
+    }
+
+    fn try_server_move(&mut self, acc: &str, rel: &str, dacc: &str, drel: &str) -> Result<bool, String> {
+        if acc != dacc || plugin_vfs_id(acc).is_some() {
+            return Ok(false);
+        }
+        let prof = self.prof(acc)?;
+        if !folderfox_cloud::can_move_within(prof.kind) {
+            return Ok(false);
+        }
+        let entry = resolve_entry(&prof, rel).map_err(|e| describe_err(&e))?;
+        let name = entry.name.clone();
+        if !matches!(fix_name(&name, false), NameFix::Same) {
+            return Ok(false);
+        }
+        let ci = prof.kind == CloudKind::Ftp;
+        if same_remote_for(acc, &entry.rel_path, dacc, drel, &name, ci) {
+            self.job.done_files.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        }
+        let dest = Place::Remote { acc: dacc.to_string(), rel: drel.to_string() };
+        if self.dest_kind(&dest, &name)?.is_some() {
+            return Ok(false);
+        }
+        *self.job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
+        match folderfox_cloud::move_within(&prof, &entry, drel, &name) {
+            Ok(()) => {}
+            Err(e) if folderfox_cloud::is_unsupported(&e) => return Ok(false),
+            Err(e) => return Err(format!("{name}: {}", describe_err(&e))),
+        }
+        self.names_for(&dest)?.insert(name, entry.is_dir);
+        self.job.done_files.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
 
     fn prune_sources(&mut self) -> Result<(), String> {
@@ -3016,7 +3149,22 @@ fn transfer_with_plugin_vfs(job: &Job, sources: &[PathBuf], dest: &Path) -> Resu
     let mut tf = PluginTf::new(job);
     let to = Place::of(dest);
     let mut steps: Vec<PStep> = Vec::new();
+    let mut moved = 0u64;
+    let mut rest: Vec<&PathBuf> = Vec::new();
     for s in sources {
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        if tf.moving
+            && let (Place::Remote { acc, rel }, Place::Remote { acc: dacc, rel: drel }) = (Place::of(s), &to)
+            && tf.try_server_move(&acc, &rel, dacc, drel)?
+        {
+            moved += 1;
+            continue;
+        }
+        rest.push(s);
+    }
+    for s in rest {
         if !job.proceed() {
             return Err(tr("отменено").into());
         }
@@ -3056,7 +3204,7 @@ fn transfer_with_plugin_vfs(job: &Job, sources: &[PathBuf], dest: &Path) -> Resu
             files += 1;
         }
     }
-    add_transfer_totals(job, bytes, files);
+    add_transfer_totals(job, bytes, files + moved);
     for step in steps {
         if !job.proceed() {
             return Err(tr("отменено").into());
@@ -3880,6 +4028,51 @@ mod tests {
             "zero server size must not validate a non-empty move"
         );
         assert!(verify_remote_entry_size(None, "a.bin", 0).is_err());
+        // Immich may omit EXIF size (0) right after upload or before indexing.
+        assert!(verify_remote_entry_size_for(CloudKind::Immich, Some(&zero), "a.bin", 128).is_ok());
+        assert!(download_size_ok(CloudKind::Immich, 128, 0, true));
+        assert!(!download_size_ok(CloudKind::Immich, 0, 0, true));
+        assert!(!download_size_ok(CloudKind::WebDav, 128, 0, true));
+        assert!(download_size_ok(CloudKind::WebDav, 128, 0, false));
+        assert_eq!(remote_transfer_expected_size(CloudKind::Immich, 0, 128), Some(128));
+        assert_eq!(remote_transfer_expected_size(CloudKind::Immich, 0, 0), None);
+        assert_eq!(remote_transfer_expected_size(CloudKind::WebDav, 0, 128), None);
+        assert!(immich_skip_post_upload_list("All photos"));
+        assert!(immich_skip_post_upload_list("Recent"));
+        assert!(!immich_skip_post_upload_list("Albums/Trip"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sync_never_ignores_erofs_or_eio() {
+        assert!(is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+        assert!(is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::EBADF)));
+        assert!(!is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::EROFS)));
+        assert!(!is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::EIO)));
+        assert!(!is_tolerable_dir_sync_err(&io::Error::from_raw_os_error(libc::ENOSPC)));
+    }
+
+    #[test]
+    fn plugin_tf_skips_listing_immich_feeds_and_verifies_feed_uploads_without_list() {
+        let prof = CloudProfile {
+            id: "immich-feed-test".into(),
+            name: "Photos".into(),
+            kind: CloudKind::Immich,
+            endpoint: String::new(),
+            username: String::new(),
+            secret: String::new(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        };
+        let job = Job::for_cloud_test(FileOp::Move, make(&prof.id, "All photos"));
+        let mut tf = PluginTf::new(&job);
+        tf.profs.insert(prof.id.clone(), prof.clone());
+        let to = Place::Remote { acc: prof.id.clone(), rel: "All photos".into() };
+        assert!(tf.names_for(&to).unwrap().is_empty());
+        assert!(verify_cloud_upload(&prof, "All photos", "photo.jpg", Some(4096)).is_ok());
     }
 
     #[test]
