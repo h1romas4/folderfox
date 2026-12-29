@@ -75,7 +75,7 @@ fn plain(p: &Path) -> std::ffi::OsString {
     p.as_os_str().to_os_string()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn prepend_macos_path(path_var: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
     const EXTRA: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
     let existing: Vec<PathBuf> = path_var.map(std::env::split_paths).into_iter().flatten().collect();

@@ -972,7 +972,6 @@ fn open_about_dialog(cx: &mut App) {
 /// Installs the native macOS menu bar and global `Cmd+Q` / About handlers.
 #[cfg(target_os = "macos")]
 fn install_macos_menu(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     cx.on_action(|_: &Quit, cx| {
         settings::flush_general_save();
         if has_active_jobs() {

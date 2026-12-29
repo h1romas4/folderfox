@@ -2554,9 +2554,9 @@ fn run_relative_copy_impl(
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
         FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
-        FILE_READ_DATA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_READ,
-        FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
-        SetFileInformationByHandle,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        FileDispositionInfo, FileRenameInfo, SetFileInformationByHandle,
     };
 
     fn rename_handle_windows(file: &std::fs::File, new_path: &Path, replace_if_exists: bool) -> std::io::Result<()> {
@@ -2854,26 +2854,55 @@ fn run_relative_copy_impl(
     }
 
     job.done_files.fetch_add(1, Ordering::Relaxed);
-    drop(output);
-    if let Some(motw) = motw {
-        // Write MOTW before restoring mtime, setting READONLY, and capturing the
-        // Undo stamp, because adding an NTFS ADS updates LastWriteTime.
-        folderfox_archive::write_motw(&target, &motw);
-    }
-    if let Some(t) = modified
-        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&target)
-    {
-        let _ = f.set_modified(t);
-    }
-    if src_meta.permissions().readonly()
-        && let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(&target)
-        && let Ok(om) = f.metadata()
-    {
-        let _ = set_attributes_handle_windows(&f, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
-    }
+    let post_meta = match motw {
+        Some(motw) => {
+            let expected_stamp = output.metadata().ok().map(|m| FileStamp::of(&m));
+            drop(output);
+            // Hold a handle opened with FILE_FLAG_OPEN_REPARSE_POINT and without
+            // FILE_SHARE_DELETE so `target` cannot be renamed or swapped for a
+            // symlink while writing MOTW and restoring metadata.
+            let guard = std::fs::OpenOptions::new()
+                .access_mode((FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&target)
+                .ok();
+            if let Some(guard) = guard
+                && let Some(expected) = expected_stamp
+                && let Ok(gm) = guard.metadata()
+                && !is_link_or_reparse(&gm)
+                && FileStamp::of(&gm) == expected
+            {
+                // Write MOTW before restoring mtime, setting READONLY, and capturing
+                // the Undo stamp, because adding an NTFS ADS updates LastWriteTime.
+                folderfox_archive::write_motw(&target, &motw);
+                if let Some(t) = modified {
+                    let _ = guard.set_modified(t);
+                }
+                if src_meta.permissions().readonly()
+                    && let Ok(om) = guard.metadata()
+                {
+                    let _ = set_attributes_handle_windows(&guard, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
+                }
+                guard.metadata().ok()
+            } else {
+                None
+            }
+        }
+        None => {
+            if src_meta.permissions().readonly()
+                && let Ok(om) = output.metadata()
+            {
+                let _ = set_attributes_handle_windows(&output, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
+            }
+            let pm = output.metadata().ok();
+            drop(output);
+            pm
+        }
+    };
     if replaced {
         crate::history::invalidate_replaced(std::slice::from_ref(&target));
-    } else if let Ok(post_meta) = std::fs::symlink_metadata(&target) {
+    } else if let Some(post_meta) = post_meta {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&hasher.finalize());
         let copied = crate::history::CopiedFile::from_open_file(target.clone(), &post_meta, Some(digest));
@@ -5798,35 +5827,38 @@ mod unix_copy_tests {
         assert!(!is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::EIO)));
         assert!(!is_tolerable_metadata_err(&std::io::Error::from_raw_os_error(libc::ENOSPC)));
 
-        let dir = std::env::temp_dir().join(format!("folderfox-xattr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("src.txt");
-        let dst = dir.join("dst.txt");
-        std::fs::write(&src, b"payload").unwrap();
-        let f_src = std::fs::OpenOptions::new().read(true).write(true).open(&src).unwrap();
-        let name = std::ffi::CString::new("user.folderfox.tag").unwrap();
-        let val = b"important";
-        let rc = unsafe {
-            use std::os::fd::AsRawFd as _;
-            libc::fsetxattr(f_src.as_raw_fd(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
-        };
-        drop(f_src);
-        if rc == 0 {
-            let job = new_job(FileOp::Copy, std::slice::from_ref(&src), dir.clone());
-            let mut buf = vec![0u8; 4096];
-            let part = dir.join(".part-xattr");
-            copy_file_via_checked(&job, &src, &dst, &mut buf, part, None).unwrap();
-            let f_dst = std::fs::File::open(&dst).unwrap();
-            let mut got = vec![0u8; 64];
-            let n = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            let dir = std::env::temp_dir().join(format!("folderfox-xattr-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("src.txt");
+            let dst = dir.join("dst.txt");
+            std::fs::write(&src, b"payload").unwrap();
+            let f_src = std::fs::OpenOptions::new().read(true).write(true).open(&src).unwrap();
+            let name = std::ffi::CString::new("user.folderfox.tag").unwrap();
+            let val = b"important";
+            let rc = unsafe {
                 use std::os::fd::AsRawFd as _;
-                libc::fgetxattr(f_dst.as_raw_fd(), name.as_ptr(), got.as_mut_ptr().cast(), got.len())
+                libc::fsetxattr(f_src.as_raw_fd(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
             };
-            assert_eq!(n, val.len() as isize);
-            assert_eq!(&got[..val.len()], val);
+            drop(f_src);
+            if rc == 0 {
+                let job = new_job(FileOp::Copy, std::slice::from_ref(&src), dir.clone());
+                let mut buf = vec![0u8; 4096];
+                let part = dir.join(".part-xattr");
+                copy_file_via_checked(&job, &src, &dst, &mut buf, part, None).unwrap();
+                let f_dst = std::fs::File::open(&dst).unwrap();
+                let mut got = vec![0u8; 64];
+                let n = unsafe {
+                    use std::os::fd::AsRawFd as _;
+                    libc::fgetxattr(f_dst.as_raw_fd(), name.as_ptr(), got.as_mut_ptr().cast(), got.len())
+                };
+                assert_eq!(n, val.len() as isize);
+                assert_eq!(&got[..val.len()], val);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

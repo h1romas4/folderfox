@@ -322,14 +322,14 @@ pub(crate) fn ext_mime(ext: &str) -> Option<&'static str> {
 pub fn mime_of(path: &Path) -> String {
     static CACHE: Mutex<Vec<(PathBuf, Option<std::time::SystemTime>, String)>> = Mutex::new(Vec::new());
     let meta = std::fs::metadata(path).ok();
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return "inode/directory".into();
+    }
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     if let Ok(c) = CACHE.lock()
         && let Some((_, _, m)) = c.iter().find(|(p, t, _)| p == path && *t == mtime)
     {
         return m.clone();
-    }
-    if meta.is_some_and(|m| m.is_dir()) {
-        return "inode/directory".into();
     }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let mime = xdg_mime(path)

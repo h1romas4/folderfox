@@ -244,19 +244,18 @@ fn validate_volume_path(path: &Path) -> Result<PathBuf, String> {
     Ok(abs)
 }
 
-fn parse_diskutil_error(stderr: &str, stdout: &str) -> String {
-    let raw = [stderr.trim(), stdout.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+fn diskutil_error_is_busy(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("in use")
+    lower.contains("in use")
         || lower.contains("busy")
         || lower.contains("couldn't be unmounted because")
         || lower.contains("at least one volume could not be unmounted")
-    {
-        return if raw.is_empty() {
-            tr("Том занят").into()
-        } else {
-            trf("Том занят: {}", &[&raw])
-        };
+}
+
+fn parse_diskutil_error(stderr: &str, stdout: &str) -> String {
+    let raw = [stderr.trim(), stdout.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+    if diskutil_error_is_busy(raw) {
+        return trf("Том занят: {}", &[&raw]);
     }
     if raw.is_empty() {
         tr("Не удалось отмонтировать").into()
@@ -266,22 +265,29 @@ fn parse_diskutil_error(stderr: &str, stdout: &str) -> String {
 }
 
 /// Unmounts a mounted volume under `/Volumes/<name>` using `/usr/sbin/diskutil`
-/// (no shell). When `eject` is true, also attempts `diskutil eject` after a
-/// clean unmount. Returns `Ok(true)` if ejected, `Ok(false)` if only unmounted.
+/// (no shell). When `eject` is true, runs `diskutil eject` first (since macOS
+/// removes the `/Volumes/<name>` path once unmounted) and falls back to
+/// `diskutil unmount` on non-busy errors. Returns `Ok(true)` if ejected,
+/// `Ok(false)` if only unmounted.
 pub fn unmount_volume(path: &Path, eject: bool) -> Result<bool, String> {
     let abs = validate_volume_path(path)?;
+    if eject {
+        let (ok, stdout, stderr) =
+            run_command_limited(DISKUTIL, &[OsStr::new("eject"), abs.as_os_str()], Duration::from_secs(20))?;
+        if ok {
+            return Ok(true);
+        }
+        let raw = [stderr.trim(), stdout.trim()].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+        if diskutil_error_is_busy(raw) {
+            return Err(parse_diskutil_error(&stderr, &stdout));
+        }
+    }
     let (ok, stdout, stderr) =
         run_command_limited(DISKUTIL, &[OsStr::new("unmount"), abs.as_os_str()], Duration::from_secs(20))?;
     if !ok {
         return Err(parse_diskutil_error(&stderr, &stdout));
     }
-    if !eject {
-        return Ok(false);
-    }
-    let (ejected, _, _) =
-        run_command_limited(DISKUTIL, &[OsStr::new("eject"), abs.as_os_str()], Duration::from_secs(20))
-            .unwrap_or((false, String::new(), String::new()));
-    Ok(ejected)
+    Ok(false)
 }
 
 /// One-time-per-session TCC preflight for Desktop, Documents and Downloads.

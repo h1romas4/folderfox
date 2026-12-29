@@ -538,7 +538,7 @@ mod imp {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn escape_mdfind_literal(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
@@ -546,7 +546,7 @@ fn escape_mdfind_literal(s: &str) -> String {
 /// Builds argv for `/usr/bin/mdfind`. Uses `-0` for lossless NUL-delimited
 /// output, optional `-onlyin <root>` when scoped to a non-root absolute path,
 /// and escapes Spotlight predicates when wildcards or leading dashes are used.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(crate) fn mdfind_args(query: &str, root: Option<&std::path::Path>) -> Option<Vec<std::ffi::OsString>> {
     let q = query.trim();
     if q.is_empty() || q.contains('\0') {
@@ -571,7 +571,7 @@ pub(crate) fn mdfind_args(query: &str, root: Option<&std::path::Path>) -> Option
     Some(args)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(crate) fn parse_mdfind_output(stdout: &[u8], limit: usize) -> Vec<std::path::PathBuf> {
     stdout
         .split(|&b| b == 0)

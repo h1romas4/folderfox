@@ -289,7 +289,7 @@ pub fn is_same_or_inside(path: &Path, base: &Path) -> bool {
         return true;
     }
     #[cfg(unix)]
-    {
+    let base_exists = {
         use std::os::unix::fs::MetadataExt as _;
         if let Ok(base_meta) = std::fs::symlink_metadata(base) {
             let target = (base_meta.dev(), base_meta.ino());
@@ -305,10 +305,15 @@ pub fn is_same_or_inside(path: &Path, base: &Path) -> bool {
                     return true;
                 }
             }
+            true
+        } else {
+            false
         }
-    }
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = base_exists;
     #[cfg(target_os = "macos")]
-    {
+    if !base_exists {
         let mut pc = path.components();
         let mut matched = true;
         for bc in base.components() {

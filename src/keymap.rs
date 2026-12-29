@@ -309,6 +309,8 @@ fn apply(cx: &mut App) {
         KeyBinding::new("shift-tab", crate::workspace::QuickJumpToggleMode, Some("QuickJump")),
         KeyBinding::new("escape", crate::workspace::QuickJumpClosePeek, Some("QuickJump")),
     ]);
+    #[cfg(target_os = "macos")]
+    bindings.push(KeyBinding::new("cmd-q", crate::Quit, None));
     for def in &km.defs {
         let context = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);
         let layouts = layout_keys();
@@ -610,7 +612,11 @@ mod tests {
     fn redo_supports_ctrl_y_and_ctrl_shift_z() {
         let defs = super::actions();
         let redo = defs.iter().find(|a| a.id == "Redo").unwrap();
-        assert_eq!(redo.defaults, ["ctrl-shift-z", "ctrl-y"]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(redo.defaults, ["cmd-shift-z"]);
+        } else {
+            assert_eq!(redo.defaults, ["ctrl-shift-z", "ctrl-y"]);
+        }
     }
 
     #[test]

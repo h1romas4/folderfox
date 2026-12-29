@@ -957,6 +957,7 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
         if parts.first().map(String::as_str) == Some(crate::macos::OPEN)
             && matches!(parts.get(1).map(String::as_str), Some("-a" | "-b"))
             && let Some(app_arg) = parts.get(2)
+            && (parts.len() == 3 || (parts.len() == 4 && parts[3] == "{dir}"))
         {
             return crate::macos::open(&[&parts[1], app_arg], &[dir.to_owned()]);
         }

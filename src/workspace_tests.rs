@@ -1212,12 +1212,13 @@ mod split_active_tests {
         let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
         select_first_row(&ws, vcx, &file);
 
-        vcx.simulate_keystrokes("ctrl-f");
+        let filter_key = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+        vcx.simulate_keystrokes(filter_key);
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
-        ws.read_with(vcx, |ws, cx| assert!(ws.pane().read(cx).filter_open, "Ctrl+F opens the filter field"));
+        ws.read_with(vcx, |ws, cx| assert!(ws.pane().read(cx).filter_open, "filter shortcut opens the filter field"));
 
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
@@ -1243,12 +1244,14 @@ mod split_active_tests {
         select_first_row(&ws, vcx, &file);
 
         // Address bar input focused: Delete/Backspace edit text, never files.
-        vcx.simulate_keystrokes("ctrl-l");
+        let address_key = if cfg!(target_os = "macos") { "cmd-l" } else { "ctrl-l" };
+        let filter_key = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+        vcx.simulate_keystrokes(address_key);
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
         vcx.run_until_parked();
-        ws.read_with(vcx, |ws, _| assert!(ws.address_editing, "Ctrl+L focuses the address bar input"));
+        ws.read_with(vcx, |ws, _| assert!(ws.address_editing, "address shortcut focuses the address bar input"));
         vcx.simulate_keystrokes("backspace delete");
         vcx.run_until_parked();
         assert!(file.is_file(), "Delete/Backspace in address bar must not delete selected files");
@@ -1258,7 +1261,7 @@ mod split_active_tests {
         vcx.run_until_parked();
 
         // Filter input focused: same protection.
-        vcx.simulate_keystrokes("ctrl-f");
+        vcx.simulate_keystrokes(filter_key);
         vcx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });

@@ -552,7 +552,7 @@ fn resolve_with_accessibility(
 
     let behind_before = m.behind;
     m.behind = apply_reduce_transparency(m.behind, reduce_transparency);
-    if reduce_transparency && behind_before != WindowBackgroundAppearance::Opaque {
+    if reduce_transparency && (behind_before != WindowBackgroundAppearance::Opaque || m.use_wallpaper) {
         // Preserve theme background and contrast when disabling blur/transparency.
         m.tint = bg;
         m.weight = 1.0;
