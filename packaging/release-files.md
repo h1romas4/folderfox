@@ -15,5 +15,9 @@
 | `folderfox_@VERSION@_arm64.deb` | Linux on ARM (arm64), Debian/Ubuntu package |
 | `folderfox-@VERSION@-1.x86_64.rpm` | Linux (x64), Fedora/RHEL/openSUSE package |
 | `folderfox-@VERSION@-1.aarch64.rpm` | Linux on ARM (arm64), Fedora/RHEL/openSUSE package |
+| `FolderFox-@VERSION@-macos-arm64-adhoc.dmg` | macOS (Apple Silicon M1–M4), disk image (ad-hoc signed preview) |
+| `FolderFox-@VERSION@-macos-arm64-adhoc.zip` | macOS (Apple Silicon M1–M4), zipped `.app` bundle (ad-hoc signed preview) |
 
-You do not need the rest. FolderFox itself loads the `.minisig` signatures to check its updates. Plugins have releases of their own (`plugin-<name>-v<version>`); FolderFox installs and updates them from Settings → Plugins.
+The macOS builds are ad-hoc signed (`codesign --sign -`) rather than Developer ID notarized. After copying `FolderFox.app` to `/Applications`, clear the quarantine flag once if Gatekeeper blocks it: `xattr -dr com.apple.quarantine /Applications/FolderFox.app`.
+
+You do not need the rest. FolderFox itself loads the `.minisig` signatures to check its updates (Windows and Linux). Plugins have releases of their own (`plugin-<name>-v<version>`); FolderFox installs and updates them from Settings → Plugins.

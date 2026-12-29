@@ -12,7 +12,7 @@ jobs:
     uses: ./.github/workflows/test.yml
 
   windows:
-    runs-on: windows-2025
+    runs-on: blacksmith-2vcpu-windows-2025
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -417,10 +417,65 @@ jobs:
             dist/*.deb
             dist/*.rpm
 
+  macos:
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 210
+    env:
+      TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: "6"
+      CARGO_INCREMENTAL: "0"
+      WORKER: crates/folderfox-preview-worker/Cargo.toml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "release-macos"
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - name: Verify native toolchain and SDK
+        run: |
+          test "$(uname -m)" = arm64
+          test -z "${DOCS_RS+x}"
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+      - name: Build release executables and check embedded Metal source
+        run: |
+          cargo build --locked --release --target "$TARGET" --package folderfox --bins
+          cargo build --locked --release --target "$TARGET" --manifest-path "$WORKER"
+          # gpui-fast-apple uses runtime_shaders. Empty docs.rs placeholders must never ship.
+          shaders=$(find "$CARGO_TARGET_DIR/$TARGET/release" -type f -name stitched_shaders.metal -size +0c -print)
+          test -n "$shaders"
+          printf '%s\n' "$shaders"
+      - name: Package ad-hoc signed app, ZIP and DMG
+        id: package
+        run: packaging/macos/bundle.sh "$CARGO_TARGET_DIR/$TARGET/release" "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: folderfox-macos-arm64
+          path: |
+            ${{ steps.package.outputs.artifacts }}/*.dmg
+            ${{ steps.package.outputs.artifacts }}/*.zip
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, windows-arm64, linux, linux-arm64, test]
-    runs-on: ubuntu-latest
+    needs: [windows, windows-arm64, linux, linux-arm64, macos, test]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       # Needed to create the GitHub release and sign build provenance attestations.
       contents: write
@@ -489,6 +544,7 @@ jobs:
             artifacts/folderfox-linux-arm64/*.AppImage
             artifacts/folderfox-linux-arm64/*.deb
             artifacts/folderfox-linux-arm64/*.rpm
+            artifacts/folderfox-macos-arm64/*
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           name: FolderFox ${{ github.ref_name }}
@@ -513,6 +569,7 @@ jobs:
             artifacts/folderfox-linux-arm64/*.deb.minisig
             artifacts/folderfox-linux-arm64/*.rpm
             artifacts/folderfox-linux-arm64/*.rpm.minisig
+            artifacts/folderfox-macos-arm64/*
           fail_on_unmatched_files: false
 
   # Opens a pull request to microsoft/winget-pkgs with the new installers:
@@ -523,7 +580,7 @@ jobs:
   winget:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: release
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     continue-on-error: true
     env:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
