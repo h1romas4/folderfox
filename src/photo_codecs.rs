@@ -172,8 +172,9 @@ impl ImageDecoder for Upright<'_> {
         if u64::from(w) * u64::from(h) > MAX_PIXELS {
             return Err(ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError)));
         }
-        // A photo of 12 megapixels takes about 400 MB on the way.
-        let need = u64::from(w) * u64::from(h) * 48 + (64 << 20);
+        // A photo of 12 megapixels takes about 400 MB on the way; cap so a
+        // giant header can never push allocations above 1.5 GiB.
+        let need = (u64::from(w) * u64::from(h) * 48 + (64 << 20)).min(1_536 << 20);
         limits.max_alloc = limits.max_alloc.map(|m| m.max(need));
         self.0.set_limits(limits)
     }
@@ -438,8 +439,8 @@ fn read_avif(bytes: &[u8]) -> Result<Ready, String> {
         _ => {}
     }
     match property(bytes, b"imir").and_then(|p| p.first().map(|a| a & 1)) {
-        Some(0) => img = img.flipv(),
-        Some(_) => img = img.fliph(),
+        Some(0) => img = img.fliph(),
+        Some(_) => img = img.flipv(),
         None => {}
     }
     // Numbers (nclx) and a profile may both be there.
@@ -603,9 +604,9 @@ pub fn write_webp(img: &DynamicImage, quality: u8, icc: Option<&[u8]>, exif: Opt
             out.push(0);
         }
     };
-    let mut chunks = &file[12..];
+    let mut chunks = file.get(12..).ok_or_else(|| tr("libwebp не записал файл"))?;
     if chunks.starts_with(b"VP8X") {
-        chunks = &chunks[18..];
+        chunks = chunks.get(18..).ok_or_else(|| tr("libwebp не записал файл"))?;
     }
     let mut body = b"WEBP".to_vec();
     let flags = u32::from(icc.is_some()) << 5 | u32::from(alpha) << 4 | u32::from(exif.is_some()) << 3;

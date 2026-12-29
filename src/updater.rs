@@ -446,6 +446,10 @@ pub fn startup_guard() {
             StartupWork::Apply => apply_staged(locked, kind, &target, &mine),
             StartupWork::ShowNotice => {
                 set_status_banner(locked.state.rollback_reason.clone());
+                if locked.state.stage == UpdateStage::RollbackFailed && rollback_resolved(kind, &target) {
+                    locked.state.stage = UpdateStage::RolledBack;
+                    let _ = locked.save();
+                }
                 false
             }
         }
@@ -577,6 +581,30 @@ fn restore_one_backup(dst: &Path, bak: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn rollback_resolved(kind: PackageKind, target: &Path) -> bool {
+    let resolved = |p: &Path| p.is_file()
+        && std::fs::symlink_metadata(sidecar_path(p, "bak"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    match kind {
+        PackageKind::AppImage => resolved(target),
+        PackageKind::WindowsZip | PackageKind::LinuxTar => target.parent().is_some_and(|dir|
+            kind.files().iter().all(|name| resolved(&dir.join(name)))),
+    }
+}
+
+#[test]
+fn rollback_requires_restored_files_and_no_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("app");
+    let backup = sidecar_path(&target, "bak");
+    assert!(!rollback_resolved(PackageKind::AppImage, &target));
+    std::fs::write(&target, b"restored").unwrap();
+    std::fs::write(&backup, b"backup").unwrap();
+    assert!(!rollback_resolved(PackageKind::AppImage, &target));
+    std::fs::remove_file(backup).unwrap();
+    assert!(rollback_resolved(PackageKind::AppImage, &target));
 }
 
 /// Restores only FolderFox's own swapped files from `<name>.bak`. Any other
@@ -1078,7 +1106,14 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
                 return Err(if probs.is_empty() { msg } else { format!("rollback_incomplete: {msg}; {}", probs.join("; ")) });
             }
         }
-        if let Err(e) = std::fs::rename(sidecar_path(path, "new"), path) {
+        let new_path = sidecar_path(path, "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("{}: {e}", new_path.display()))?;
+        }
+        if let Err(e) = std::fs::rename(&new_path, path) {
             let mut probs = Vec::new();
             if had
                 && let Err(re) = std::fs::rename(&bak, path)
@@ -1090,11 +1125,6 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
             return Err(if probs.is_empty() { msg } else { format!("rollback_incomplete: {msg}; {}", probs.join("; ")) });
         }
         swapped.push((path.clone(), had));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
-        }
     }
     if probe_binary(exe, Duration::from_secs(5)) {
         Ok(())

@@ -28,6 +28,11 @@ pub fn running() -> bool {
     }) != built;
     if done || at.elapsed() > WAIT_AT_MOST || last_error().is_some() {
         *g = None;
+        // Only the foreground process should keep watching after an
+        // elevated MFT build. The helper exits as soon as it publishes.
+        if done && crate::index::exists() {
+            crate::index::start_live_watcher();
+        }
         return false;
     }
     true
@@ -59,15 +64,15 @@ pub fn start_elevated() -> Result<(), String> {
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let exe_w = wide(&exe.to_string_lossy());
     let args_w = wide(&format!("--mft-build \"{}\"", dir.to_string_lossy().trim_end_matches('\\')));
+    let built = crate::index::status()
+        .built
+        .map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     let h = unsafe {
         ShellExecuteW(None, w!("runas"), PCWSTR(exe_w.as_ptr()), PCWSTR(args_w.as_ptr()), PCWSTR::null(), SW_HIDE)
     };
     if (h.0 as isize) <= 32 {
         return Err(tr("Не удалось запустить с правами администратора (UAC отменён)").into());
     }
-    let built = crate::index::status()
-        .built
-        .map_or(0, |t| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), built));
     Ok(())
 }

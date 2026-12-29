@@ -5,10 +5,9 @@
 //! converts embedded ICC profiles to sRGB, downscales to fit `max_side`
 //! (without upscaling), and converts RGBA8 to BGRA8 for the host.
 
-use std::io::{Cursor, Read as _, Write as _};
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 
 use folderfox_preview_protocol::{ErrorCode, MAX_RASTER_DIM, checked_rgba_len};
 use image::metadata::Orientation;
@@ -19,7 +18,6 @@ pub const EXTS: &[&str] = &["jxl", "avif", "heic", "heif", "jp2", "j2k", "jpx", 
 
 const MAX_PIXELS: u64 = 100_000_000;
 const MAX_FILE: u64 = 512 << 20;
-const MAX_AV1_BYTES: u64 = 600_000_020;
 const AV1_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// How a JPEG XL file with boxes starts.
 const JXL_BOX: &[u8] = b"\0\0\0\x0CJXL \r\n\x87\n";
@@ -77,27 +75,10 @@ fn slurp(r: &mut impl std::io::Read) -> ImageResult<Vec<u8>> {
 
 /// Read a bounded regular file without ever blocking on a FIFO/device.
 fn read_limited(path: &Path, cap: u64) -> Result<Vec<u8>, PhotoError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let f = opts.open(path).map_err(|e| PhotoError::corrupt(e.to_string()))?;
-    let meta = f.metadata().map_err(|e| PhotoError::corrupt(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(PhotoError::corrupt(damaged()));
-    }
-    if meta.len() > cap {
-        return Err(PhotoError::limit("Файл слишком большой для предпросмотра"));
-    }
-    let mut out = Vec::with_capacity((meta.len() as usize).min(1 << 20));
-    f.take(cap + 1).read_to_end(&mut out).map_err(|e| PhotoError::corrupt(e.to_string()))?;
-    if out.len() as u64 > cap {
-        return Err(PhotoError::limit("Файл слишком большой для предпросмотра"));
-    }
-    Ok(out)
+    crate::regular::read(path, cap).map_err(|e| match e.kind() {
+        std::io::ErrorKind::FileTooLarge => PhotoError::limit("Файл слишком большой для предпросмотра"),
+        _ => PhotoError::corrupt(e.to_string()),
+    })
 }
 
 /// Registers the modern codec hooks with `image` (cheap to call again).
@@ -176,8 +157,9 @@ impl ImageDecoder for Upright<'_> {
                 image::error::LimitErrorKind::DimensionError,
             )));
         }
-        // A photo of 12 megapixels takes about 400 MB on the way.
-        let need = u64::from(w) * u64::from(h) * 48 + (64 << 20);
+        // A photo of 12 megapixels takes about 400 MB on the way; cap well
+        // below the worker's 3 GiB RLIMIT_AS.
+        let need = (u64::from(w) * u64::from(h) * 48 + (64 << 20)).min(1_536 << 20);
         limits.max_alloc = limits.max_alloc.map(|m| m.max(need));
         self.0.set_limits(limits)
     }
@@ -336,36 +318,8 @@ fn av1_subprocess(obu: &[u8]) -> Result<Vec<u8>, String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(damaged());
-    };
-    let child = Arc::new(Mutex::new(child));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let killer_child = child.clone();
-    let killer = std::thread::spawn(move || {
-        if done_rx.recv_timeout(AV1_TIMEOUT).is_err()
-            && let Ok(mut c) = killer_child.lock()
-        {
-            let _ = c.kill();
-        }
-    });
-    let mut out = Vec::new();
-    let wrote = stdin.write_all(obu);
-    drop(stdin);
-    if wrote.is_ok() {
-        let mut limited = stdout.take(MAX_AV1_BYTES);
-        let _ = limited.read_to_end(&mut out);
-    }
-    let _ = done_tx.send(());
-    let _ = killer.join();
-    if let Ok(mut c) = child.lock() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
-    if out.is_empty() { Err(damaged()) } else { Ok(out) }
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    crate::av1_pipe::decode(child, obu, AV1_TIMEOUT)
 }
 
 /// Takes the answer of the `--av1` worker apart.
@@ -472,8 +426,8 @@ fn read_avif(bytes: &[u8]) -> Result<Ready, String> {
         _ => {}
     }
     match property(bytes, b"imir").and_then(|p| p.first().map(|a| a & 1)) {
-        Some(0) => img = img.flipv(),
-        Some(_) => img = img.fliph(),
+        Some(0) => img = img.fliph(),
+        Some(_) => img = img.flipv(),
         None => {}
     }
     // Numbers (nclx) and a profile may both be there.

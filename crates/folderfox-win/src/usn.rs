@@ -167,7 +167,7 @@ pub fn changed_folders(
         MinMajorVersion: 2,
         MaxMajorVersion: 2,
     };
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     let mut folders = HashSet::new();
     let mut at = from_usn;
 

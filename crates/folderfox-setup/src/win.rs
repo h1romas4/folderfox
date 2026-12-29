@@ -640,8 +640,7 @@ impl Platform for SysPlatform {
         // Everything new is in place: only now drop what the new install replaces.
         let all = plan.hive == Hive::LocalMachine;
         // The old Inno entry is replaced by ours; its files were overwritten in place.
-        reg_delete_tree(Hive::CurrentUser, &inno_key());
-        reg_delete_tree(Hive::LocalMachine, &inno_key());
+        reg_delete_tree(plan.hive, &inno_key());
         if !plan.registry.iter().any(|w| w.key == OPEN_IN_KEYS[0].0) {
             for (key, _) in OPEN_IN_KEYS {
                 reg_delete_tree(plan.hive, key);

@@ -3132,3 +3132,11 @@ Alt — примерка (без записи)	Alt — Ablagevorschau (schreibge
 Владелец изменён	Besitzer geändert
 Только для отдельных объектов на другом локальном диске без ссылок	Nur für einzelne Objekte auf einem anderen lokalen Laufwerk ohne Verknüpfungen
 Не удалось сменить владельца. Код: {}	Besitzer konnte nicht geändert werden. Code: {}
+{}; не удалось восстановить {}: {}	{}; {} konnte nicht wiederhergestellt werden: {}
+некорректный ответ API ({})	ungültige API-Antwort ({})
+Ошибка FTP TYPE I: {}	FTP TYPE I fehlgeschlagen: {}
+Недопустимая длина GLB	Ungültige GLB-Länge
+{}: {}; вернуть прежний файл из {} не удалось ({}); проверьте {} и {}	{}: {}; Wiederherstellung aus {} fehlgeschlagen ({}); bitte {} und {} prüfen
+{}. Проверьте прежний файл в {} и {}	{}. Bitte die ursprüngliche Datei in {} und {} prüfen
+{}. Не удалось восстановить прежний файл из {} ({}), проверьте {} и {}	{}. Wiederherstellung aus {} fehlgeschlagen ({}), bitte {} und {} prüfen
+Immich: добавление фото в альбом не подтверждено	Immich: Hinzufügen des Fotos zum Album wurde nicht bestätigt

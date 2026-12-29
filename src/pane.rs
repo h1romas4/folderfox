@@ -870,6 +870,18 @@ pub struct FilePane {
     _subs: Vec<Subscription>,
 }
 
+fn apply_frozen_order(entries: &mut [Entry], view: &[Entry], rows: &[usize]) {
+    // The displayed snapshot can lag behind watcher updates. Match by identity,
+    // keeping the first visible rank and the original order of all ties.
+    let mut rank = HashMap::with_capacity(rows.len());
+    for (pos, &i) in rows.iter().enumerate() {
+        if let Some(entry) = view.get(i) {
+            rank.entry(entry.key_ref()).or_insert(pos);
+        }
+    }
+    entries.sort_by_cached_key(|entry| rank.get(entry.key_ref().as_ref()).copied().unwrap_or(usize::MAX));
+}
+
 impl EventEmitter<PaneEvent> for FilePane {}
 
 impl FilePane {
@@ -1906,20 +1918,18 @@ impl FilePane {
                                 return false;
                             }
                             let keep = this.cursor_entry().map(|e| e.key());
-                            let mut entries = (*this.listing.entries).clone();
-                            let mut added = false;
+                            let mut fresh_hits = Vec::new();
                             for (entry, line_no, snippet) in converted {
                                 let key = this.entry_path(&entry);
                                 if this.search_snippets.contains_key(&key) {
                                     continue;
                                 }
                                 this.search_snippets.insert(key, (line_no, snippet));
-                                entries.push(entry);
-                                added = true;
+                                fresh_hits.push(entry);
                             }
-                            if added {
+                            if !fresh_hits.is_empty() {
+                                Arc::make_mut(&mut this.listing.entries).extend(fresh_hits);
                                 this.error = None;
-                                this.listing.entries = Arc::new(entries);
                                 if is_first {
                                     this.after_rebuild(keep, None, fresh, fresh, fresh, cx);
                                 } else {
@@ -2507,15 +2517,21 @@ impl FilePane {
                 self.loading = false;
                 self.error = None;
                 self.offline_banner = banner;
-                let keep = self.cursor_entry().map(|e| e.key());
+                // Navigation can request selection after a cache hit has already rendered.
+                let pending = self.pending_select.take().filter(|_| self.selected.is_empty() && !self.cursor_shown);
+                let reveal = pending.is_some();
+                let keep = pending.or_else(|| self.cursor_entry().map(|e| e.key()));
                 let last_row = self.cursor;
                 if self.loc.is_trash() && self.error.is_none() {
                     self.trash_sig = Some(crate::trash::signature_of_entries(&entries));
                 }
                 self.listing.entries = Arc::new(entries);
-                self.after_rebuild(keep, last_row, false, false, false, cx);
+                self.after_rebuild(keep, last_row, false, reveal, reveal, cx);
                 self.compute_sizes(cx);
                 cx.emit(PaneEvent::Listed);
+                if std::mem::take(&mut self.dirty_watch) {
+                    self.reload(cx);
+                }
             }
             Err(e) => {
                 self.loading = false;
@@ -2888,17 +2904,47 @@ impl FilePane {
     /// Up to `max` selected non-directory local paths (purely from cached
     /// listing entries, zero filesystem syscalls on the UI thread).
     pub fn selected_local_files(&self, max: usize) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        for e in self.selected_entries() {
+        // A zero limit historically returns all comparable files.
+        let limit = if max == 0 { usize::MAX } else { max };
+        let local_path = |e: &Entry| {
+            if e.is_dir || is_parent_entry(e) {
+                return None;
+            }
             let path = self.entry_path(e);
-            if self.is_comparable_local_file(&path, e.is_dir) {
-                out.push(path);
-                if out.len() == max {
-                    break;
+            self.is_comparable_local_file(&path, e.is_dir).then_some(path)
+        };
+
+        // Probe a bounded prefix for small UI queries so dense selections
+        // (even with many folders sorted at the top) avoid sorting 1M rows.
+        let listing = &self.listing;
+        let selected = self.selected.len();
+        if limit <= 64 && selected >= 32 && selected >= listing.rows.len() / 16 {
+            let max_scan = listing.rows.len().min(4096.max(limit * 32));
+            let mut paths = Vec::with_capacity(limit);
+            let mut row = 0;
+            while row < max_scan && paths.len() < limit {
+                if let Some(e) = listing.entry(row)
+                    && !e.is_dir
+                    && !is_parent_entry(e)
+                {
+                    let key = e.key_ref();
+                    if self.selected.contains(key.as_ref())
+                        && listing.row_index.get(key.as_ref()) == Some(&row)
+                        && let Some(path) = local_path(e)
+                    {
+                        paths.push(path);
+                    }
                 }
+                row += 1;
+            }
+            if paths.len() == limit || row == listing.rows.len() {
+                return paths;
             }
         }
-        out
+        // Resolve entries lazily so sparse queries only touch the rows they need.
+        let mut rows: Vec<_> = self.selected.iter().filter_map(|k| listing.row_index.get(k).copied()).collect();
+        rows.sort_unstable();
+        rows.into_iter().filter_map(|row| listing.entry(row)).filter_map(local_path).take(limit).collect()
     }
 
     /// Cached `Arc<[PathBuf]>` for per-frame drag handlers — avoids O(K log K)
@@ -3085,7 +3131,7 @@ impl FilePane {
 
     fn arm_band(&mut self, pos: Point<Pixels>, ctrl: bool, shift: bool) {
         let at = self.to_content(pos);
-        let base = self.selected.iter().cloned().collect();
+        let base = if ctrl || shift { self.selected.clone() } else { HashSet::new() };
         self.band = Some(Band { start: at, cur: at, base, ctrl, shift, live: false });
     }
 
@@ -3123,7 +3169,7 @@ impl FilePane {
 
     /// Selects the rows the band touches.
     fn apply_band(&mut self, cx: &mut Context<Self>) {
-        let Some(band) = self.band.clone() else { return };
+        let Some(band) = self.band.as_ref() else { return };
         let (x0, x1) = (band.start.x.min(band.cur.x), band.start.x.max(band.cur.x));
         let (y0, y1) = (band.start.y.min(band.cur.y), band.start.y.max(band.cur.y));
         let level = self.level();
@@ -3673,7 +3719,7 @@ impl FilePane {
         if crate::cloud_vfs::is_cloud(&target) {
             if entry.is_dir {
                 self.navigate(target, window, cx);
-            } else {
+            } else if !crate::picker::try_activate(vec![target.clone()], window, cx) {
                 self.fetch_cloud(target, false, window, cx);
             }
             return;
@@ -3776,16 +3822,8 @@ impl FilePane {
             // Several: open the files with their apps, skip folders.
             let files: Vec<PathBuf> =
                 selected.iter().filter(|e| !e.is_dir).map(|e| self.entry_path(e)).collect();
-            if crate::picker::active() {
-                if files.iter().any(|f| crate::cloud_vfs::is_cloud(f)) {
-                    for f in files {
-                        self.fetch_cloud(f, false, window, cx);
-                    }
-                    return;
-                }
-                if crate::picker::try_activate(files.clone(), window, cx) {
-                    return;
-                }
+            if crate::picker::active() && crate::picker::try_activate(files.clone(), window, cx) {
+                return;
             }
             ops::open_all_reporting(files, window, cx);
         }
@@ -3839,14 +3877,8 @@ impl FilePane {
         if on {
             // Rewrite the entry order to the order currently on screen so the
             // frozen rebuild (which skips sorting) keeps every row in place.
-            let mut rank: HashMap<String, usize> = HashMap::with_capacity(self.listing.rows.len());
-            for (pos, &i) in self.listing.rows.iter().enumerate() {
-                if let Some(e) = self.listing.view.get(i) {
-                    rank.entry(e.key()).or_insert(pos);
-                }
-            }
             let mut entries = self.listing.entries.as_ref().clone();
-            entries.sort_by_key(|e| rank.get(&e.key()).copied().unwrap_or(usize::MAX));
+            apply_frozen_order(&mut entries, &self.listing.view, &self.listing.rows);
             self.listing.entries = Arc::new(entries);
         }
         self.after_rebuild(keep, fallback, false, false, false, cx);
@@ -4009,30 +4041,52 @@ impl FilePane {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        self.selected = self
-            .listing
-            .rows
-            .iter()
-            .filter_map(|&i| self.listing.view.get(i))
-            .filter(|e| !is_parent_entry(e))
-            .map(|e| e.key())
-            .collect();
-        self.refresh_sel_stats();
+        let mut next = HashSet::with_capacity(self.listing.rows.len());
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut first: Option<(String, bool, u64)> = None;
+        for &i in &self.listing.rows {
+            if let Some(e) = self.listing.view.get(i)
+                && !is_parent_entry(e)
+            {
+                if next.insert(e.key()) {
+                    count += 1;
+                    if !e.is_dir {
+                        bytes = bytes.saturating_add(e.size);
+                    }
+                    if count == 1 {
+                        first = Some((e.name.clone(), e.is_dir, e.size));
+                    } else {
+                        first = None;
+                    }
+                }
+            }
+        }
+        self.selected = next;
+        self.sel_rev = self.sel_rev.wrapping_add(1);
+        self.sel_stats = (count, bytes, first);
+        self.sel_paths_cache = None;
+        if count >= 2 {
+            self.last_dropped_selection = None;
+        }
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
 
     fn on_invert_selection(&mut self, _: &InvertSelection, _: &mut Window, cx: &mut Context<Self>) {
         let prev = std::mem::take(&mut self.selected);
-        self.selected = self
-            .listing
-            .rows
-            .iter()
-            .filter_map(|&i| self.listing.view.get(i))
-            .filter(|e| !is_parent_entry(e))
-            .map(|e| e.key())
-            .filter(|k| !prev.contains(k))
-            .collect();
+        let mut next = HashSet::with_capacity(self.listing.rows.len().saturating_sub(prev.len()));
+        for &i in &self.listing.rows {
+            if let Some(e) = self.listing.view.get(i)
+                && !is_parent_entry(e)
+            {
+                let k = e.key();
+                if !prev.contains(&k) {
+                    next.insert(k);
+                }
+            }
+        }
+        self.selected = next;
         self.refresh_sel_stats();
         cx.emit(PaneEvent::Changed);
         cx.notify();
@@ -4390,10 +4444,7 @@ impl FilePane {
                 }
                 job.done_files.fetch_add(1, Relaxed);
             }
-            match last_err {
-                Some(e) if ok_job.load(Relaxed) == 0 => Err(e),
-                _ => Ok(()),
-            }
+            last_err.map_or(Ok(()), Err)
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
@@ -4406,7 +4457,8 @@ impl FilePane {
                 if ok > 0 {
                     pane.reload(cx);
                     window.push_notification(trf("Повёрнуто изображений: {}", &[&ok]), cx);
-                } else if let Some(e) = err {
+                }
+                if let Some(e) = err {
                     window.push_notification(crate::i18n::say(&e), cx);
                 }
             });
@@ -7659,11 +7711,10 @@ struct Gesture {
     cancelled: bool,
 }
 
-#[derive(Clone)]
 struct Band {
     start: Point<Pixels>,
     cur: Point<Pixels>,
-    /// Selection before the press: additive with Shift, XOR-flipped with Ctrl.
+    /// Selection at press for Shift and Ctrl. Plain drags ignore the prior selection.
     base: HashSet<String>,
     /// Ctrl held at the press: items in the band toggle membership in `base`.
     ctrl: bool,

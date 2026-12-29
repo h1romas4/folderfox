@@ -236,7 +236,16 @@ where
 /// The entry path as UTF-8, or an error when the entry cannot be copied
 /// faithfully by a rewrite (non-UTF-8 name, GNU sparse data).
 fn open_regular_nofollow(path: &Path, lmeta: &std::fs::Metadata) -> io::Result<(std::fs::File, std::fs::Metadata)> {
-    let f = std::fs::File::open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW avoids following a swapped symlink; O_NONBLOCK avoids
+        // hanging if a regular file was replaced with a FIFO before open().
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
     let fmeta = f.metadata()?;
     if !fmeta.is_file() {
         return Err(io::Error::other("not a regular file"));

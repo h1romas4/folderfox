@@ -21,13 +21,13 @@ fn load(path: &Path) -> Result<Document, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     catch_unwind(AssertUnwindSafe(|| -> Result<Document, String> {
+        let bytes = crate::regular::read(path, MAX_BYTES).map_err(|e| e.to_string())?;
         if ext == "fig" {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
             figcraft_format::fig::import(&bytes, &name)
                 .map(|(d, _)| d)
                 .map_err(|e| format!("Не удалось открыть .fig: {e}"))
         } else {
-            figcraft_format::load_file(path)
+            figcraft_format::load_bytes(&bytes)
                 .map(|(d, _)| d)
                 .map_err(|e| format!("Не удалось открыть файл: {e}"))
         }

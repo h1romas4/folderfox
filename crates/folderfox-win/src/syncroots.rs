@@ -70,14 +70,6 @@ pub fn cloud_sync_state(win32_attrs: u32) -> CloudSyncState {
     cloud_sync_state_in_root(win32_attrs, 0, false)
 }
 
-/// Inspects [`CloudSyncState`] via `symlink_metadata` (never triggers recall).
-pub fn cloud_sync_state_path(path: &Path) -> CloudSyncState {
-    use std::os::windows::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path)
-        .map(|m| cloud_sync_state(m.file_attributes()))
-        .unwrap_or(CloudSyncState::Local)
-}
-
 /// True when reading file contents would trigger an unwanted cloud download
 /// (OneDrive / Proton Drive / iCloud / Dropbox online-only placeholder).
 pub fn is_cloud_placeholder(win32_attrs: u32) -> bool {
@@ -223,7 +215,7 @@ pub fn set_pin_state(path: &Path, state: PinState, recurse: bool) -> std::io::Re
         )
     };
     if hr < 0 {
-        return Err(std::io::Error::from_raw_os_error(hr));
+        return Err(std::io::Error::from_raw_os_error((hr & 0xFFFF) as i32));
     }
     Ok(())
 }
@@ -386,7 +378,7 @@ fn reg_open(parent: HKEY, sub: &str) -> Option<HKEY> {
 fn reg_enum_subkeys(key: HKEY) -> Vec<String> {
     let mut out = Vec::new();
     let mut idx = 0u32;
-    let mut buf = [0u16; 512];
+    let mut buf = vec![0u16; 512];
     loop {
         let mut len = buf.len() as u32;
         let r = unsafe {
@@ -401,6 +393,14 @@ fn reg_enum_subkeys(key: HKEY) -> Vec<String> {
                 None,
             )
         };
+        if r == windows::Win32::Foundation::ERROR_MORE_DATA {
+            if buf.len() >= 16 * 1024 {
+                idx += 1;
+                continue;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
         if r.is_err() {
             break;
         }
@@ -413,7 +413,7 @@ fn reg_enum_subkeys(key: HKEY) -> Vec<String> {
 fn reg_enum_string_values(key: HKEY) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut idx = 0u32;
-    let mut name_buf = [0u16; 256];
+    let mut name_buf = vec![0u16; 256];
     let mut data_buf = vec![0u8; 2048];
     loop {
         let mut name_len = name_buf.len() as u32;
@@ -431,6 +431,18 @@ fn reg_enum_string_values(key: HKEY) -> Vec<(String, String)> {
                 Some(&mut data_len),
             )
         };
+        if r == windows::Win32::Foundation::ERROR_MORE_DATA {
+            if (name_len as usize).saturating_add(1) >= name_buf.len() && name_buf.len() < 16 * 1024 {
+                name_buf.resize(name_buf.len() * 2, 0);
+                continue;
+            }
+            if data_len as usize > data_buf.len() && data_len as usize <= 256 * 1024 {
+                data_buf.resize(data_len as usize, 0);
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
         if r.is_err() {
             break;
         }

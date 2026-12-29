@@ -119,11 +119,23 @@ impl RadialConvertView {
         let _ = pane.update(cx, |p, cx| p.convert_files(files, offer, window, cx));
     }
 
+    fn supports_advanced(&self, offer: &Offer) -> bool {
+        matches!(offer.engine, convert::Engine::Ffmpeg(_))
+            || self.files.iter().all(|p| crate::convert_craft::is_photo(&convert::ext_of(p)))
+    }
+
     fn open_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let files = self.files.clone();
         let pane = self.pane.clone();
         window.close_dialog(cx);
-        window.defer(cx, move |w, cx| crate::convert_ui::open(files, pane, w, cx));
+        let photo = matches!(self.offers[self.active].engine, convert::Engine::Craft);
+        window.defer(cx, move |w, cx| {
+            if photo {
+                crate::convert_photo_ui::open(files, pane, w, cx);
+            } else {
+                crate::convert_ui::open(files, pane, w, cx);
+            }
+        });
     }
 
     fn preview_output_name(&self, offer: &Offer) -> String {
@@ -340,13 +352,13 @@ impl Render for RadialConvertView {
                                 .label(tr("Конвертировать"))
                                 .on_click(cx.listener(|this, _, w, cx| this.run_active(w, cx))),
                         )
-                        .child(
+                        .when(self.supports_advanced(offer), |row| row.child(
                             Button::new("radial-adv")
                                 .ghost()
                                 .small()
                                 .label(tr("Параметры…"))
                                 .on_click(cx.listener(|this, _, w, cx| this.open_advanced(w, cx))),
-                        ),
+                        )),
                 );
             body = body.child(details);
         }

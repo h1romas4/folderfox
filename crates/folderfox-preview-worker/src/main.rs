@@ -10,15 +10,24 @@
 
 mod audio;
 mod av1;
+#[path = "../../../src/viewers/av1_pipe.rs"]
+mod av1_pipe;
 mod code;
 mod docrender;
 mod figma;
 mod model3d;
+// These pure readers use the same pinned dependencies in the two workspaces.
+#[path = "../../../src/viewers/numfmt.rs"]
+mod numfmt;
+#[path = "../../../src/viewers/regular.rs"]
+mod regular;
 mod pdf;
 mod pe;
 mod photo;
 mod psd;
 mod sheet;
+#[path = "../../../src/viewers/spreadsheet.rs"]
+mod spreadsheet;
 mod step;
 mod svg;
 

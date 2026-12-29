@@ -6,7 +6,6 @@
 //! - File security owner/DACL summary
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows::Win32::Security::{LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSID, SID_NAME_USE};
@@ -16,12 +15,6 @@ use windows::Win32::Security::WinTrust::{
     WinVerifyTrust,
 };
 use windows::Win32::Foundation::{HWND, LocalFree};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Shell::Common::IObjectArray;
-use windows::Win32::UI::Shell::{
-    DestinationList, ICustomDestinationList, IShellItem,
-    SHCreateItemFromParsingName,
-};
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::wide::{from_wide, long_path, wide};
@@ -59,33 +52,6 @@ pub fn detect_editors() -> Vec<DetectedEditor> {
             out.push(DetectedEditor { name: name.into(), program: p });
         }
     }
-    out
-}
-
-/// Lists items in the user's `SendTo` folder (`%APPDATA%\Microsoft\Windows\SendTo`).
-pub fn list_sendto() -> Vec<(String, PathBuf)> {
-    let Some(app) = std::env::var_os("APPDATA") else {
-        return Vec::new();
-    };
-    let dir = PathBuf::from(app).join(r"Microsoft\Windows\SendTo");
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini")) {
-            continue;
-        }
-        let label = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !label.is_empty() {
-            out.push((label, p));
-        }
-    }
-    out.sort_by_key(|a| a.0.to_lowercase());
     out
 }
 
@@ -164,35 +130,6 @@ pub fn file_owner(path: &Path) -> Option<String> {
     let n = from_wide(&name);
     let d = from_wide(&domain);
     if d.is_empty() { Some(n) } else { Some(format!(r"{d}\{n}")) }
-}
-
-/// Updates Windows Taskbar Jump List with pinned folders (runs on shared STA).
-pub fn update_jumplist(pinned: Vec<PathBuf>) {
-    crate::sta::post(move |_| unsafe {
-        let Ok(list): windows::core::Result<ICustomDestinationList> =
-            CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)
-        else {
-            return;
-        };
-        let mut slots = 0u32;
-        let Ok(_removed): windows::core::Result<IObjectArray> = list.BeginList(&mut slots) else {
-            return;
-        };
-        let mut items: Vec<IShellItem> = Vec::new();
-        for p in pinned.into_iter().take(slots as usize) {
-            let w = wide(&p);
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) {
-                items.push(item);
-            }
-        }
-        // Commit empty/basic list cleanly even if no collection helper is added.
-        let _ = list.CommitList();
-    });
-}
-
-/// Synchronous wrapper for calling `detect_editors` or `list_sendto` cleanly.
-pub fn sta_ping() -> bool {
-    crate::sta::call(Duration::from_secs(1), Duration::from_secs(1), |_| true).unwrap_or(false)
 }
 
 /// "Animation effects" switched off in the Windows settings.

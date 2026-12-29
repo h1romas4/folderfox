@@ -288,22 +288,22 @@ fn pick_free_port() -> Result<u16, String> {
 /// Random per-launch API key so other local programs cannot drive the server.
 fn random_api_key() -> String {
     let mut bytes = [0u8; 32];
-    let mut got = false;
     #[cfg(unix)]
-    {
+    let got = {
         use std::io::Read as _;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            got = f.read_exact(&mut bytes).is_ok();
-        }
-    }
+        std::fs::File::open("/dev/urandom")
+            .is_ok_and(|mut f| f.read_exact(&mut bytes).is_ok())
+    };
     #[cfg(windows)]
-    {
+    let got = {
         #[link(name = "advapi32")]
         unsafe extern "system" {
             fn SystemFunction036(out: *mut u8, len: u32) -> u8;
         }
-        got = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } != 0;
-    }
+        unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let got = false;
     if !got {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let mut h = Sha256::new();

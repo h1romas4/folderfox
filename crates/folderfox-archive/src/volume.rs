@@ -179,7 +179,8 @@ mod tests {
         let p1 = dir.join("test.bin.001");
         let p2 = dir.join("test.bin.002");
         std::fs::write(&p1, b"hello ").unwrap();
-        std::fs::write(&p2, b"world!").unwrap();
+        std::fs::write(&p2, b"").unwrap();
+        std::fs::write(dir.join("test.bin.003"), b"world!").unwrap();
 
         let mut r = open_source(&p1).unwrap();
         let mut s = String::new();

@@ -85,8 +85,8 @@ impl Props {
         let hash_cancel = Arc::new(AtomicBool::new(false));
         let hash_compare = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Сравнить с хешем…")));
         {
-            let (paths, facts, stats, cancel) = (paths.clone(), facts.clone(), stats.clone(), cancel.clone());
-            std::thread::Builder::new()
+            let (paths, facts, stats_bg, cancel) = (paths.clone(), facts.clone(), stats.clone(), cancel.clone());
+            if std::thread::Builder::new()
                 .name("folderfox-props".into())
                 .spawn(move || {
                     let f = read_facts(&paths);
@@ -96,11 +96,14 @@ impl Props {
                         if cancel.load(Ordering::Relaxed) {
                             return;
                         }
-                        let _ = walk_into(dir, &stats, &cancel);
+                        let _ = walk_into(dir, &stats_bg, &cancel);
                     }
-                    stats.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+                    stats_bg.lock().unwrap_or_else(|e| e.into_inner()).done = true;
                 })
-                .ok();
+                .is_err()
+            {
+                stats.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+            }
         }
         // Redraw while the folders are being counted.
         let poll = cx.spawn(async move |this, cx| {
@@ -146,14 +149,19 @@ impl Props {
         let cancel = self.hash_cancel.clone();
         let progress = self.hash_progress.clone();
         let running = self.hash_running.clone();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("folderfox-hash".into())
             .spawn(move || {
                 let res = crate::hash::compute_file_hashes(&path, &cancel, &progress);
                 *hashes.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                 running.store(false, Ordering::SeqCst);
             })
-            .ok();
+        {
+            self.hash_running.store(false, Ordering::SeqCst);
+            *self.hashes.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(e.to_string()));
+            cx.notify();
+            return;
+        }
         self._hash_poll = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(150)).await;

@@ -31,6 +31,8 @@ static SESSION_SECRETS: std::sync::Mutex<Option<HashMap<String, String>>> = std:
 fn session_secret_set(id: &str, secret: &str) {
     let mut g = SESSION_SECRETS.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new).insert(id.to_string(), secret.to_string());
+    drop(g);
+    invalidate_light_cache();
 }
 
 fn session_secret_get(id: &str) -> Option<String> {
@@ -43,6 +45,8 @@ fn session_secret_clear(id: &str) {
     if let Some(m) = g.as_mut() {
         m.remove(id);
     }
+    drop(g);
+    invalidate_light_cache();
 }
 
 /// Protects one secret with the platform keychain. `Err` means it must not be
@@ -73,7 +77,16 @@ struct LightCache {
     checked_at: std::time::Instant,
 }
 
+struct UnlockedCache {
+    path: Option<PathBuf>,
+    profiles: CloudProfiles,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    rev: u64,
+    secret_gens: HashMap<String, u64>,
+}
+
 static LIGHT_PROFILES_CACHE: std::sync::Mutex<Option<LightCache>> = std::sync::Mutex::new(None);
+static UNLOCKED_PROFILES_CACHE: std::sync::Mutex<Option<UnlockedCache>> = std::sync::Mutex::new(None);
 static LIGHT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LIGHT_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -94,6 +107,8 @@ pub fn invalidate_light_cache() {
     let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     LIGHT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     *g = None;
+    drop(g);
+    *UNLOCKED_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn commit_light_refresh(expected_gen: u64, profiles: CloudProfiles, stamp: Option<(Option<SystemTime>, u64)>) -> bool {
@@ -128,8 +143,9 @@ pub fn load_profiles_light() -> CloudProfiles {
                 if let Some(f) = profiles_file() {
                     let cur_stamp = file_stamp(&f);
                     if cur_stamp != prev_stamp {
-                        let reloaded = load_profiles_read_only(&f);
-                        commit_light_refresh(cache_gen, reloaded, cur_stamp);
+                        if let Some(reloaded) = load_profiles_read_only_opt(&f) {
+                            commit_light_refresh(cache_gen, reloaded, cur_stamp);
+                        }
                     }
                 }
             });
@@ -172,11 +188,13 @@ fn set_locked(id: &str, locked: bool) {
 /// only populated when the system keychain rejected a save (and cleared once a
 /// later save succeeds or the account is removed), so they always win over a
 /// stale or locked keychain entry for the rest of this session.
-fn apply_session_secrets(profiles: &mut CloudProfiles) {
+fn apply_session_secrets(profiles: &mut CloudProfiles, expected_gen: Option<u64>) {
     for p in &mut profiles.profiles {
         if let Some(s) = session_secret_get(&p.id) {
             p.secret = s;
-            set_locked(&p.id, false);
+            if expected_gen.is_none_or(|g| LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == g) {
+                set_locked(&p.id, false);
+            }
         }
     }
 }
@@ -184,18 +202,61 @@ fn apply_session_secrets(profiles: &mut CloudProfiles) {
 /// Loads both decrypted profiles and the exact raw on-disk snapshot (plus
 /// in-process secret generations) for optimistic conflict detection in `CloudModal`.
 fn load_profiles_snapshot() -> (CloudProfiles, CloudProfiles, std::collections::HashMap<String, u64>) {
+    let cache_gen = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     let raw = profiles_file().map(|f| load_profiles_read_only(&f)).unwrap_or_default();
     let gens = snapshot_secret_gens();
-    let full = unlock_profiles(raw.clone());
+    let full = unlock_profiles(raw.clone(), Some(cache_gen));
     (full, raw, gens)
 }
 
 pub fn load_profiles() -> CloudProfiles {
-    let raw = profiles_file().map(|f| load_profiles_read_only(&f)).unwrap_or_default();
-    unlock_profiles(raw)
+    let file = profiles_file();
+    let stamp = file.as_deref().and_then(file_stamp);
+    let cache_gen = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let secret_gens = snapshot_secret_gens();
+    {
+        let g = UNLOCKED_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_ref()
+            && c.path == file
+            && c.stamp == stamp
+            && c.rev == cache_gen
+            && c.secret_gens == secret_gens
+        {
+            return c.profiles.clone();
+        }
+    }
+    let raw = match file.as_deref() {
+        Some(f) => match load_profiles_read_only_opt(f) {
+            Some(p) => p,
+            None => {
+                // Keep the last valid snapshot on transient read failure instead of caching empty.
+                return UNLOCKED_PROFILES_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|c| c.profiles.clone())
+                    .unwrap_or_default();
+            }
+        },
+        None => CloudProfiles::default(),
+    };
+    let unlocked = unlock_profiles(raw, Some(cache_gen));
+    let mut g = UNLOCKED_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    // Do not publish a stale snapshot if a mutation invalidated the cache while unlocking.
+    if LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == cache_gen {
+        *g = Some(UnlockedCache {
+            path: file,
+            profiles: unlocked.clone(),
+            stamp,
+            rev: cache_gen,
+            secret_gens,
+        });
+    }
+    unlocked
 }
 
-fn unlock_profiles(mut profiles: CloudProfiles) -> CloudProfiles {
+fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> CloudProfiles {
+    let gen_matches = || expected_gen.is_none_or(|g| LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == g);
     // A secret that cannot be unlocked stays empty: the stored blob or
     // reference must never be sent to a server as a password.
     #[cfg(windows)]
@@ -203,11 +264,16 @@ fn unlock_profiles(mut profiles: CloudProfiles) -> CloudProfiles {
         match folderfox_win::vault::unprotect_secret(&p.secret) {
             Ok(plain) => {
                 p.secret = plain;
-                set_locked(&p.id, false);
+                if gen_matches() {
+                    set_locked(&p.id, false);
+                }
             }
-            Err(_) => {
+            Err(e) => {
+                crate::debug_log!("cloud secret unlock failed for {}: {e}", p.id);
                 p.secret.clear();
-                set_locked(&p.id, true);
+                if gen_matches() {
+                    set_locked(&p.id, true);
+                }
             }
         }
     }
@@ -216,15 +282,20 @@ fn unlock_profiles(mut profiles: CloudProfiles) -> CloudProfiles {
         match crate::linux_vault::unprotect_secret(&p.id, &p.secret) {
             Ok(plain) => {
                 p.secret = plain;
-                set_locked(&p.id, false);
+                if gen_matches() {
+                    set_locked(&p.id, false);
+                }
             }
-            Err(_) => {
+            Err(e) => {
+                crate::debug_log!("cloud secret unlock failed for {}: {e}", p.id);
                 p.secret.clear();
-                set_locked(&p.id, true);
+                if gen_matches() {
+                    set_locked(&p.id, true);
+                }
             }
         }
     }
-    apply_session_secrets(&mut profiles);
+    apply_session_secrets(&mut profiles, expected_gen);
     profiles
 }
 
@@ -416,14 +487,18 @@ fn load_profiles_strict(file: &std::path::Path) -> Result<CloudProfiles, String>
 /// Read-only loader for UI/cache callers: never renames or quarantines a
 /// corrupt `clouds.json`, so [`load_profiles_strict`] still fails closed on
 /// subsequent writes instead of mistaking a quarantined file for an empty list.
-fn load_profiles_read_only(file: &std::path::Path) -> CloudProfiles {
+fn load_profiles_read_only_opt(file: &std::path::Path) -> Option<CloudProfiles> {
     match load_profiles_strict(file) {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(e) => {
             crate::debug_log!("clouds.json read failed (left untouched on disk): {e}");
-            CloudProfiles::default()
+            None
         }
     }
+}
+
+fn load_profiles_read_only(file: &std::path::Path) -> CloudProfiles {
+    load_profiles_read_only_opt(file).unwrap_or_default()
 }
 
 fn ensure_unique_id(profiles: &CloudProfiles, desired: &str) -> String {
@@ -620,6 +695,7 @@ fn remove_profile_blocking(id: &str) -> Result<(), String> {
         evict_profile_credentials(&old);
         #[cfg(target_os = "linux")]
         crate::linux_vault::clear_secret(id);
+        set_locked(id, false);
         session_secret_clear(id);
     }
     Ok(())
@@ -1578,7 +1654,7 @@ mod secret_tests {
                 jumps: Vec::new(),
             }],
         };
-        apply_session_secrets(&mut profiles);
+        apply_session_secrets(&mut profiles, None);
         assert_eq!(profiles.find(id).unwrap().secret, "new-pw");
         assert!(!is_locked(id));
         session_secret_clear(id);
@@ -1631,7 +1707,7 @@ mod secret_tests {
         };
         set_locked(id, true);
         set_locked(sibling, true);
-        apply_session_secrets(&mut reloaded);
+        apply_session_secrets(&mut reloaded, None);
         assert_eq!(reloaded.find(id).unwrap().secret, "pw-a");
         assert_eq!(reloaded.find(sibling).unwrap().secret, "pw-b");
         assert!(!is_locked(id));

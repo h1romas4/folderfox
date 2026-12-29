@@ -166,7 +166,7 @@ fn fzf(query: String, root: std::path::PathBuf, reply: futures::channel::oneshot
     std::thread::Builder::new()
         .name("folderfox-fzf".into())
         .spawn(move || {
-            let mut cmd = Command::new("fzf");
+            let mut cmd = Command::new(crate::util::find_executable("fzf").unwrap_or_else(|| "fzf".into()));
             cmd.arg(format!("--filter={query}")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
             #[cfg(windows)]
             {
@@ -311,7 +311,6 @@ mod imp {
     use super::{MAX_RESULTS, SearchResult, parse_list2};
     use futures::channel::oneshot::Sender;
     use std::cell::{Cell, RefCell};
-    use std::sync::OnceLock;
     use std::sync::mpsc;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -337,7 +336,7 @@ mod imp {
     const SORT_NAME: u32 = 1;
     const TIMEOUT_TIMER: usize = 1;
 
-    static HOST: OnceLock<isize> = OnceLock::new();
+    static HOST: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
     static QUEUE: std::sync::Mutex<std::collections::VecDeque<Job>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
     thread_local! {
@@ -353,7 +352,20 @@ mod imp {
     }
 
     pub fn search(query: String, reply: Sender<SearchResult>) {
-        let host = *HOST.get_or_init(start_thread);
+        let host = {
+            let mut g = HOST.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = *g
+                && h != 0
+            {
+                h
+            } else {
+                let started = start_thread();
+                if started != 0 {
+                    *g = Some(started);
+                }
+                started
+            }
+        };
         if host == 0 {
             let _ = reply.send(Err(tr("не удалось запустить поток поиска").into()));
             return;

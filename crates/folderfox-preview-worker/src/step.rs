@@ -1,6 +1,5 @@
 //! Truck STEP tessellation inside `folderfox-preview-worker`.
 
-use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -8,7 +7,7 @@ use truck_meshalgo::prelude::*;
 use truck_stepio::r#in::{Table, ruststep};
 
 const MAX_MESH_BYTES: u64 = 60 << 20;
-const MAX_TRIS: usize = 3_000_000;
+const MAX_TRIS: usize = (folderfox_preview_protocol::MAX_PAYLOAD_BYTES as usize - 64) / 36;
 
 thread_local! {
     static QUIET_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -85,13 +84,7 @@ fn mesh_from(src: &str) -> Result<Vec<[[f32; 3]; 3]>, String> {
 /// Tessellates a STEP file and packs the resulting triangles into raw little-endian `f32` bytes
 /// (9 floats = 36 bytes per triangle).
 pub fn tessellate_packed(path: &Path) -> Result<(usize, Vec<u8>), String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len > MAX_MESH_BYTES {
-        return Err("файл слишком большой".into());
-    }
-    let mut buf = Vec::new();
-    f.take(MAX_MESH_BYTES).read_to_end(&mut buf).map_err(|e| format!("Ошибка чтения: {e}"))?;
+    let buf = crate::regular::read(path, MAX_MESH_BYTES).map_err(|e| format!("Ошибка чтения: {e}"))?;
     let src = String::from_utf8_lossy(&buf);
     if !src.trim_start().starts_with("ISO-10303-21") {
         return Err("это не STEP-файл".into());

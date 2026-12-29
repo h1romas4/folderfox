@@ -175,13 +175,17 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes MD5, SHA-256, SHA-384, SHA-512 and CRC32 for `path` in one streaming pass.
-pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU64) -> Result<FileHashes, String> {
+fn open_local(path: &Path) -> Result<std::fs::File, String> {
     #[cfg(windows)]
     if folderfox_win::syncroots::is_placeholder_path(path) {
         return Err(crate::i18n::tr("Файл хранится только в облаке: сначала загрузите его на диск").to_string());
     }
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    std::fs::File::open(path).map_err(|e| e.to_string())
+}
+
+/// Computes MD5, SHA-256, SHA-384, SHA-512 and CRC32 for `path` in one streaming pass.
+pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU64) -> Result<FileHashes, String> {
+    let mut f = open_local(path)?;
     let mut md5 = md5::Md5::new();
     let mut sha = Sha256::new();
     let mut sha384 = Sha384::new();
@@ -220,7 +224,7 @@ pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU6
 
 /// Streaming full-file SHA-256 digest (for exact duplicate comparison).
 pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<[u8; 32], String> {
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut f = open_local(path)?;
     let mut sha = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -238,7 +242,7 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<[u8; 32], String>
 
 /// Fast partial fingerprint: length + first 4 KiB + last 4 KiB hashed with SHA-256.
 pub fn head_tail_hash(path: &Path, len: u64) -> Result<[u8; 32], String> {
-    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut f = open_local(path)?;
     let mut sha = Sha256::new();
     sha.update(&len.to_le_bytes());
     let mut buf = [0u8; 4096];

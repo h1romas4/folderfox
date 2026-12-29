@@ -77,7 +77,20 @@ where
         // With a wrong password the data decrypts to noise, which shows as a
         // broken stream or checksum.
         (_, Some(_)) if encrypted && garbled => Err(ArchiveError::PasswordRequired),
-        (Err(_), None) if encrypted => Err(ArchiveError::PasswordRequired),
+        (Err(e), None) if encrypted => {
+            let mapped = map_err(e);
+            match mapped {
+                ArchiveError::PasswordRequired | ArchiveError::Io(_) => Err(mapped),
+                other => {
+                    let msg = other.to_string().to_ascii_lowercase();
+                    if msg.contains("password") || msg.contains("crc") || msg.contains("checksum") || msg.contains("decrypt") || msg.contains("corrupt") {
+                        Err(ArchiveError::PasswordRequired)
+                    } else {
+                        Err(other)
+                    }
+                }
+            }
+        }
         (_, Some(e)) => Err(e),
         (Err(e), None) => Err(map_err(e)),
     }

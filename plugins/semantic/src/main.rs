@@ -52,6 +52,48 @@ struct State {
     seen: Arc<AtomicU64>,
 }
 
+const INDEX_JOB_PREFIX: &str = "sem-idx-";
+
+impl State {
+    fn new(cfg: Config, seen: Arc<AtomicU64>) -> Self {
+        let store = VectorStore::load(&cfg.index_path());
+        Self {
+            cfg: RwLock::new(cfg),
+            store: RwLock::new(store),
+            runtime: Mutex::new(EmbedRuntime::new()),
+            jobs: Mutex::new(HashMap::new()),
+            index_lock: Mutex::new(()),
+            last_activity: Mutex::new(Instant::now()),
+            search_pending: Mutex::new(None),
+            search_wake: Condvar::new(),
+            search_busy: AtomicBool::new(false),
+            seen,
+        }
+    }
+
+    fn clear_index(&self) -> String {
+        let cfg = read_or_recover(&self.cfg).clone();
+        let busy = cfg.t(
+            "Finish or cancel indexing before clearing the index.",
+            "Завершите или отмените индексацию перед очисткой индекса.",
+        );
+        // Never block the IPC thread behind a paused job: it must handle
+        // Resume/Cancel. Jobs are registered before their workers start.
+        let _guard = match self.index_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return busy.into(),
+        };
+        if lock_or_recover(&self.jobs).keys().any(|id| id.starts_with(INDEX_JOB_PREFIX)) {
+            return busy.into();
+        }
+        match write_or_recover(&self.store).clear_disk(&cfg.index_path()) {
+            Ok(()) => cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
+            Err(e) => format!("{}: {e}", cfg.t("Could not clear semantic index", "Не удалось очистить индекс умного поиска")),
+        }
+    }
+}
+
 fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -80,19 +122,7 @@ fn main() {
         match msg {
             ToPlugin::Hello { lang, data, ffmpeg, settings, .. } => {
                 let cfg = Config::from_hello(lang, data, ffmpeg, &settings);
-                let store = VectorStore::load(&cfg.index_path());
-                let st = Arc::new(State {
-                    cfg: RwLock::new(cfg),
-                    store: RwLock::new(store),
-                    runtime: Mutex::new(EmbedRuntime::new()),
-                    jobs: Mutex::new(HashMap::new()),
-                    index_lock: Mutex::new(()),
-                    last_activity: Mutex::new(Instant::now()),
-                    search_pending: Mutex::new(None),
-                    search_wake: Condvar::new(),
-                    search_busy: AtomicBool::new(false),
-                    seen: seen.clone(),
-                });
+                let st = Arc::new(State::new(cfg, seen.clone()));
                 let idle_st = Arc::downgrade(&st);
                 std::thread::spawn(move || {
                     while let Some(st) = idle_st.upgrade() {
@@ -155,13 +185,7 @@ fn main() {
                         }
                     }
                     "clear-index" => {
-                        let cfg = read_or_recover(&st.cfg).clone();
-                        let index_path = cfg.index_path();
-                        let mut store = write_or_recover(&st.store);
-                        let _ = store.clear_disk(&index_path);
-                        send(&FromPlugin::Say {
-                            text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
-                        });
+                        send(&FromPlugin::Say { text: st.clear_index() });
                     }
                     _ => {}
                 }
@@ -297,7 +321,7 @@ fn spawn_download(st: Arc<State>) {
 }
 
 fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
-    let job_id = format!("sem-idx-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
+    let job_id = format!("{INDEX_JOB_PREFIX}{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
     let ctl = Arc::new(JobControl::default());
     lock_or_recover(&st.jobs).insert(job_id.clone(), ctl.clone());
     touch(&st);
@@ -428,45 +452,26 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                 }
                 continue;
             };
-            let mut embedded_chunks = Vec::new();
-            for item in extracted.items {
-                if let Err(e) = ctl.wait_if_paused() {
-                    finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
-                    return;
+            let file = IndexedFile {
+                path: path.clone(),
+                size: *size,
+                mtime_secs: *mtime,
+                kind: extracted.kind.to_string(),
+            };
+            save_res = index_file(&st.store, &index_path, file, extracted.items, |item| {
+                ctl.wait_if_paused()?;
+                let mut rt = lock_or_recover(&st.runtime);
+                match item {
+                    ExtractedItem::Text { title, text, .. } => rt.embed_document(&cfg, title, text),
+                    ExtractedItem::Image { jpeg, fallback_text, .. } => rt
+                        .embed_image(&cfg, jpeg)
+                        .or_else(|_| rt.embed_document(&cfg, name, fallback_text)),
                 }
-                let vec_res = {
-                    let mut rt = lock_or_recover(&st.runtime);
-                    match &item {
-                        ExtractedItem::Text { title, text, .. } => rt.embed_document(&cfg, title, text),
-                        ExtractedItem::Image { jpeg, fallback_text, .. } => rt
-                            .embed_image(&cfg, jpeg)
-                            .or_else(|_| rt.embed_document(&cfg, name, fallback_text)),
-                    }
-                };
-                if let Ok(vec) = vec_res {
-                    let (snippet, location) = match item {
-                        ExtractedItem::Text { snippet, location, .. } => (snippet, location),
-                        ExtractedItem::Image { snippet, location, .. } => (snippet, location),
-                    };
-                    embedded_chunks.push((snippet, location, vec));
-                }
+            });
+            if save_res.is_err() {
+                break;
             }
-            if !embedded_chunks.is_empty() {
-                if let Err(e) = write_or_recover(&st.store).upsert_file_wal(
-                    &index_path,
-                    IndexedFile {
-                        path: path.clone(),
-                        size: *size,
-                        mtime_secs: *mtime,
-                        kind: extracted.kind.to_string(),
-                    },
-                    embedded_chunks,
-                ) {
-                    save_res = Err(e);
-                    break;
-                }
-                indexed += 1;
-            }
+            indexed += 1;
         }
 
         if let Ok(()) = &save_res {
@@ -481,6 +486,27 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
         }
         finish_job(&st, &job_id, &title, &dest, &ctl, save_res);
     });
+}
+
+/// Publish a file's new fingerprint only with a complete set of embeddings.
+/// An error leaves any previous version searchable and the new one retryable.
+fn index_file(
+    store: &RwLock<VectorStore>,
+    index_path: &Path,
+    file: IndexedFile,
+    items: Vec<ExtractedItem>,
+    mut embed: impl FnMut(&ExtractedItem) -> Result<Vec<f32>, String>,
+) -> Result<(), String> {
+    let mut chunks = Vec::with_capacity(items.len());
+    for item in items {
+        let vector = embed(&item).map_err(|e| format!("{}: {e}", file.path.display()))?;
+        let (snippet, location) = match item {
+            ExtractedItem::Text { snippet, location, .. } | ExtractedItem::Image { snippet, location, .. } => (snippet, location),
+        };
+        chunks.push((snippet, location, vector));
+    }
+    write_or_recover(store).upsert_file_wal(index_path, file, chunks)?;
+    Ok(())
 }
 
 fn report_job(id: &str, title: &str, dest: &Path, phase: Phase, done: u64, total: u64, note: &str, error: &str) {
@@ -541,4 +567,58 @@ fn all_configured_folders(cfg: &Config) -> Vec<PathBuf> {
         }
     }
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_refuses_running_and_queued_indexing_and_reports_disk_errors() {
+        let data = std::env::temp_dir().join(format!("ff-sem-clear-{}", std::process::id()));
+        fs::create_dir_all(&data).unwrap();
+        let cfg = Config::from_hello("en".into(), data.clone(), None, &Default::default());
+        let index = cfg.index_path();
+        let st = State::new(cfg, Arc::default());
+        fs::write(&index, b"saved").unwrap();
+        {
+            let _running = lock_or_recover(&st.index_lock);
+            assert!(st.clear_index().contains("cancel indexing"));
+        }
+        lock_or_recover(&st.jobs).insert(format!("{INDEX_JOB_PREFIX}1"), Arc::default());
+        assert!(st.clear_index().contains("cancel indexing"));
+        assert_eq!(fs::read(&index).unwrap(), b"saved");
+        lock_or_recover(&st.jobs).clear();
+        assert_eq!(st.clear_index(), "Semantic index cleared.");
+        assert!(!index.exists());
+        fs::create_dir(&index).unwrap();
+        assert!(st.clear_index().starts_with("Could not clear"));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn failed_embeddings_never_publish_a_partial_file() {
+        let dir = std::env::temp_dir().join(format!("ff-sem-embed-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.bin");
+        let store = RwLock::new(VectorStore::new(1));
+        let mut file = IndexedFile { path: dir.join("file.txt"), size: 10, mtime_secs: 1, kind: "text".into() };
+        let items = extract::chunk_text("file", &"word\n".repeat(500));
+        assert!(items.len() > 1);
+        index_file(&store, &index, file.clone(), items.clone(), |_| Ok(vec![1.0])).unwrap();
+        file.size += 1;
+        for fail_at in [0, 1] {
+            let mut calls = 0;
+            let error = index_file(&store, &index, file.clone(), items.clone(), |_| {
+                calls += 1;
+                if calls > fail_at { Err("embedding failed".into()) } else { Ok(vec![1.0]) }
+            }).unwrap_err();
+            assert!(error.contains("embedding failed"));
+            let current = read_or_recover(&store);
+            assert_eq!(current.chunk_count(), items.len());
+            assert!(current.needs_index(&file.path, file.size, file.mtime_secs));
+            assert_eq!(current.wal_record_count(), 1);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

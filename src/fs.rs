@@ -1616,36 +1616,45 @@ mod imp {
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    let (mut ai, mut bi) = (0usize, 0usize);
-    while ai < ab.len() && bi < bb.len() {
-        if ab[ai].is_ascii_digit() && bb[bi].is_ascii_digit() {
-            let a_start = ai;
-            while ai < ab.len() && ab[ai].is_ascii_digit() {
-                ai += 1;
-            }
-            let b_start = bi;
-            while bi < bb.len() && bb[bi].is_ascii_digit() {
-                bi += 1;
-            }
-            let na = &ab[a_start..ai];
-            let nb = &bb[b_start..bi];
-            let ta = &na[na.iter().position(|&c| c != b'0').unwrap_or(na.len())..];
-            let tb = &nb[nb.iter().position(|&c| c != b'0').unwrap_or(nb.len())..];
-            let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| na.len().cmp(&nb.len()));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        } else {
-            let ca = a[ai..].chars().next().unwrap();
-            let cb = b[bi..].chars().next().unwrap();
-            if ca != cb {
-                return ca.cmp(&cb);
-            }
-            ai += ca.len_utf8();
-            bi += cb.len_utf8();
-        }
+    let limit = ab.len().min(bb.len());
+    let mut i = 0;
+    while limit - i >= 8 && ab[i..i + 8] == bb[i..i + 8] {
+        i += 8;
     }
-    (ab.len() - ai).cmp(&(bb.len() - bi))
+    while i < limit && ab[i] == bb[i] {
+        i += 1;
+    }
+
+    // A mismatch or end of input can split a shared run of digits.
+    let ad = ab.get(i).is_some_and(u8::is_ascii_digit);
+    let bd = bb.get(i).is_some_and(u8::is_ascii_digit);
+    if !ad && !bd {
+        return ab[i..].cmp(&bb[i..]);
+    }
+    let mut start = i;
+    while start > 0 && ab[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if start == i && !(ad && bd) {
+        // UTF-8 byte order matches scalar order, even inside a code point.
+        return ab[i..].cmp(&bb[i..]);
+    }
+
+    fn number(bytes: &[u8], start: usize, mut end: usize) -> (&[u8], usize) {
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut significant = start;
+        while significant < end && bytes[significant] == b'0' {
+            significant += 1;
+        }
+        (&bytes[significant..end], end - start)
+    }
+
+    // The runs differ, so the length tie-breaker always settles equal values.
+    let (na, la) = number(ab, start, i);
+    let (nb, lb) = number(bb, start, i);
+    na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)).then_with(|| la.cmp(&lb))
 }
 
 pub fn format_size(bytes: u64) -> String {

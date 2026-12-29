@@ -119,7 +119,11 @@ pub fn resolve(uri: &Path, login: Option<&Login>) -> Result<PathBuf, MountError>
             return crate::sshfs::mount(&t, password);
         }
     // sftp://alias → sftp://user@host:port with the ~/.ssh/config values.
-    let rewritten = uri.to_str().and_then(|t| crate::sshconfig::rewrite_uri(t, &crate::sshconfig::hosts())).map(PathBuf::from);
+    let rewritten = uri
+        .to_str()
+        .filter(|t| t.starts_with("sftp://") || t.starts_with("ssh://"))
+        .and_then(|t| crate::sshconfig::rewrite_uri(t, &crate::sshconfig::hosts()))
+        .map(PathBuf::from);
     let uri = rewritten.as_deref().unwrap_or(uri);
     if let Some(path) = imp::local_path(uri) {
         return Ok(path);

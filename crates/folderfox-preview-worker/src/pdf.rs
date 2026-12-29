@@ -1,6 +1,5 @@
 //! Hayro PDF rendering (cached open, info, page, and zoomed region) inside `folderfox-preview-worker`.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -37,20 +36,6 @@ pub fn clear_cache() {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if meta.len() > limit {
-        return Err("Файл слишком большой для просмотра".into());
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.take(limit + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    if buf.len() as u64 > limit {
-        return Err("Файл слишком большой для просмотра".into());
-    }
-    Ok(buf)
-}
-
 fn open(path: &Path) -> Result<Arc<Pdf>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let stamp = (meta.len(), meta.modified().ok());
@@ -60,7 +45,7 @@ fn open(path: &Path) -> Result<Arc<Pdf>, String> {
     {
         return Ok(c.pdf.clone());
     }
-    let data = read_limited(path, MAX_PDF_BYTES)?;
+    let data = crate::regular::read(path, MAX_PDF_BYTES).map_err(|e| e.to_string())?;
     let pdf = Arc::new(Pdf::new(data).map_err(|e| match format!("{e:?}") {
         s if s.contains("Encrypt") || s.contains("Password") => "PDF защищён паролем".to_string(),
         _ => "Не PDF или файл повреждён".to_string(),

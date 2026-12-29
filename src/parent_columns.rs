@@ -108,6 +108,7 @@ impl ParentColumns {
             })
             .collect();
         cx.notify();
+        let requested_path = self.path.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
@@ -119,18 +120,22 @@ impl ParentColumns {
                             items.sort_by(|a, b| {
                                 b.is_dir.cmp(&a.is_dir).then_with(|| fs::natural_cmp(&a.sort_name(), &b.sort_name()))
                             });
-                            (dir, open, items)
+                            let index = open_index(&dir, &items, &open);
+                            (dir, open, items, index)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.path != requested_path || this.show_hidden != (hidden, system) {
+                    return;
+                }
                 this.cols = read
                     .into_iter()
-                    .map(|(dir, open, items)| {
+                    .map(|(dir, open, items, index)| {
                         let old = this.cols.iter().find(|c| c.dir == dir);
                         let scroll = old.map(|c| c.scroll.clone()).unwrap_or_default();
-                        if let Some(i) = items.iter().position(|e| path_of(&dir, e) == open) {
+                        if let Some(i) = index {
                             // A column already on screen moves only when it has to.
                             let how = if old.is_some() { ScrollStrategy::Nearest } else { ScrollStrategy::Center };
                             scroll.scroll_to_item(i, how);
@@ -191,6 +196,20 @@ impl ParentColumns {
             })
             .collect()
     }
+}
+
+fn open_index(dir: &Path, items: &[Entry], open: &Path) -> Option<usize> {
+    let mut candidate = PathBuf::new();
+    items.iter().position(|e| {
+        if let Some(full) = e.full() {
+            return full == open;
+        }
+        // Reuse storage while preserving Path::join semantics for unusual names.
+        candidate.clear();
+        candidate.as_mut_os_string().push(dir);
+        candidate.push(&e.name);
+        candidate == open
+    })
 }
 
 fn path_of(dir: &Path, e: &Entry) -> PathBuf {

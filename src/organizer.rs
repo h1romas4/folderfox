@@ -67,6 +67,7 @@ pub struct OrganizerModal {
     applying: bool,
     /// The dry-run scan runs on a background thread.
     planning: bool,
+    rules_generation: u64,
     on_close: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
@@ -92,6 +93,7 @@ impl OrganizerModal {
             status: None,
             applying: false,
             planning: false,
+            rules_generation: 0,
             on_close,
         }
     }
@@ -112,6 +114,7 @@ impl OrganizerModal {
             .filter(|r| crate::util::path_eq(&r.folder, &self.dir))
             .cloned()
             .collect();
+        let generation = self.rules_generation;
         self.planning = true;
         self.preview.clear();
         self.status = Some(tr("Сканирование папки…").into());
@@ -127,6 +130,10 @@ impl OrganizerModal {
                 .await;
             this.update(cx, |this, cx| {
                 this.planning = false;
+                if this.rules_generation != generation {
+                    cx.notify();
+                    return;
+                }
                 this.status = Some(trf("Запланировано шагов: {}", &[&plan.len()]));
                 this.preview = plan;
                 cx.notify();
@@ -300,7 +307,8 @@ impl Render for OrganizerModal {
                                 move |this, _, _, cx| {
                                     if idx < this.store.rules.len() {
                                         this.store.rules.remove(idx);
-                                        this.preview.clear();
+                                        this.rules_generation = this.rules_generation.wrapping_add(1);
+                                this.preview.clear();
                                         this.status = None;
                                         save_rules(&this.store);
                                         cx.notify();
@@ -371,6 +379,7 @@ impl Render for OrganizerModal {
                                     conditions: vec![Condition::ExtIn(exts)],
                                     action: Action::MoveTo(dest),
                                 });
+                                this.rules_generation = this.rules_generation.wrapping_add(1);
                                 this.preview.clear();
                                 this.status = None;
                                 save_rules(&this.store);

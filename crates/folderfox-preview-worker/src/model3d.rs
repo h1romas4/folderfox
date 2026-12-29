@@ -53,28 +53,10 @@ fn too_many(n: usize) -> ModelError {
 }
 
 fn read_limited(path: &Path, cap: u64) -> Result<Vec<u8>, ModelError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Never block on a FIFO or device node if pointed to by a path or symlink.
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let f = opts.open(path).map_err(|e| ModelError::corrupt(e.to_string()))?;
-    let meta = f.metadata().map_err(|e| ModelError::corrupt(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ModelError::corrupt("not a regular file"));
-    }
-    if meta.len() > cap {
-        return Err(ModelError::limit("Файл слишком большой для предпросмотра"));
-    }
-    let mut out = Vec::with_capacity((meta.len() as usize).min(1 << 20));
-    f.take(cap + 1).read_to_end(&mut out).map_err(|e| ModelError::corrupt(e.to_string()))?;
-    if out.len() as u64 > cap {
-        return Err(ModelError::limit("Файл слишком большой для предпросмотра"));
-    }
-    Ok(out)
+    crate::regular::read(path, cap).map_err(|e| match e.kind() {
+        std::io::ErrorKind::FileTooLarge => ModelError::limit("Файл слишком большой для предпросмотра"),
+        _ => ModelError::corrupt(e.to_string()),
+    })
 }
 
 /// Loads all triangles of the model, filtering non-finite coordinates and
@@ -325,11 +307,8 @@ fn load_ply(path: &Path) -> Result<Vec<[V3; 3]>, ModelError> {
 /// 3MF: a zip with 3D/3dmodel.model; vertices and triangles of all objects.
 fn load_3mf(path: &Path) -> Result<Vec<[V3; 3]>, ModelError> {
     use quick_xml::events::Event;
-    let file = std::fs::File::open(path).map_err(|e| ModelError::corrupt(e.to_string()))?;
+    let file = crate::regular::open(path).map_err(|e| ModelError::corrupt(e.to_string()))?;
     let meta = file.metadata().map_err(|e| ModelError::corrupt(e.to_string()))?;
-    if !meta.is_file() {
-        return Err(ModelError::corrupt("not a regular file"));
-    }
     if meta.len() > MAX_MODEL_BYTES {
         return Err(ModelError::limit("Файл слишком большой для предпросмотра"));
     }
@@ -493,8 +472,8 @@ fn load_gltf(path: &Path) -> Result<Vec<[V3; 3]>, ModelError> {
     const MAX_DEPTH: usize = 64;
     const MAX_NODES: usize = 65_536;
     let data = read_limited(path, MAX_MODEL_BYTES)?;
-    let gltf::Gltf { document: doc, blob } = gltf::Gltf::from_reader(Cursor::new(data))
-        .map_err(|e| ModelError::corrupt(e.to_string()))?;
+    let gltf::Gltf { document: doc, blob } = crate::regular::parse_gltf(&data).map_err(ModelError::corrupt)?;
+    drop(data);
     let buffers = gltf_buffers(&doc, path.parent().unwrap_or(Path::new("")), blob)?;
     let mut out = Vec::new();
     let scene = doc

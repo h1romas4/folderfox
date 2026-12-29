@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use suppaftp::list::File as FtpFile;
 use suppaftp::types::FileType;
@@ -47,12 +47,17 @@ fn parse_target(endpoint: &str) -> Target {
 
 #[allow(deprecated)] // ring is required to keep aws-lc-rs out of the build
 fn tls_connector() -> RustlsConnector {
-    crate::ensure_tls_provider();
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    RustlsConnector::from(Arc::new(cfg))
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CONFIG.get_or_init(|| {
+        crate::ensure_tls_provider();
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    });
+    RustlsConnector::from(Arc::clone(cfg))
 }
 
 /// Plain FTP or explicit FTPS connection behind one type.
@@ -153,7 +158,7 @@ fn connect(p: &CloudProfile) -> Result<Conn, String> {
         )
     };
     on_conn!(&mut conn, ftp => ftp.login(user, pass).map_err(|e| format!("FTP login failed: {e}")))?;
-    on_conn!(&mut conn, ftp => { let _ = ftp.transfer_type(FileType::Binary); });
+    on_conn!(&mut conn, ftp => ftp.transfer_type(FileType::Binary).map_err(|e| format!("FTP TYPE I failed: {e}")))?;
     Ok(conn)
 }
 
@@ -203,8 +208,14 @@ fn release(p: &CloudProfile, conn: Conn) {
 }
 
 fn remote_full(p: &CloudProfile, rel: &str) -> String {
-    let root = p.root_path.trim_matches('/');
-    let rel = rel.trim_matches('/');
+    let clean = |s: &str| {
+        s.trim_matches('/')
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect::<String>()
+    };
+    let root = clean(&p.root_path);
+    let rel = clean(rel);
     match (root.is_empty(), rel.is_empty()) {
         (true, true) => "/".into(),
         (false, true) => format!("/{root}"),
@@ -569,6 +580,9 @@ pub fn put(
 }
 
 pub fn mkdir(p: &CloudProfile, parent_rel: &str, name: &str) -> Result<(), String> {
+    if bad_name(name) {
+        return Err(format!("FTP: недопустимое имя: {}", name.escape_debug()));
+    }
     let mut ftp = acquire(p)?;
     let remote = remote_full(p, &join_rel(parent_rel, name));
     on_conn!(&mut ftp, f => f.mkdir(&remote).map_err(|e| format!("FTP MKD error: {e}")))?;
@@ -589,7 +603,24 @@ fn ftp_name_taken(existing: &str, target: &str, ignore_self: Option<&str>) -> bo
     if ignore_self == Some(existing) && existing != target {
         return false;
     }
-    existing == target || existing.to_lowercase() == target.to_lowercase()
+    if existing == target {
+        return true;
+    }
+    // Numbered siblings often differ just before the extension. Each trailing
+    // ASCII byte stays one byte after lowercasing, even with a Unicode prefix.
+    for (a, b) in existing.bytes().rev().zip(target.bytes().rev()) {
+        if !a.is_ascii() || !b.is_ascii() {
+            break;
+        }
+        if !a.eq_ignore_ascii_case(&b) {
+            return false;
+        }
+    }
+    if existing.is_ascii() && target.is_ascii() {
+        return existing.len() == target.len();
+    }
+    // Keep the full context for final sigma and multi-character mappings.
+    existing.to_lowercase() == target.to_lowercase()
 }
 
 /// Checks an FTP `LIST` output for collisions with `target`. Fails closed if
@@ -664,6 +695,9 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
                     if name == "." || name == ".." || name.is_empty() {
                         continue;
                     }
+                    if bad_name(name) {
+                        return Err(suppaftp::FtpError::BadResponse);
+                    }
                     let child = format!("{}/{name}", dir.trim_end_matches('/'));
                     if item.is_directory() {
                         pending.push(child);
@@ -698,6 +732,44 @@ pub fn delete_empty_dir(p: &CloudProfile, rel_path: &str) -> Result<(), String> 
 mod tests {
     use super::*;
 
+    fn profile(root: &str) -> CloudProfile {
+        CloudProfile {
+            id: "f".into(),
+            name: "f".into(),
+            kind: crate::CloudKind::Ftp,
+            endpoint: "ftp://host".into(),
+            username: String::new(),
+            secret: String::new(),
+            root_path: root.into(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn refuses_connection_if_binary_transfer_type_is_rejected() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut p = profile("");
+        p.endpoint = format!("ftp://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            socket.write_all(b"220 Ready\r\n").unwrap();
+            for (cmd, reply) in [("USER ", "331 Password"), ("PASS ", "230 OK"), ("TYPE I", "504 Unsupported")] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(cmd));
+                write!(socket, "{reply}\r\n").unwrap();
+            }
+        });
+        let result = connect(&p);
+        server.join().unwrap();
+        assert!(matches!(result, Err(e) if e.contains("TYPE I")));
+    }
+
     #[test]
     fn target_parsing() {
         let t = parse_target("ftp://host.example");
@@ -721,18 +793,6 @@ mod tests {
         let t = parse_target("");
         assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), (":21", "", false));
 
-        let profile = |root: &str| CloudProfile {
-            id: "f".into(),
-            name: "f".into(),
-            kind: crate::CloudKind::Ftp,
-            endpoint: "ftp://host".into(),
-            username: String::new(),
-            secret: String::new(),
-            root_path: root.into(),
-            insecure_tls: false,
-            key_file: String::new(),
-            jumps: Vec::new(),
-        };
         assert_eq!(remote_full(&profile(""), ""), "/");
         assert_eq!(remote_full(&profile("/"), "/"), "/");
         assert_eq!(remote_full(&profile("/"), "/a/"), "/a");

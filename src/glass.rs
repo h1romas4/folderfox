@@ -167,6 +167,12 @@ pub fn is_metal(key: &str) -> bool {
     matches!(key, "chrome" | "aluminium")
 }
 
+// A legacy metal becomes an untinted Solid when the studio edits its rim,
+// contrast policy or file background. Its gradients still come from Glass.
+fn legacy_metal(g: &Glass, surface: &crate::design::style::DesignSurface) -> bool {
+    g.on && is_metal(g.effective_preset()) && surface.tint_top.is_none()
+}
+
 /// Default opacity of `g`'s active preset when `g.opacity` is `None`.
 pub fn default_opacity(g: &Glass, dark: bool) -> f32 {
     material(g, dark).opacity
@@ -435,6 +441,7 @@ fn resolve_with(
         opacity_pref = Some(s.opacity.clamp(0., 1.));
         let top = s.tint_top.as_deref().and_then(parse_hex);
         match s.mode {
+            SurfaceMode::Solid if legacy_metal(g, s) => {}
             SurfaceMode::Solid => {
                 // Opaque solid surface (optionally carrying a 2-stop tint or rim).
                 m = Material {
@@ -448,7 +455,7 @@ fn resolve_with(
                 };
             }
             SurfaceMode::Blur => {
-                if !(g.on && g.effective_preset() == "clear") {
+                if !(g.on && matches!(g.effective_preset(), "clear" | "custom")) {
                     m.behind = WindowBackgroundAppearance::Blurred;
                 }
                 m.use_wallpaper = false;
@@ -598,7 +605,7 @@ pub fn surface_is_active(g: &Glass, surface: Option<&crate::design::style::Desig
     match surface {
         Some(s) => match s.mode {
             SurfaceMode::Solid => {
-                s.tint_top.is_some() || s.tint_bottom.is_some() || s.rim > 0.0
+                legacy_metal(g, s) || s.tint_top.is_some() || s.tint_bottom.is_some() || s.rim > 0.0
             }
             SurfaceMode::Blur | SurfaceMode::Mica | SurfaceMode::Wallpaper => true,
         },
@@ -1034,6 +1041,31 @@ mod tests {
     use super::{Glass, PRESETS, TEXT, contrast, grounds, hex3, resolve};
     use core::prelude::v1::test;
     use crate::design::style::ContrastPolicy;
+
+    #[test]
+    fn design_surface_preserves_custom_blur_and_legacy_metal() {
+        use crate::design::style::{DesignSurface, SurfaceMode};
+        use gpui_kit::WindowBackgroundAppearance::{Blurred, Transparent};
+        let (bg, fg, muted) = (hex3(0x111111), hex3(0xe7e7e7), hex3(0xa1a1aa));
+        let selected = crate::themes::color(0xe5714a).opacity(0.18);
+        for (blur, expected) in [(true, Blurred), (false, Transparent)] {
+            let g = Glass { on: true, preset: "custom".into(), blur, ..Default::default() };
+            let surface = DesignSurface { mode: SurfaceMode::Blur, ..Default::default() };
+            let look = super::resolve_with(&g, Some(&surface), bg, fg, muted, true, selected);
+            assert_eq!(look.behind, expected);
+        }
+        for preset in ["chrome", "aluminium"] {
+            let mut g = Glass { on: true, preset: preset.into(), ..Default::default() };
+            let surface = DesignSurface { solid_files: true, ..Default::default() };
+            assert!(super::surface_is_active(&g, Some(&surface)));
+            let look = super::resolve_with(&g, Some(&surface), bg, fg, muted, true, selected);
+            assert!(look.solid_files);
+            assert!(!look.sheens.is_empty());
+            assert_eq!(look.brushed, preset == "aluminium");
+            g.on = false;
+            assert!(!super::surface_is_active(&g, Some(&surface)));
+        }
+    }
 
     #[test]
     fn explicit_selections_keep_metadata_readable_without_flattening_glass() {

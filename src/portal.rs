@@ -5,27 +5,41 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Kills the picker child by pid; the pid is cleared (under the lock) before
-/// the child is reaped, so a stale pid is never signalled.
+#[derive(Default)]
+struct PickerState {
+    pid: Option<i32>,
+    closed: bool,
+}
+
+/// Close and PID registration share a lock. A close racing with spawn
+/// either signals an unreaped child or prevents its registration.
 #[derive(Clone, Default)]
-struct PickerPid(Arc<Mutex<i32>>);
+struct PickerPid(Arc<Mutex<PickerState>>);
 
 impl PickerPid {
-    fn kill(&self) {
-        if let Ok(g) = self.0.lock()
-            && *g > 0
-        {
+    fn close(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        if let Some(pid) = state.pid.take() {
             // SAFETY: plain kill(2) on a child we own and have not reaped yet.
-            unsafe { libc::kill(*g, libc::SIGTERM) };
+            unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
-    fn set(&self, pid: i32) {
-        if let Ok(mut g) = self.0.lock() {
-            *g = pid;
+    fn closed(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+    fn register(&self, pid: u32) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || pid == 0 || pid > i32::MAX as u32 {
+            return false;
         }
+        state.pid = Some(pid as i32);
+        true
+    }
+    fn disarm(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).pid = None;
     }
 }
 
@@ -33,7 +47,7 @@ impl PickerPid {
 struct KillOnDrop(PickerPid);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        self.0.kill();
+        self.0.close();
     }
 }
 
@@ -185,14 +199,12 @@ type Results = HashMap<String, OwnedVariant>;
 /// `org.freedesktop.impl.portal.Request` for one running picker.
 struct RequestObj {
     pid: PickerPid,
-    closed: Arc<AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObj {
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.pid.kill();
+        self.pid.close();
     }
 }
 
@@ -257,13 +269,19 @@ async fn run_request(
     };
     let pid = PickerPid::default();
     let _guard = KillOnDrop(pid.clone());
-    let (tx_start, rx_start) = futures::channel::oneshot::channel::<bool>();
+    let path = handle.to_owned();
+    if !matches!(server.at(&path, RequestObj { pid: pid.clone() }).await, Ok(None)) {
+        return (2, Results::new());
+    }
     let (tx, rx) = futures::channel::oneshot::channel();
     let thread_pid = pid.clone();
     // The picker is spawned from its own thread: PDEATHSIG is tied to the
     // spawning thread, which therefore must outlive the child.
     std::thread::spawn(move || {
         use std::os::unix::process::CommandExt;
+        if thread_pid.closed() {
+            return;
+        }
         let spawned = std::env::current_exe().and_then(|exe| {
             let mut cmd = Command::new(exe);
             cmd.arg("--pick").stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -284,13 +302,14 @@ async fn run_request(
             Ok(c) => c,
             Err(e) => {
                 eprintln!("folderfox portal: cannot start the picker: {e}");
-                let _ = tx_start.send(false);
-                let _ = tx.send(String::new());
                 return;
             }
         };
-        thread_pid.set(child.id() as i32);
-        let _ = tx_start.send(true);
+        if !thread_pid.register(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
         if let Some(mut stdin) = child.stdin.take() {
             let _ = std::io::Write::write_all(&mut stdin, json.as_bytes());
             let _ = std::io::Write::write_all(&mut stdin, b"\n");
@@ -299,27 +318,14 @@ async fn run_request(
         if let Some(stdout) = child.stdout.take() {
             let _ = BufReader::new(std::io::Read::take(stdout, MAX_REPLY)).read_line(&mut line);
         }
-        thread_pid.set(0);
+        thread_pid.disarm();
         let _ = child.wait();
         let _ = tx.send(line);
     });
-    if !rx_start.await.unwrap_or(false) {
-        return (2, Results::new());
-    }
-    let closed = Arc::new(AtomicBool::new(false));
-    let path = handle.to_owned();
-    let registered = matches!(
-        server.at(&path, RequestObj { pid: pid.clone(), closed: closed.clone() }).await,
-        Ok(None)
-    );
-    if !registered {
-        pid.kill();
-        return (2, Results::new());
-    }
     let line = rx.await.unwrap_or_default();
     let _ = server.remove::<RequestObj, _>(&path).await;
 
-    if closed.load(Ordering::SeqCst) {
+    if pid.closed() {
         return (1, Results::new());
     }
     match parse_reply(&line) {
@@ -366,6 +372,19 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_close_or_future_drop_rejects_late_pid() {
+        let pid = PickerPid::default();
+        RequestObj { pid: pid.clone() }.close();
+        assert!(pid.closed());
+        assert!(!pid.register(123));
+
+        let pid = PickerPid::default();
+        drop(KillOnDrop(pid.clone()));
+        assert!(pid.closed());
+        assert!(!pid.register(123));
+    }
 
     fn ov<T: Into<Variant<'static>>>(v: T) -> OwnedVariant {
         OwnedVariant::try_from(v.into()).unwrap()

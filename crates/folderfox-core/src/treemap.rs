@@ -413,6 +413,8 @@ mod tests {
         assert_eq!(map.hit(500.0, 1.0), None);
         let px = paint_map(&map, 200, 100, 0x101010, &|id| (0x808080, id != 2));
         assert_eq!(px.len(), 200 * 100 * 4);
+        let unmuted = paint_map(&map, 200, 100, 0x101010, &|_| (0x808080, false));
+        assert!(px.chunks_exact(4).zip(unmuted.chunks_exact(4)).any(|(a, b)| a[0] < b[0]));
     }
 
     #[test]

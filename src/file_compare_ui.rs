@@ -968,6 +968,9 @@ fn backup_existing(target: &Path, dir: &Path) -> std::io::Result<Option<PathBuf>
 }
 
 fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
+    if target.is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cannot replace a symbolic link"));
+    }
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     #[cfg(windows)]
     {

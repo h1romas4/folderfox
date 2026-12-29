@@ -700,12 +700,18 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
         // A whole bucket is not deleted from a file list.
         return Err(UNSUPPORTED.into());
     }
-    if is_dir {
-        for_all(&keys_under(p, &bucket, &key)?, |o| remove_key(p, &bucket, &o.key))?;
+    let deleted_any = if is_dir {
+        let objs = keys_under(p, &bucket, &key)?;
+        for_all(&objs, |o| remove_key(p, &bucket, &o.key))?;
+        !objs.is_empty()
     } else {
+        let existed = exists(p, &bucket, &key).unwrap_or(true);
         remove_key(p, &bucket, &key)?;
+        existed
+    };
+    if deleted_any {
+        keep_parent(p, &bucket, &key);
     }
-    keep_parent(p, &bucket, &key);
     Ok(())
 }
 

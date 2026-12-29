@@ -21,35 +21,41 @@ fn auth_header(p: &CloudProfile) -> Option<String> {
 
 /// Agent for WebDAV verbs (`PROPFIND`, `MKCOL`, `MOVE`), which ureq refuses
 /// unless non-standard methods are allowed.
-fn dav_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_global(Some(crate::HTTP_API_TIMEOUT))
-        .build()
-        .into()
+fn dav_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_global(Some(crate::HTTP_API_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 /// Short-timeout agent for best-effort temporary file cleanup so cancelling
 /// a transfer does not stall behind a hung server for 60 seconds.
-fn cleanup_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    let short = std::time::Duration::from_secs(5);
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(short))
-        .timeout_send_request(Some(short))
-        .timeout_recv_response(Some(short))
-        .timeout_global(Some(short))
-        .build()
-        .into()
+fn cleanup_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        let short = std::time::Duration::from_secs(5);
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_connect(Some(short))
+            .timeout_send_request(Some(short))
+            .timeout_recv_response(Some(short))
+            .timeout_global(Some(short))
+            .build()
+            .into()
+    })
 }
 
 /// Aligns a WebDAV `Destination` URL with the active post-redirect request
@@ -174,17 +180,20 @@ fn delete_temp_best_effort(p: &CloudProfile, tmp_rel: &str) {
 /// Agent for file bodies: no overall deadline (large files), only per-phase
 /// and per-read/write idle timeouts, so a dead server fails cleanly while an
 /// active transfer keeps streaming.
-fn transfer_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
-        .build()
-        .into()
+fn transfer_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 // Resolve before rebuilding the request with credentials. Compare the entire
@@ -227,7 +236,7 @@ fn redact_url_credentials(s: &str) -> String {
             .char_indices()
             .find(|&(_, c)| {
                 c == '/' || c == '?' || c == '#' || c.is_whitespace()
-                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+                    || matches!(c, '"' | '<' | '>' | ']' | '}')
             })
             .map_or(tail.len(), |(j, _)| j);
         let (authority, after) = tail.split_at(end);
@@ -468,11 +477,15 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
     } else {
         None
     };
-    // Last resort: a server that rewrites hrefs and sends a single answer,
-    // or whose collection href has a shape we cannot relate to the others.
-    // Dropping a leading folder response keeps every file.
-    let fallback_self = raws.first().filter(|r| r.is_dir).map(|_| 0);
-    let self_ix = prefix_self.or(fallback_self);
+    // A rewritten empty collection can be the sole answer. Never discard a
+    // known child or guess from ordering when multiple collections are listed.
+    let self_ix = prefix_self.or_else(|| {
+        if has_exact_self || raws.len() != 1 || !raws[0].is_dir {
+            return None;
+        }
+        let child = want.is_empty() || paths[0].strip_prefix(&want).is_some_and(|s| s.starts_with('/'));
+        (!child).then_some(0)
+    });
     let rel_prefix = rel_path.trim_matches('/');
     let mut entries = Vec::new();
     for (i, r) in raws.into_iter().enumerate() {
@@ -894,6 +907,16 @@ mod tests {
     }
 
     #[test]
+    fn agents_are_reused_per_role() {
+        assert!(std::ptr::eq(dav_agent(), dav_agent()));
+        assert!(std::ptr::eq(cleanup_agent(), cleanup_agent()));
+        assert!(std::ptr::eq(transfer_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(dav_agent(), cleanup_agent()));
+        assert!(!std::ptr::eq(dav_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(cleanup_agent(), transfer_agent()));
+    }
+
+    #[test]
     fn agents_return_redirects_for_validation() {
         for agent in [dav_agent(), transfer_agent()] {
             let (url, server) = serve_once("307 Temporary Redirect\r\nLocation: //other.example/");
@@ -1101,6 +1124,19 @@ mod tests {
     }
 
     #[test]
+    fn child_collection_survives_late_or_missing_self_response() {
+        let folder = |path: &str| format!(
+            "<response><href>{path}</href><propstat><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+        );
+        for parent in [folder("/dav/"), String::new()] {
+            let xml = format!("<multistatus>{}{parent}</multistatus>", folder("/dav/sub/"));
+            let items = parse_multistatus(&xml, "", "dav").unwrap();
+            assert_eq!(items.len(), 1);
+            assert!(items[0].is_dir && items[0].name == "sub");
+        }
+    }
+
+    #[test]
     fn self_entry_stays_out_with_trailing_slash_and_percent_encoding() {
         let xml = r#"<d:multistatus xmlns:d="DAV:">
           <d:response><d:href>HTTPS://Example.COM/dav/a%20b/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
@@ -1135,6 +1171,10 @@ mod tests {
 
     #[test]
     fn credentials_in_urls_are_redacted_from_messages() {
+        assert_eq!(
+            redact_url_credentials("(https://u:pa)ss@example/a) 'https://u:pa'ss@example/b'"),
+            "(https://***@example/a) 'https://***@example/b'"
+        );
         assert_eq!(
             redact_url_credentials("WebDAV PROPFIND error: https://alice:s3cret@dav.example/path?x=1 failed"),
             "WebDAV PROPFIND error: https://***@dav.example/path?x=1 failed"

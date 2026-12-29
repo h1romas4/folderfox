@@ -341,7 +341,7 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
     if size > MAX_WORKBOOK {
         return Err(tr("Книга слишком большая для просмотра").into());
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = super::regular::read(path, MAX_WORKBOOK).map_err(|e| e.to_string())?;
     let broken = || tr("Файл повреждён или это не документ Office").to_string();
     // Tighter than the defaults (512 MB a part, 1 GB in all): enough for any
     // sheet worth previewing, and a zip bomb stops early.
@@ -353,9 +353,9 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
     limits.xml.max_input = 64 << 20;
     let mut package = Package::open(&bytes, &limits).map_err(|_| broken())?;
     let workbook = package.workbook().map_err(|_| broken())?;
-    let strings = package.shared_strings().unwrap_or_default();
+    let strings = super::spreadsheet::strings(&mut package).map_err(|_| broken())?;
     let loc = locale();
-    let looks = package.styles().ok().flatten().map(|s| looks(&s, loc)).unwrap_or_default();
+    let looks = super::spreadsheet::styles(&mut package).map_err(|_| broken())?.map(|s| looks(&s, loc)).unwrap_or_default();
     let entries: Vec<_> = workbook
         .sheets
         .iter()
@@ -377,6 +377,10 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
                 if c >= MAX_COLS {
                     continue;
                 }
+                super::spreadsheet::check_string(&cell.value, &strings)?;
+                if cell.style != 0 && cell.style as usize >= looks.len() {
+                    return Err(craft_xlsx::Error::Invalid(format!("missing cell style {}", cell.style)));
+                }
                 let (text, style) = cell_view(cell, &strings, workbook.date_1904, &looks, loc);
                 if text.is_empty() && style.fill.is_none() {
                     continue;
@@ -396,6 +400,7 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
         });
         // Rows past the limit stop the read before the column widths are known.
         let widths = match read {
+            Ok(part) if part.damaged.is_some() => return Err(broken()),
             Ok(part) => {
                 let mut w: Vec<f32> = Vec::new();
                 for col in &part.columns {
@@ -410,7 +415,6 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
                 w
             }
             Err(craft_xlsx::Error::TooLarge(_)) => Vec::new(),
-            Err(_) if !rows.is_empty() => Vec::new(),
             Err(_) => return Err(broken()),
         };
         let rows = normalize_rows(rows);
@@ -428,16 +432,8 @@ fn xlsx(path: &Path) -> Result<(Vec<Sheet>, usize), String> {
     Ok((sheets, total))
 }
 
-fn normalize_rows(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
-    while rows.last().is_some_and(|r| r.iter().all(String::is_empty)) {
-        rows.pop();
-    }
-    let w = rows.iter().map(Vec::len).max().unwrap_or(0).min(MAX_COLS);
-    for r in &mut rows {
-        r.resize(w, String::new());
-    }
-    rows.truncate(MAX_ROWS);
-    rows
+fn normalize_rows(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    super::spreadsheet::normalize_rows(rows, MAX_ROWS, MAX_COLS)
 }
 
 // -------------------------------------------------------------------- pptx
@@ -516,6 +512,7 @@ enum OdfKind {
 }
 
 struct Odf {
+    total: usize,
     text: String,
     sheets: Vec<Sheet>,
     slides: Vec<String>,
@@ -529,7 +526,7 @@ fn rep(e: &BytesStart, name: &str) -> usize {
 fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
     let xml = part(z, "content.xml").ok_or(tr("В файле нет content.xml"))?;
     let mut r = reader(&xml);
-    let mut o = Odf { text: String::new(), sheets: Vec::new(), slides: Vec::new(), pages: None };
+    let mut o = Odf { total: 0, text: String::new(), sheets: Vec::new(), slides: Vec::new(), pages: None };
     let mut para = String::new();
     let mut para_depth = 0usize;
     // Sheet state.
@@ -583,14 +580,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
         };
 
         let finish_row = |row: &mut Vec<String>, row_rep: usize, sheet: &mut Sheet| {
-            let empty = row.iter().all(String::is_empty);
-            let n = if empty { 1 } else { row_rep.min(MAX_ROWS) };
-            for _ in 0..n {
-                if sheet.rows.len() < MAX_ROWS {
-                    sheet.rows.push(row.clone());
-                }
-            }
-            row.clear();
+            super::spreadsheet::repeat_row(&mut sheet.rows, row, row_rep, MAX_ROWS);
         };
 
         match ev {
@@ -632,6 +622,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                 "line-break" if para_depth > 0 => para.push('\n'),
                 "s" if para_depth > 0 => para.extend(std::iter::repeat_n(' ', rep(&e, "c").min(64))),
                 "table" if matches!(kind, OdfKind::Sheets) && table_depth == 0 => {
+                    o.total += 1;
                     let name = attr(&e, "name").unwrap_or_default();
                     if o.sheets.len() < MAX_SHEETS {
                         o.sheets.push(Sheet { name, rows: Vec::new(), styles: Vec::new(), widths: Vec::new() });
@@ -647,8 +638,11 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                     let c_rep = rep(&e, "number-columns-repeated");
                     end_cell(&mut empty_cell, c_rep, &mut row);
                 }
-                "page" if matches!(kind, OdfKind::Slides) && o.slides.len() < MAX_SLIDES => {
-                    o.slides.push(String::new());
+                "page" if matches!(kind, OdfKind::Slides) => {
+                    o.total += 1;
+                    if o.slides.len() < MAX_SLIDES {
+                        o.slides.push(String::new());
+                    }
                 }
                 _ => {}
             },
@@ -670,6 +664,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                 "table" if matches!(kind, OdfKind::Sheets) && table_depth > 0 => {
                     table_depth -= 1;
                     if table_depth == 0 {
+                        o.total += 1;
                         let rows = normalize_rows(std::mem::take(&mut sheet.rows));
                         if o.sheets.len() < MAX_SHEETS {
                             o.sheets.push(Sheet { name: std::mem::take(&mut sheet.name), rows, styles: Vec::new(), widths: Vec::new() });
@@ -677,6 +672,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                     }
                 }
                 "page" if matches!(kind, OdfKind::Slides) => {
+                    o.total += 1;
                     if let Some(p) = page.take()
                         && o.slides.len() < MAX_SLIDES {
                             o.slides.push(p.trim().to_string());
@@ -768,7 +764,8 @@ pub fn load(path: &Path, ext: &str) -> Result<(Doc, Info), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    let mut z = ZipReader::open(path).map_err(|_| tr("Файл повреждён или это не документ Office").to_string())?;
+    let file = super::regular::open(path).map_err(|e| e.to_string())?;
+    let mut z = ZipReader::from_file(file).map_err(|_| tr("Файл повреждён или это не документ Office").to_string())?;
     let mut info = Info::new();
     let doc = match ext.as_str() {
         "docx" | "docm" | "dotx" => {
@@ -802,11 +799,11 @@ pub fn load(path: &Path, ext: &str) -> Result<(Doc, Info), String> {
                     Doc::Text(o.text)
                 }
                 OdfKind::Sheets => {
-                    info.push((tr("Листов").into(), o.sheets.len().to_string()));
+                    info.push((tr("Листов").into(), o.total.to_string()));
                     Doc::Sheets(o.sheets)
                 }
                 OdfKind::Slides => {
-                    info.push((tr("Слайдов").into(), o.slides.len().to_string()));
+                    info.push((tr("Слайдов").into(), o.total.to_string()));
                     Doc::Slides(o.slides)
                 }
             }
@@ -938,6 +935,21 @@ mod tests {
         let p = make("a.odp", &[("content.xml", d)]);
         let (Doc::Slides(s), _) = load(&p, "odp").unwrap() else { panic!() };
         assert_eq!(s, vec!["One".to_string(), "Two".to_string()]);
+    }
+
+    #[test]
+    fn odf_total_is_independent_of_preview_cap() {
+        for (name, kind, tag, cap) in [
+            ("total.ods", OdfKind::Sheets, "table", MAX_SHEETS),
+            ("total.odp", OdfKind::Slides, "page", MAX_SLIDES),
+        ] {
+            let inner = format!("<{tag}/><{tag}></{tag}>").repeat(cap);
+            let xml = format!("<root>{inner}</root>");
+            let path = make(name, &[("content.xml", &xml)]);
+            let data = odf(&mut ZipReader::open(&path).unwrap(), &kind).unwrap();
+            assert_eq!(data.total, cap * 2);
+            assert_eq!(data.sheets.len() + data.slides.len(), cap);
+        }
     }
 
     #[test]

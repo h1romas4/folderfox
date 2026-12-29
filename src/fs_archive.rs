@@ -534,7 +534,7 @@ pub fn extract(arc: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> 
 
 /// `extract` that fails once more than `limit` bytes would be written.
 pub fn extract_limited(arc: &Path, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
-    extract_limited_observed(arc, inner, dest, limit, &NoObserver).map_err(|e| archive_err_string(e, None))
+    extract_limited_observed(arc, inner, dest, limit, None, &NoObserver).map_err(|e| archive_err_string(e, None))
 }
 
 /// Whether unpacking would strew several items over a folder.
@@ -558,11 +558,35 @@ pub fn inner_totals(arc: &Path, inner: &str) -> Option<(u64, u64)> {
 
 /// `extract` that reports progress to `obs` and stops with
 /// `folderfox_archive::CANCELLED` when it asks to; the file being written is removed.
-pub fn extract_observed(arc: &Path, inner: &str, dest: &Path, obs: &dyn Observer) -> Result<PathBuf, String> {
+pub fn extract_observed(
+    arc: &Path,
+    inner: &str,
+    dest: &Path,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<PathBuf, ArchiveError> {
     if let Some((total, _)) = inner_totals(arc, inner) {
         check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
     }
-    extract_limited_observed(arc, inner, dest, MAX_EXTRACT_BYTES, obs).map_err(|e| archive_err_string(e, None))
+    // A solid 7z stream may have emitted earlier entries before detecting a
+    // missing password. Keep retries private so they never merge with an old
+    // directory or leave a partial tree under a second name.
+    if password.is_none() && kind_of(arc) != Kind::SevenZ {
+        return extract_limited_observed(arc, inner, dest, MAX_EXTRACT_BYTES, None, obs);
+    }
+    if obs.cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+    std::fs::create_dir_all(dest)?;
+    let staging = tempfile::Builder::new().prefix(".folderfox-unpack-").tempdir_in(dest)?;
+    let out = extract_limited_observed(arc, inner, staging.path(), MAX_EXTRACT_BYTES, password, obs)?;
+    if obs.cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+    let name = out.file_name().ok_or_else(|| ArchiveError::Other(tr("недопустимое имя в архиве").to_string()))?;
+    let target = free_name(dest.join(name));
+    folderfox_core::fsmove::rename_no_replace(&out, &target)?;
+    Ok(target)
 }
 
 fn extract_limited_observed(
@@ -570,13 +594,14 @@ fn extract_limited_observed(
     inner: &str,
     dest: &Path,
     limit: u64,
+    password: Option<&str>,
     obs: &dyn Observer,
 ) -> Result<PathBuf, ArchiveError> {
     if obs.cancelled() {
         return Err(ArchiveError::Cancelled);
     }
     match kind_of(arc) {
-        Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, limit, obs),
+        Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, password, limit, obs),
         Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit, obs),
         _ => {}
     }
@@ -607,7 +632,7 @@ fn extract_limited_observed(
         &wanted,
         &|p| out_path(&target, inner, p),
         limit,
-        None,
+        password,
         motw.as_deref(),
         obs,
         None,
@@ -629,7 +654,13 @@ pub fn stem(arc: &Path) -> String {
         .or_else(|| stream_of(&lower).map(|(s, _, _)| s.len()))
         .unwrap_or(0);
     let stem = &name[..name.len() - cut];
-    if stem.is_empty() { name } else { stem.to_string() }
+    if folderfox_archive::is_safe_component(stem) {
+        stem.to_string()
+    } else if folderfox_archive::is_safe_component(&name) {
+        name
+    } else {
+        "archive".into()
+    }
 }
 
 /// A relative path of plain components only.
@@ -771,11 +802,44 @@ pub enum ExtractConflict {
     Cancel,
 }
 
+/// Keep every replacement in insertion order, including duplicate temp paths.
+/// The optional index only answers membership queries under the same lock.
+#[derive(Default)]
+struct PendingReplacements {
+    entries: Vec<(PathBuf, PathBuf)>,
+    temps: Option<std::collections::HashSet<PathBuf>>,
+}
+
+impl PendingReplacements {
+    const LINEAR_LIMIT: usize = 8;
+
+    fn contains(&self, path: &Path) -> bool {
+        match &self.temps {
+            Some(temps) => temps.contains(path),
+            None => self.entries.iter().any(|(tmp, _)| tmp == path),
+        }
+    }
+
+    fn push(&mut self, entry: (PathBuf, PathBuf)) {
+        if let Some(temps) = &mut self.temps {
+            temps.insert(entry.0.clone());
+        }
+        self.entries.push(entry);
+        if self.temps.is_none() && self.entries.len() > Self::LINEAR_LIMIT {
+            self.temps = Some(self.entries.iter().map(|(tmp, _)| tmp.clone()).collect());
+        }
+    }
+
+    fn take(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(self).entries
+    }
+}
+
 /// State of an interactive extraction: answers conflicts, remaps entries
 /// below renamed folders, and remembers files waiting for their atomic replace.
 struct ExtractResolver<'a> {
     on_conflict: &'a dyn Fn(&str, &Path) -> ExtractConflict,
-    pending: Mutex<Vec<(PathBuf, PathBuf)>>,
+    pending: Mutex<PendingReplacements>,
     dirs: Mutex<HashMap<PathBuf, PathBuf>>,
     skipped: Mutex<std::collections::HashSet<PathBuf>>,
     cancelled: std::sync::atomic::AtomicBool,
@@ -785,7 +849,7 @@ impl<'a> ExtractResolver<'a> {
     fn new(on_conflict: &'a dyn Fn(&str, &Path) -> ExtractConflict) -> Self {
         Self {
             on_conflict,
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::default(),
             dirs: Mutex::new(HashMap::new()),
             skipped: Mutex::new(std::collections::HashSet::new()),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -798,23 +862,34 @@ impl<'a> ExtractResolver<'a> {
 
     /// Maps a logical destination path through renamed/skipped parent folders.
     fn remap(&self, logical: &Path) -> Option<PathBuf> {
+        // Hashing every ancestor can be quadratic in depth. Scan small tables
+        // and unusually deep paths, and avoid counting depth for empty tables.
+        let mut depth = None;
+        let mut use_index = |len: usize| {
+            len >= 8 && *depth.get_or_insert_with(|| logical.components().take(33).count()) <= 32
+        };
+        // Absolute paths stop at the root, but an empty prefix matches them too.
+        let prefixes = || logical.ancestors().chain(std::iter::once(Path::new("")));
         let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
-        if skipped.iter().any(|p| logical.starts_with(p)) {
+        let skip = if use_index(skipped.len()) {
+            prefixes().any(|p| skipped.contains(p))
+        } else {
+            skipped.iter().any(|p| logical.starts_with(p))
+        };
+        if skip {
             return None;
         }
         drop(skipped);
         let dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut best: Option<(&PathBuf, &PathBuf, usize)> = None;
-        for (from, to) in dirs.iter() {
-            if logical.starts_with(from) {
-                let depth = from.components().count();
-                if best.is_none_or(|(_, _, d)| depth > d) {
-                    best = Some((from, to, depth));
-                }
-            }
-        }
+        let best = if use_index(dirs.len()) {
+            prefixes().find_map(|p| dirs.get_key_value(p))
+        } else {
+            dirs.iter()
+                .filter(|(from, _)| logical.starts_with(from))
+                .max_by_key(|(from, _)| from.components().count())
+        };
         match best {
-            Some((from, to, _)) => {
+            Some((from, to)) => {
                 let rest = logical.strip_prefix(from).unwrap_or_else(|_| Path::new(""));
                 if rest.as_os_str().is_empty() {
                     Some(to.clone())
@@ -845,7 +920,7 @@ impl<'a> ExtractResolver<'a> {
         }
         let Some(actual) = self.remap(logical) else { return Ok(None) };
         // A hidden replacement temp is reserved for its own entry.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(tmp, _)| tmp == &actual) {
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains(&actual) {
             return Ok(Some(actual));
         }
         let meta = match std::fs::symlink_metadata(&actual) {
@@ -896,7 +971,7 @@ impl<'a> ExtractResolver<'a> {
 
     fn cleanup(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (tmp, _) in pending.drain(..) {
+        for (tmp, _) in pending.take() {
             let _ = std::fs::remove_file(tmp);
         }
     }
@@ -904,8 +979,7 @@ impl<'a> ExtractResolver<'a> {
     /// Atomically moves finished replacement temps over their targets. Any
     /// leftover temp is removed on error, so the old files stay untouched.
     fn finalize(&self, motw: Option<&[u8]>) -> Result<(), ArchiveError> {
-        let pending: Vec<(PathBuf, PathBuf)> =
-            std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
         for (i, (tmp, target)) in pending.iter().enumerate() {
             // Never follow or replace a symlink/folder that appeared meanwhile.
             let target_now = match std::fs::symlink_metadata(target) {
@@ -1593,6 +1667,16 @@ fn add_with(
     add_with_named(arc, inner_dir, &items, &[], level, password, obs, record_window)
 }
 
+// Keep short replacement lists allocation-free. Only exact matches use this index.
+fn replacement_lookup(paths: &[String]) -> impl Fn(&str) -> bool + '_ {
+    let index = (paths.len() > 8)
+        .then(|| paths.iter().map(String::as_str).collect::<std::collections::HashSet<_>>());
+    move |path| match &index {
+        Some(set) => set.contains(path),
+        None => paths.iter().any(|r| path == r),
+    }
+}
+
 /// `add_with` with explicit top-level target names for each source and full
 /// archive-relative file paths (`replaces`) eligible for replacement.
 fn add_with_named(
@@ -1636,7 +1720,7 @@ fn add_with_named(
         add_sevenz(arc, inner_dir, items, &replaces, level, password, obs)?
     } else {
         // A missing archive is a new, empty one (see `create`).
-        let is_requested_replace = |path: &str| replaces.iter().any(|r| path == r);
+        let is_requested_replace = replacement_lookup(&replaces);
         let existing = if arc.exists() { Some(index(arc)?) } else { None };
         let mut taken: BTreeSet<String> = existing
             .as_ref()
@@ -1654,7 +1738,7 @@ fn add_with_named(
             .filter(|r| planned_tops.contains(r.as_str()))
             .cloned()
             .collect();
-        let is_replaced = |path: &str| effective_replaces.iter().any(|r| path == r);
+        let is_replaced = replacement_lookup(&effective_replaces);
         // A replaced archive is first rewritten without the old entries so the
         // append below leaves exactly one entry per path.
         let filtered = if let Some(existing) = &existing
@@ -1700,6 +1784,7 @@ fn add_with_named(
             let _ = std::fs::remove_file(path);
         }
         replaced?;
+        drop(is_replaced);
         (tops, effective_replaces)
     };
     if !effective_replaces.is_empty() {
@@ -1818,7 +1903,7 @@ fn add_sevenz(
     } else {
         None
     };
-    let is_requested_replace = |path: &str| replaces.iter().any(|r| path == r);
+    let is_requested_replace = replacement_lookup(replaces);
     let mut taken: BTreeSet<String> = raw_existing
         .as_ref()
         .map(|items| {
@@ -1836,15 +1921,12 @@ fn add_sevenz(
         .filter(|r| planned_tops.contains(r.as_str()))
         .cloned()
         .collect();
-    let existing = raw_existing.map(|items| {
-        items
-            .iter()
-            .filter(|i| !effective_replaces.iter().any(|r| i.path == *r))
-            .cloned()
-            .collect::<Vec<Item>>()
-    });
     let staging = part_of(arc, "sevenzadd");
     let result = (|| -> Result<(Vec<String>, Vec<String>), String> {
+        let is_replaced = replacement_lookup(&effective_replaces);
+        let existing = raw_existing.map(|items| {
+            items.iter().filter(|i| !is_replaced(&i.path)).cloned().collect::<Vec<Item>>()
+        });
         let new_names: std::collections::HashSet<String> =
             new_plan.iter().filter(|(_, n)| !n.ends_with('/')).map(|(_, n)| n.clone()).collect();
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
@@ -1856,7 +1938,7 @@ fn add_sevenz(
             let unpack_skipped = SkipCounts::default();
             let wanted = |raw: &str| {
                 let c = clean(raw);
-                if effective_replaces.iter().any(|r| c == *r) {
+                if is_replaced(&c) {
                     return None;
                 }
                 if let Some(why) = unsafe_reason(&c) {
@@ -1937,6 +2019,7 @@ fn add_sevenz(
             return Err(e);
         }
         replace_archive(arc, Ok(created))?;
+        drop(is_replaced);
         Ok((new_tops, effective_replaces))
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -2039,9 +2122,20 @@ fn clean_inners(inners: &[String]) -> Result<Vec<String>, String> {
 pub fn remove_totals(arc: &Path, inners: &[String]) -> (u64, u64) {
     let inners: Vec<String> = inners.iter().map(|i| clean(i)).collect();
     index(arc).map_or((0, 0), |items| {
+        // A short linear scan costs less than hashing every path component.
+        let selected = (inners.len() > 16).then(|| {
+            inners.iter().map(String::as_str).collect::<std::collections::HashSet<_>>()
+        });
+        let excluded = |path: &str| {
+            // Bound prefix hashing for unusually deep archive paths.
+            let Some(names) = selected.as_ref().filter(|_| path.len() <= 1024) else {
+                return inners.iter().any(|n| is_under(path, n));
+            };
+            names.contains(path) || path.match_indices('/').any(|(pos, _)| names.contains(&path[..pos]))
+        };
         items
             .iter()
-            .filter(|i| !i.is_dir && !inners.iter().any(|n| is_under(&i.path, n)))
+            .filter(|i| !i.is_dir && !excluded(&i.path))
             .fold((0u64, 0u64), |(b, n), i| (b.saturating_add(i.size), n + 1))
     })
 }
@@ -2690,6 +2784,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_matches_ordered_scan() {
+        let mut pending = PendingReplacements::default();
+        for count in [0, 8, 9, 64, 1] {
+            let mut expected = Vec::new();
+            for i in 0..count {
+                let entry = (PathBuf::from(format!("dir/tmp-{}", i % 13)), PathBuf::from(format!("target-{i}")));
+                pending.push(entry.clone());
+                expected.push(entry);
+                for j in 0..15 {
+                    let path = PathBuf::from(format!("dir/./tmp-{j}"));
+                    assert_eq!(pending.contains(&path), expected.iter().any(|(tmp, _)| tmp == &path));
+                }
+                assert!(!pending.contains(&expected[i].1));
+            }
+            assert_eq!(pending.temps.is_some(), count > PendingReplacements::LINEAR_LIMIT);
+            assert_eq!(pending.take(), expected);
+            assert!(!pending.contains(Path::new("dir/tmp-0")));
+            assert!(pending.temps.is_none());
+        }
+    }
+
+    #[test]
     fn parallel_zip_extraction_and_aes_password() {
         let dir = std::env::temp_dir().join(format!("folderfox-arc-par-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2754,7 +2870,11 @@ mod tests {
         add(&tgz, "", &[dir.join("src/sub")]).unwrap();
         let names: Vec<String> = index(&tgz).unwrap().iter().map(|i| i.path.clone()).collect();
         assert!(names.contains(&"keep.txt".to_string()) && names.contains(&"sub/b.txt".to_string()));
-        assert!(!part_of(&tgz, "folderfox-tar").exists() && !part_of(&tgz, "folderfox-part").exists());
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(!(name.starts_with(".t.tar.gz.") && name.ends_with(".tmp")), "leftover {name}");
+        }
         // 7z is writable too now (adding re-packs the archive; see `adds_into_7z_and_accepts_drops`).
         assert!(writable(&dir.join("t.7z")));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2867,6 +2987,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn extraction_stem_is_a_normal_component() {
+        for name in ["...zip", "..7z", "...tar.gz", "...iso", ".zip", "...rar"] {
+            let folder = stem(Path::new(name));
+            assert!(matches!(Path::new(&folder).components().next(), Some(Component::Normal(_))));
+        }
+        assert_eq!(stem(Path::new("work.tar.gz")), "work");
     }
 
     #[test]
@@ -3154,6 +3283,10 @@ mod tests {
         std::fs::write(out.join("a.txt"), "old").unwrap();
         extract_all(&zip_path, &out, false).unwrap();
         assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        let files = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(files.len(), 2);
+        let copy = files.iter().find(|p| **p != out.join("a.txt")).unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), b"zip");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -90,7 +90,7 @@ pub fn list_trash() -> Result<(Vec<TrashItem>, TrashSummary), String> {
         sum.items += s.items;
         sum.bytes = sum.bytes.saturating_add(s.bytes);
     }
-    items.sort_by_key(|a: &TrashItem| a.name.to_lowercase());
+    items.sort_by_cached_key(|a: &TrashItem| a.name.to_lowercase());
     Ok((items, sum))
 }
 
@@ -496,23 +496,34 @@ pub(crate) fn empty_trash_at(
         return Ok(());
     }
     let mut payloads: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&files_dir) {
-        payloads.extend(rd.flatten().map(|e| e.path()));
+    match std::fs::read_dir(&files_dir) {
+        Ok(rd) => {
+            for entry in rd {
+                payloads.push(entry.map_err(|e| e.to_string())?.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     // Stop on cancel or error before touching the info files.
     fast_delete_progress(&payloads, stop, total, done)?;
     let mut infos: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&info_dir) {
-        for entry in rd.flatten() {
-            let info_path = entry.path();
-            let Some(base) = payload_name_of_info(&entry.file_name()) else { continue };
-            let payload = files_dir.join(base);
-            let gone = std::fs::symlink_metadata(&payload)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            if gone {
-                infos.push(info_path);
+    match std::fs::read_dir(&info_dir) {
+        Ok(rd) => {
+            for entry in rd {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let info_path = entry.path();
+                let Some(base) = payload_name_of_info(&entry.file_name()) else { continue };
+                let payload = files_dir.join(base);
+                let gone = std::fs::symlink_metadata(&payload)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if gone {
+                    infos.push(info_path);
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     if !infos.is_empty() {
         fast_delete_progress(&infos, stop, total, done)?;

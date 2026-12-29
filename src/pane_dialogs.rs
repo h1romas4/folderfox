@@ -315,6 +315,88 @@ pub(crate) fn confirm_empty_trash(
     });
 }
 
+/// Shared by full extraction and queued copies of individual members.
+/// Deliver exactly one answer, including cancellation by Esc or dismissal.
+pub(crate) fn archive_password_dialog(
+    label: String,
+    wrong_attempt: bool,
+    window: &mut Window,
+    cx: &mut App,
+    answer: impl FnOnce(Option<String>, &mut Window, &mut App) + 'static,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль архива")).masked(true));
+    let hint = if wrong_attempt {
+        tr("Неверный пароль. Попробуйте ещё раз.")
+    } else {
+        tr("Архив зашифрован. Введите пароль для распаковки:")
+    };
+    let finish = {
+        let input = input.clone();
+        let callback = std::cell::RefCell::new(Some(answer));
+        Rc::new(move |submit: bool, window: &mut Window, cx: &mut App| {
+            let Some(answer) = callback.take() else { return };
+            let password = submit.then(|| input.read(cx).value().to_string());
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+            if submit {
+                window.close_dialog(cx);
+            }
+            answer(password, window, cx);
+        })
+    };
+    let first_render = Cell::new(true);
+    window.open_centered(cx, move |dialog, window, cx| {
+        if first_render.replace(false) {
+            input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        let (key, ok, button) = (finish.clone(), finish.clone(), finish.clone());
+        let (esc, close, cancel) = (finish.clone(), finish.clone(), finish.clone());
+        dialog
+            .title(trf("Пароль: {}", &[&label]))
+            .w(crate::ui::s(420.))
+            .on_ok(move |_, window, cx| {
+                ok(true, window, cx);
+                false
+            })
+            .on_cancel(move |_, window, cx| {
+                esc(false, window, cx);
+                true
+            })
+            .on_close(move |_, window, cx| close(false, window, cx))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(hint))
+                    .child(
+                        div()
+                            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "enter" {
+                                    key(true, window, cx);
+                                }
+                            })
+                            .child(Input::new(&input).mask_toggle()),
+                    ),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("arc-pw-cancel").small().label(tr("Отмена")).on_click(
+                        move |_, window, cx| {
+                            cancel(false, window, cx);
+                            window.close_dialog(cx);
+                        },
+                    ))
+                    .child(
+                        Button::new("arc-pw-ok")
+                            .small()
+                            .primary()
+                            .label(tr("Распаковать"))
+                            .on_click(move |_, window, cx| button(true, window, cx)),
+                    ),
+            )
+    });
+}
+
 impl FilePane {
     pub(crate) fn on_delete(&mut self, _: &DeleteToTrash, window: &mut Window, cx: &mut Context<Self>) {
         if self.in_trash() {
@@ -782,78 +864,16 @@ impl FilePane {
         cx: &mut Context<Self>,
     ) {
         let pane_weak = cx.weak_entity();
-        let pw_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль архива")).masked(true));
         let label = match archives.as_slice() {
             [one] => fs::display_name(one),
             many => trf("архивов: {}", &[&many.len()]),
         };
-        let hint = if wrong_attempt {
-            tr("Неверный пароль. Попробуйте ещё раз.")
-        } else {
-            tr("Архив зашифрован. Введите пароль для распаковки:")
-        };
-        let submitted = Rc::new(Cell::new(false));
-        let submit = {
-            let pane = pane_weak.clone();
-            let input = pw_input.clone();
-            let archives = archives.clone();
-            let submitted = submitted.clone();
-            Rc::new(move |window: &mut Window, cx: &mut App| {
-                if submitted.replace(true) {
-                    return;
-                }
-                let pwd = input.read(cx).value().to_string();
-                window.close_dialog(cx);
-                let _ = pane.update(cx, |p, cx| {
-                    p.unpack_with_password(archives.clone(), dest.clone(), subfolder, Some(pwd), window, cx);
+        archive_password_dialog(label, wrong_attempt, window, cx, move |answer, window, cx| {
+            if let Some(password) = answer {
+                let _ = pane_weak.update(cx, |p, cx| {
+                    p.unpack_with_password(archives, dest, subfolder, Some(password), window, cx);
                 });
-            })
-        };
-        let first_render = Cell::new(true);
-        window.open_centered(cx, move |dialog, window, cx| {
-            if first_render.replace(false) {
-                pw_input.update(cx, |s, cx| s.focus(window, cx));
             }
-            let input_key = pw_input.clone();
-            let (submit_key, submit_ok, submit_btn) = (submit.clone(), submit.clone(), submit.clone());
-            dialog
-                .title(trf("Пароль: {}", &[&label]))
-                .w(crate::ui::s(420.))
-                .on_ok(move |_, window, cx| {
-                    submit_ok(window, cx);
-                    false
-                })
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_sm().child(hint))
-                        .child(
-                            div()
-                                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                                    if ev.keystroke.key == "enter" {
-                                        submit_key(window, cx);
-                                    }
-                                })
-                                .child(Input::new(&input_key).mask_toggle()),
-                        ),
-                )
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(Button::new("arc-pw-cancel").small().label(tr("Отмена")).on_click(
-                            |_, window, cx| window.close_dialog(cx),
-                        ))
-                        .child(
-                            Button::new("arc-pw-ok")
-                                .small()
-                                .primary()
-                                .label(tr("Распаковать"))
-                                .on_click(move |_, window, cx| {
-                                    submit_btn(window, cx);
-                                }),
-                        ),
-                )
         });
     }
 

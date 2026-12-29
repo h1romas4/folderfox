@@ -404,18 +404,6 @@ pub fn split_rel(rel_path: &str) -> (&str, &str) {
     }
 }
 
-/// Finds the item at `rel_path` by listing its folder.
-pub fn find_entry(profile: &CloudProfile, rel_path: &str) -> Result<RemoteEntry, String> {
-    let (parent, name) = split_rel(rel_path);
-    if name.is_empty() {
-        return Err("корень облака не является элементом".into());
-    }
-    list(profile, parent)?
-        .into_iter()
-        .find(|e| e.name == name)
-        .ok_or_else(|| format!("не найдено: {name}"))
-}
-
 /// Immich only: downloads the server-made thumbnail of `entry` to
 /// `local_dest` (a small image). Other kinds have none.
 pub fn download_thumbnail(profile: &CloudProfile, entry: &RemoteEntry, local_dest: &Path) -> Result<(), String> {
@@ -695,12 +683,26 @@ fn is_local_host(host: &str) -> bool {
 
 /// Percent-encodes one path segment (RFC 3986 unreserved characters kept).
 pub(crate) fn pct_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+    if s.bytes().all(is_unreserved) {
+        return s.to_owned();
+    }
+    encode_bytes(s.as_bytes())
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+fn encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if is_unreserved(b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
         }
     }
     out

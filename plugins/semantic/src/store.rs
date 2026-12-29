@@ -126,10 +126,16 @@ impl VectorStore {
         match Self::try_load(path) {
             Ok(store) => store,
             Err(_) => {
-                // If loading failed without a valid snapshot, isolate any corrupt
-                // `.wal` so subsequent appends do not land behind unreadable bytes.
+                // Only quarantine `.wal` if the base snapshot itself is missing;
+                // when `index.bin` failed to load, keep the `.wal` intact so a
+                // future fix or manual recovery does not lose committed records.
                 let mut store = Self::new(VECTOR_DIM);
+                let base_present = path.try_exists().unwrap_or(true);
                 let wal = wal_path(path);
+                if base_present {
+                    store.wal_poisoned = true;
+                    return store;
+                }
                 match wal.try_exists() {
                     Ok(false) => {}
                     Ok(true) => {
@@ -555,11 +561,13 @@ impl VectorStore {
         // unreadable `.wal` file on disk; use `clear_disk` to remove files.
     }
 
-    /// Clears in-memory state and removes the on-disk snapshot and `.wal` file.
-    /// Clears `wal_poisoned` only if `try_exists()` confirms the `.wal` file is
-    /// actually absent or was removed/quarantined.
+    /// Keep the in-memory index and journal intact if the snapshot is locked.
     pub fn clear_disk(&mut self, index_path: &Path) -> Result<(), String> {
-        self.clear();
+        match fs::remove_file(index_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to remove index snapshot: {e}")),
+        }
         let wal = wal_path(index_path);
         let wal_res = match wal.try_exists() {
             Ok(false) => Ok(()),
@@ -572,11 +580,9 @@ impl VectorStore {
             }
             Err(e) => Err(format!("failed to verify WAL absence: {e}")),
         };
-        if index_path.try_exists().unwrap_or(false) {
-            let _ = fs::remove_file(index_path);
-        }
         match wal_res {
             Ok(()) => {
+                self.clear();
                 self.wal_poisoned = false;
                 Ok(())
             }
@@ -630,7 +636,7 @@ impl VectorStore {
         }
     }
 
-    /// Upserts `file` in memory, appends a delta record to `<index_path>.wal`,
+    /// Appends a delta record to `<index_path>.wal`, upserts `file` in memory,
     /// and compacts automatically once the WAL reaches [`WAL_COMPACT_RECORDS`]
     /// or [`WAL_COMPACT_BYTES`]. Returns `Ok(true)` if compaction ran.
     pub fn upsert_file_wal(
@@ -641,18 +647,16 @@ impl VectorStore {
     ) -> Result<bool, String> {
         let mut wal_chunks = Vec::with_capacity(new_chunks.len());
         let mut wal_vectors = Vec::with_capacity(new_chunks.len() * self.dim);
-        let mut valid_chunks = Vec::with_capacity(new_chunks.len());
-        for (snippet, location, vec) in new_chunks {
-            if vec.len() != self.dim {
-                continue;
+        for (snippet, location, vec) in &new_chunks {
+            if vec.len() != self.dim || !vec.iter().all(|n| n.is_finite()) {
+                return Err("invalid embedding vector".into());
             }
             wal_chunks.push((snippet.clone(), location.clone()));
-            wal_vectors.extend_from_slice(&vec);
-            valid_chunks.push((snippet, location, vec));
+            wal_vectors.extend_from_slice(vec);
         }
-        self.upsert_file(file.clone(), valid_chunks);
         let wal = wal_path(index_path);
         self.append_wal(&wal, &file, &wal_chunks, &wal_vectors)?;
+        self.upsert_file(file, new_chunks);
         if self.needs_compaction() {
             self.compact(index_path)?;
             return Ok(true);
@@ -769,13 +773,25 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     crc
 }
@@ -1349,6 +1365,41 @@ mod tests {
         assert_eq!(store.chunk_count(), 1, "chunks with VECTOR_DIM must not be dropped");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_removal_failure_keeps_journal_and_in_memory_index() {
+        let dir = scratch("locked-snapshot");
+        let index = dir.join("index.bin");
+        let mut store = VectorStore::new(1);
+        let file = IndexedFile { path: dir.join("sample.txt"), size: 2, mtime_secs: 1, kind: "text".into() };
+        store.upsert_file_wal(&index, file, vec![("ok".into(), "L1".into(), vec![1.0])]).unwrap();
+        fs::create_dir(&index).unwrap();
+        assert!(store.clear_disk(&index).is_err());
+        assert_eq!(store.chunk_count(), 1);
+        assert!(wal_path(&index).is_file());
+        fs::remove_dir(&index).unwrap();
+        store.clear_disk(&index).unwrap();
+        assert_eq!(store.chunk_count(), 0);
+        assert!(!wal_path(&index).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bad_vector_or_failed_append_does_not_update_fingerprint() {
+        let dir = scratch("invalid-embedding");
+        let index = dir.join("index.bin");
+        let mut store = VectorStore::new(1);
+        let file = IndexedFile { path: dir.join("sample.txt"), size: 2, mtime_secs: 1, kind: "text".into() };
+        for invalid in [vec![], vec![f32::NAN], vec![1.0, 0.0]] {
+            let chunks = vec![("ok".into(), "L1".into(), vec![1.0]), ("bad".into(), "L2".into(), invalid)];
+            assert!(store.upsert_file_wal(&index, file.clone(), chunks).is_err());
+            assert_eq!(store.file_count(), 0);
+        }
+        fs::create_dir(wal_path(&index)).unwrap();
+        assert!(store.upsert_file_wal(&index, file, vec![("ok".into(), "L1".into(), vec![1.0])]).is_err());
+        assert_eq!(store.file_count(), 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

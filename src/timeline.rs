@@ -240,6 +240,12 @@ fn local(t: SystemTime) -> NaiveDateTime {
     DateTime::<Local>::from(t).naive_local()
 }
 
+/// MediaInfo::local_unix encodes the camera's wall clock as UTC. Applying
+/// the viewer's time zone here would move some shots to a different day.
+fn capture_time(local_unix: i64) -> Option<NaiveDateTime> {
+    DateTime::from_timestamp(local_unix, 0).map(|t| t.naive_utc())
+}
+
 /// "Сегодня", "Вчера", "Пятница", "Пн, 30 ноя", "Пн, 30 ноя 2025".
 fn day_label(day: NaiveDate, today: NaiveDate) -> String {
     let ago = (today - day).num_days();
@@ -373,7 +379,7 @@ impl FilePane {
                 let Some(m) = media.as_ref().and_then(|m| m.get(&e.name)) else { continue };
                 let known = self.timeline.shots.entry(e.key()).or_default();
                 known.aspect = m.aspect().or(known.aspect);
-                known.taken = m.local_unix.and_then(|t| DateTime::from_timestamp(t, 0)).map(|t| t.naive_utc());
+                known.taken = m.local_unix.and_then(capture_time);
                 known.secs = m.secs;
             }
             self.timeline.shots_rev += 1;
@@ -1036,6 +1042,15 @@ mod tests {
 
     fn day(n: u64) -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 12, 10).unwrap() - Days::new(n)
+    }
+
+    #[test]
+    fn cloud_capture_keeps_the_camera_day_at_midnight() {
+        for hour in [0, 23] {
+            let taken = day(0).and_hms_opt(hour, 30, 0).unwrap();
+            assert_eq!(super::capture_time(taken.and_utc().timestamp()), Some(taken));
+        }
+        assert_eq!(super::capture_time(i64::MAX), None);
     }
 
     fn items(days: &[&[f32]]) -> Vec<Item> {

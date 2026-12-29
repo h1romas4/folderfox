@@ -535,9 +535,9 @@ pub enum FromPlugin {
     },
 }
 
-/// Writes one message; false once FolderFox is gone.
+/// Writes one message; false if serialization fails or FolderFox is gone.
 pub fn send(msg: &FromPlugin) -> bool {
-    let Ok(mut line) = serde_json::to_string(msg) else { return true };
+    let Ok(mut line) = serde_json::to_string(msg) else { return false };
     line.push('\n');
     let mut out = std::io::stdout().lock();
     out.write_all(line.as_bytes()).and_then(|_| out.flush()).is_ok()

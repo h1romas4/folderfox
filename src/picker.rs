@@ -340,10 +340,10 @@ fn check_open_paths(
     filter: Option<Filter>,
     navigate_single_dir: bool,
 ) -> OpenCheck {
-    if navigate_single_dir && paths.len() == 1 && paths[0].is_dir() {
+    if navigate_single_dir && paths.len() == 1 && !crate::cloud_vfs::is_cloud(&paths[0]) && paths[0].is_dir() {
         return OpenCheck::Navigate(paths[0].clone());
     }
-    let mut paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    let mut paths: Vec<PathBuf> = paths.into_iter().filter(|p| crate::cloud_vfs::is_cloud(p) || p.is_file()).collect();
     if paths.is_empty() {
         return OpenCheck::Notify(tr("Выберите файл").to_string());
     }
@@ -606,7 +606,23 @@ impl PickerRoot {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { check_open_paths(paths, multiple, filter, navigate_single_dir) })
+                .spawn(async move {
+                    // Check filters against the original names, before adding cache suffixes.
+                    let mut paths = match check_open_paths(paths, multiple, filter, navigate_single_dir) {
+                        OpenCheck::Accept(paths) => paths,
+                        other => return other,
+                    };
+                    for path in &mut paths {
+                        if crate::cloud_vfs::is_cloud(path) {
+                            match crate::ops::cloud_fetch_job(path.clone()).await {
+                                Ok(Ok(local)) if local.is_file() => *path = local,
+                                Ok(Err(e)) => return OpenCheck::Notify(crate::i18n::say(&e).to_string()),
+                                _ => return OpenCheck::Notify(tr("Выберите файл").to_string()),
+                            }
+                        }
+                    }
+                    OpenCheck::Accept(paths)
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.checking = false;
@@ -647,6 +663,20 @@ impl PickerRoot {
                 let mut paths = pane.read(cx).selected_paths();
                 if paths.is_empty() {
                     paths.extend(pane.read(cx).cursor_item().map(|(p, _)| p));
+                }
+                if paths.len() == 1 && crate::cloud_vfs::is_cloud(&paths[0]) {
+                    let is_folder = {
+                        let p = pane.read(cx);
+                        if p.selected_entries().is_empty() {
+                            p.cursor_item().is_some_and(|(_, e)| e.is_dir)
+                        } else {
+                            p.selected_entries().first().is_some_and(|e| e.is_dir)
+                        }
+                    };
+                    if is_folder {
+                        pane.update(cx, |p, cx| p.navigate(paths.remove(0), window, cx));
+                        return;
+                    }
                 }
                 self.begin_open_check(paths, true, window, cx);
             }
@@ -1160,6 +1190,9 @@ mod tests {
 
     #[test]
     fn open_checks_validate_files_and_single_directory_navigation() {
+        let cloud = PathBuf::from("cloud://test/report.pdf");
+        assert!(matches!(check_open_paths(vec![cloud.clone()], false, Some(f(&[(0, "report.pdf")])), true),
+            OpenCheck::Accept(paths) if paths == [cloud]));
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();

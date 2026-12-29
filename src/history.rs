@@ -378,26 +378,94 @@ fn path_collides(entry_path: &Path, replaced: &[PathBuf]) -> bool {
     let ek = crate::util::path_key(entry_path);
     replaced.iter().any(|r| {
         let rk = crate::util::path_key(r);
-        ek == rk || entry_path.starts_with(r) || r.starts_with(entry_path)
+        ek == rk || crate::util::path_starts_with(entry_path, r) || crate::util::path_starts_with(r, entry_path)
     })
 }
 
-fn strip_replaced(entry: UndoEntry, replaced: &[PathBuf]) -> Option<UndoEntry> {
-    if replaced.is_empty() {
+// Keep the same component comparison in the linear and indexed paths.
+#[cfg(windows)]
+type ReplacementComponent<'a> = String;
+#[cfg(not(windows))]
+type ReplacementComponent<'a> = std::path::Component<'a>;
+
+fn replacement_components(path: &Path) -> impl Iterator<Item = ReplacementComponent<'_>> {
+    #[cfg(windows)]
+    return path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+    #[cfg(not(windows))]
+    path.components()
+}
+
+enum ReplacedPaths<'a> {
+    Linear(&'a [PathBuf]),
+    Indexed {
+        keys: HashSet<String>,
+        edges: HashMap<(usize, ReplacementComponent<'a>), usize>,
+        terminal: Vec<bool>,
+    },
+}
+
+impl<'a> ReplacedPaths<'a> {
+    fn new(paths: &'a [PathBuf]) -> Self {
+        if paths.len() <= 8 {
+            return Self::Linear(paths);
+        }
+        let mut keys = HashSet::with_capacity(paths.len());
+        let mut edges = HashMap::with_capacity(paths.len());
+        let mut terminal = vec![false];
+        for path in paths {
+            keys.insert(crate::util::path_key(path));
+            let mut node = 0;
+            for component in replacement_components(path) {
+                node = *edges.entry((node, component)).or_insert_with(|| {
+                    terminal.push(false);
+                    terminal.len() - 1
+                });
+            }
+            terminal[node] = true;
+        }
+        Self::Indexed { keys, edges, terminal }
+    }
+
+    fn collides(&self, path: &Path) -> bool {
+        match self {
+            Self::Linear(paths) => path_collides(path, paths),
+            Self::Indexed { keys, edges, terminal } => {
+                if keys.contains(&crate::util::path_key(path)) {
+                    return true;
+                }
+                let mut node = 0;
+                for component in replacement_components(path) {
+                    if terminal[node] {
+                        return true;
+                    }
+                    let Some(&next) = edges.get(&(node, component)) else {
+                        return false;
+                    };
+                    node = next;
+                }
+                // The entry is itself a prefix of some replacement.
+                true
+            }
+        }
+    }
+}
+
+fn strip_replaced(entry: UndoEntry, replaced: &ReplacedPaths<'_>) -> Option<UndoEntry> {
+    if matches!(replaced, ReplacedPaths::Linear([])) {
         return Some(entry);
     }
     match entry {
-        UndoEntry::Rename { ref to, .. } if path_collides(to, replaced) => None,
-        UndoEntry::NewFile { ref path, .. } if path_collides(path, replaced) => None,
+        UndoEntry::Rename { ref to, .. } if replaced.collides(to) => None,
+        UndoEntry::NewFile { ref path, .. } if replaced.collides(path) => None,
         UndoEntry::BatchRename(mut pairs) => {
-            pairs.retain(|(_, to)| !path_collides(to, replaced));
+            pairs.retain(|(_, to)| !replaced.collides(to));
             (!pairs.is_empty()).then_some(UndoEntry::BatchRename(pairs))
         }
         UndoEntry::BatchRenameBack { pairs, current } => {
             let mut kept_pairs = Vec::with_capacity(pairs.len());
             let mut kept_cur = Vec::with_capacity(current.len());
             for (p, c) in pairs.into_iter().zip(current.into_iter()) {
-                if !path_collides(&p.1, replaced) && !path_collides(&c, replaced) {
+                if !replaced.collides(&p.1) && !replaced.collides(&c) {
                     kept_pairs.push(p);
                     kept_cur.push(c);
                 }
@@ -405,25 +473,25 @@ fn strip_replaced(entry: UndoEntry, replaced: &[PathBuf]) -> Option<UndoEntry> {
             (!kept_pairs.is_empty()).then_some(UndoEntry::BatchRenameBack { pairs: kept_pairs, current: kept_cur })
         }
         UndoEntry::Move(mut pairs) => {
-            pairs.retain(|(_, dst)| !path_collides(dst, replaced));
+            pairs.retain(|(_, dst)| !replaced.collides(dst));
             (!pairs.is_empty()).then_some(UndoEntry::Move(pairs))
         }
         UndoEntry::MoveBack(mut triples) => {
-            triples.retain(|(_, dst, now)| !path_collides(dst, replaced) && !path_collides(now, replaced));
+            triples.retain(|(_, dst, now)| !replaced.collides(dst) && !replaced.collides(now));
             (!triples.is_empty()).then_some(UndoEntry::MoveBack(triples))
         }
         UndoEntry::MoveMerge { mut moves, created_dirs, pruned_dirs } => {
-            moves.retain(|(_, dst)| !path_collides(dst, replaced));
+            moves.retain(|(_, dst)| !replaced.collides(dst));
             (!moves.is_empty() || !created_dirs.is_empty() || !pruned_dirs.is_empty())
                 .then_some(UndoEntry::MoveMerge { moves, created_dirs, pruned_dirs })
         }
         UndoEntry::MoveMergeBack { mut moves, created_dirs, pruned_dirs } => {
-            moves.retain(|(_, dst, now)| !path_collides(dst, replaced) && !path_collides(now, replaced));
+            moves.retain(|(_, dst, now)| !replaced.collides(dst) && !replaced.collides(now));
             (!moves.is_empty() || !created_dirs.is_empty() || !pruned_dirs.is_empty())
                 .then_some(UndoEntry::MoveMergeBack { moves, created_dirs, pruned_dirs })
         }
         UndoEntry::CopyManifest { mut files, dirs } => {
-            files.retain(|f| !path_collides(&f.path, replaced));
+            files.retain(|f| !replaced.collides(&f.path));
             (!files.is_empty() || !dirs.is_empty()).then_some(UndoEntry::CopyManifest { files, dirs })
         }
         UndoEntry::Partial { reversible, replacements } => Some(UndoEntry::Partial {
@@ -441,12 +509,13 @@ pub fn invalidate_replaced(paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
+    let replaced = ReplacedPaths::new(paths);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
     let old_undo = std::mem::take(&mut s.undo);
     s.undo = old_undo
         .into_iter()
         .filter_map(|se| {
-            strip_replaced(se.entry, paths).map(|entry| ScopedEntry {
+            strip_replaced(se.entry, &replaced).map(|entry| ScopedEntry {
                 id: se.id,
                 window_id: se.window_id,
                 entry,
@@ -457,7 +526,7 @@ pub fn invalidate_replaced(paths: &[PathBuf]) {
     s.redo = old_redo
         .into_iter()
         .filter_map(|se| {
-            strip_replaced(se.entry, paths).map(|entry| ScopedEntry {
+            strip_replaced(se.entry, &replaced).map(|entry| ScopedEntry {
                 id: se.id,
                 window_id: se.window_id,
                 entry,
@@ -748,7 +817,7 @@ pub fn undo_for_window(window_id: u64) -> Result<UndoResult, String> {
     match outcome {
         Ok((inv, res)) => {
             if let Some(inv) = inv
-                && let Some(inv) = strip_replaced(inv, &replaced_during)
+                && let Some(inv) = strip_replaced(inv, &ReplacedPaths::new(&replaced_during))
             {
                 // Only push to redo if no new operation was recorded in THIS window while Undo ran.
                 if s.window_gen(owner_win) == win_gen_before {
@@ -761,7 +830,7 @@ pub fn undo_for_window(window_id: u64) -> Result<UndoResult, String> {
         Err(e) => {
             // Keep failed entry below any newer entries recorded during I/O,
             // stripped of any paths replaced while Undo was running.
-            if let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &replaced_during) {
+            if let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &ReplacedPaths::new(&replaced_during)) {
                 let added = s.record_gen.wrapping_sub(global_gen_before) as usize;
                 let pos = s.undo.len().saturating_sub(added);
                 s.undo.insert(pos, ScopedEntry { id: entry_id, window_id: owner_win, entry: reinsert });
@@ -804,7 +873,7 @@ pub fn redo_for_window(window_id: u64) -> Result<UndoResult, String> {
     match outcome {
         Ok((inv, res)) => {
             if let Some(inv) = inv
-                && let Some(inv) = strip_replaced(inv, &replaced_during)
+                && let Some(inv) = strip_replaced(inv, &ReplacedPaths::new(&replaced_during))
             {
                 let added = s.record_gen.wrapping_sub(global_gen_before) as usize;
                 let pos = s.undo.len().saturating_sub(added);
@@ -818,7 +887,7 @@ pub fn redo_for_window(window_id: u64) -> Result<UndoResult, String> {
         Err(e) => {
             // Do not resurrect cleared redo if a new operation was recorded in THIS window.
             if s.window_gen(owner_win) == win_gen_before
-                && let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &replaced_during)
+                && let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &ReplacedPaths::new(&replaced_during))
             {
                 s.redo.push(ScopedEntry { id: entry_id, window_id: owner_win, entry: reinsert });
                 trim_stack(&mut s.redo);
@@ -1375,6 +1444,53 @@ pub(crate) static TEST_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn replacement_prefixes_ignore_case_and_respect_boundaries() {
+        for count in [1, 9] {
+            let paths = vec![PathBuf::from(r"c:\Users\Me\Docs"); count];
+            let replaced = ReplacedPaths::new(&paths);
+            assert!(replaced.collides(Path::new("C:/users/ME")));
+            assert!(replaced.collides(Path::new("C:/Users/me/DOCS/report")));
+            assert!(!replaced.collides(Path::new("C:/Users/me/DOCS2")));
+        }
+    }
+
+    #[test]
+    fn replacement_index_matches_linear_scan() {
+        let mut cases: Vec<PathBuf> = [
+            "", ".", "./a", "a", "A", "A/b", "a/b", "ab", "a//./b/", "a/b/c",
+            "a/../b", "/", "/a", "/a/b", "é", "É/x", "�", "�/x",
+            r"C:\docs", r"c:\docs\a", r"C:/DOCS", r"C:docs", r"\\host\share\a",
+            r"\\host\share", r"\\?\C:\docs", r"\\?\C:\docs\a",
+        ].into_iter().map(PathBuf::from).collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for bytes in [b"\xff".as_slice(), b"\xfe", b"\xff/x", b"\xfe/x"] {
+                cases.push(std::ffi::OsStr::from_bytes(bytes).into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            cases.push(std::ffi::OsString::from_wide(&[0xd800]).into());
+        }
+        for target in &cases {
+            for n in [0, 1, 8, 9, 32] {
+                let mut paths = vec![target.clone(); n];
+                if n > 1 {
+                    paths[0] = "other/branch".into();
+                }
+                let index = ReplacedPaths::new(&paths);
+                for entry in &cases {
+                    assert_eq!(index.collides(entry), path_collides(entry, &paths),
+                        "entry={entry:?}, target={target:?}, n={n}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn audit9_failed_merge_undo_restores_initial_tree() {

@@ -11,9 +11,9 @@ use std::time::Duration;
 use folderfox_core::propcols::PropValue;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToFileTime};
 use windows::Win32::System::Variant::{
-    VT_FILETIME, VT_I4, VT_I8, VT_LPWSTR, VT_UI4, VT_UI8,
+    PSTF_UTC, VT_FILETIME, VT_I4, VT_I8, VT_LPWSTR, VT_UI4, VT_UI8,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{
     GPS_BESTEFFORT, GPS_NO_OPLOCK, IPropertyDescription, IPropertyDescriptionList,
@@ -126,8 +126,7 @@ pub fn read_file_properties(path: &Path, canonicals: &[String]) -> Vec<PropValue
                 let raw = i64::try_from(pv).unwrap_or(0);
                 PropValue::Number { raw, display }
             } else if vt == VT_FILETIME {
-                let raw = i64::try_from(pv).unwrap_or(0);
-                PropValue::Date { unix_ms: raw, display }
+                date_property(pv, display)
             } else if vt == VT_LPWSTR || !display.is_empty() {
                 PropValue::Text(display)
             } else {
@@ -138,6 +137,42 @@ pub fn read_file_properties(path: &Path, canonicals: &[String]) -> Vec<PropValue
         out
     })
     .unwrap_or_else(|_| vec![PropValue::Empty; canonicals.len()])
+}
+
+fn date_property(value: &PROPVARIANT, display: String) -> PropValue {
+    let Ok(ft) = (unsafe { PropVariantToFileTime(value, PSTF_UTC) }) else {
+        return PropValue::Text(display);
+    };
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    // Divide before subtracting the 1601-to-1970 offset to floor dates before 1970.
+    let unix_ms = (ticks / 10_000) as i64 - 11_644_473_600_000;
+    PropValue::Date { unix_ms, display }
+}
+
+#[test]
+fn filetime_properties_preserve_epoch_and_subsecond_order() {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Com::StructuredStorage::InitPropVariantFromFileTime;
+
+    let read = |ticks: u64| {
+        let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let value = unsafe { InitPropVariantFromFileTime(&ft) }.unwrap();
+        assert_eq!(value.vt(), VT_FILETIME);
+        date_property(&value, "same formatted date".into())
+    };
+    let epoch = 116_444_736_000_000_000;
+    for (ticks, unix_ms) in [
+        (epoch - 1, -1),
+        (epoch, 0),
+        (epoch + 12_345, 1),
+        (133_444_736_001_230_000, 1_700_000_000_123),
+    ] {
+        assert_eq!(read(ticks), PropValue::Date { unix_ms, display: "same formatted date".into() });
+    }
+    let earlier = read(epoch);
+    let later = read(epoch + 12_345);
+    assert!(earlier.cmp_typed(&later, true).is_lt());
+    assert!(earlier.cmp_typed(&later, false).is_gt());
 }
 
 /// A property value that frees what it holds.

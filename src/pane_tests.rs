@@ -307,6 +307,35 @@ mod grid_cache_tests {
     }
 
     #[gpui_kit::test]
+    fn selected_local_files_matches_display_order(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let win = pane_with(0, dir.path(), cx);
+        win.update(cx, |pane, _, _| {
+            let mut entries = numbered(600);
+            entries[1] = Entry::new("..".into(), true, false, 0, None);
+            entries[2] = Entry::new("folder".into(), true, false, 0, None);
+            entries[599] = Entry::new("f0.txt".into(), false, false, 10, None);
+            let l = &mut pane.listing;
+            l.view = Arc::new(entries);
+            l.rows = (0..600).collect();
+            l.rows[3..599].reverse();
+            l.row_index = listing::row_index(&l.view, &l.rows);
+            for (start, stride) in [(0, 1), (0, 13), (500, 2), (599, 1), (600, 1)] {
+                pane.selected = pane.listing.view.iter().skip(start).step_by(stride).map(Entry::key).collect();
+                pane.selected.insert("missing".into());
+                let expected: Vec<_> = pane.selected_entries().into_iter().filter_map(|e| {
+                    let path = pane.entry_path(e);
+                    pane.is_comparable_local_file(&path, e.is_dir).then_some(path)
+                }).collect();
+                for max in [0, 1, 3, 64, 65, usize::MAX] {
+                    let count = if max == 0 { expected.len() } else { max.min(expected.len()) };
+                    assert_eq!(pane.selected_local_files(max), expected[..count]);
+                }
+            }
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
     fn background_sort_keeps_the_cursor_moved_meanwhile(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let win = pane_with(ASYNC_REBUILD_MIN, dir.path(), cx);
@@ -1841,3 +1870,41 @@ mod wave3_ux_tests {
     }
 }
 
+
+#[test]
+fn frozen_order_matches_stable_owned_key_sort() {
+    use super::{Entry, apply_frozen_order};
+    use std::collections::HashMap;
+
+    // Size identifies each occurrence even when keys collide.
+    let mut entries: Vec<_> = ["new", "a", "b", "a", "hidden", "b", "a", "last"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Entry::new(name.into(), false, false, i as u64, None))
+        .collect();
+    entries[6].set_dir("search".into());
+    let mut view = vec![Entry::new("..".into(), true, false, 0, None)];
+    view.extend(entries[1..7].iter().cloned());
+    view.push(Entry::new("removed".into(), false, false, 0, None));
+
+    for rows in [
+        vec![],
+        vec![0, 7, usize::MAX],
+        vec![6, 2, 1, 5, 3, 2],
+        vec![0, 3, 7, 2, 99, 1],
+        vec![5, 6],
+    ] {
+        let mut rank = HashMap::new();
+        for (pos, &i) in rows.iter().enumerate() {
+            if let Some(entry) = view.get(i) {
+                rank.entry(entry.key()).or_insert(pos);
+            }
+        }
+        let mut expected = entries.clone();
+        expected.sort_by_key(|e| rank.get(&e.key()).copied().unwrap_or(usize::MAX));
+        let mut actual = entries.clone();
+        apply_frozen_order(&mut actual, &view, &rows);
+        let ids = |items: &[Entry]| items.iter().map(|e| e.size).collect::<Vec<_>>();
+        assert_eq!(ids(&actual), ids(&expected), "rows {rows:?}");
+    }
+}

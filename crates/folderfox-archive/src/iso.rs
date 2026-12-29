@@ -67,12 +67,12 @@ fn walk<F: FileSystem>(fs: &mut F, obs: &dyn Observer) -> Result<Vec<Node>, Arch
             } else {
                 format!("{prefix}/{name}")
             };
-            let mtime = meta.modified().map(|d| {
+            let mtime = meta.modified().and_then(|d| {
                 let s = d.unix_seconds();
                 if s >= 0 {
-                    UNIX_EPOCH + Duration::from_secs(s as u64)
+                    UNIX_EPOCH.checked_add(Duration::from_secs(s as u64))
                 } else {
-                    UNIX_EPOCH - Duration::from_secs(s.unsigned_abs())
+                    UNIX_EPOCH.checked_sub(Duration::from_secs(s.unsigned_abs()))
                 }
             });
             match meta.file_type() {

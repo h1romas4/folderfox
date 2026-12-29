@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use folderfox_cloud::{CloudKind, CloudProfile, Op, Progress, RemoteEntry};
@@ -208,7 +208,7 @@ fn account_label(key: &str) -> String {
 
 /// The account id for a typed id or name. Reserved `plugin:` keys stay
 /// isolated from ordinary profiles even when the plugin is absent or disabled.
-fn canonical(key: &str) -> String {
+pub(crate) fn canonical(key: &str) -> String {
     if plugin_vfs_id(key).is_some() {
         return key.to_string();
     }
@@ -502,33 +502,61 @@ pub fn dirty_revision_for(account: &str) -> u64 {
 // ---------------------------------------------------------------- listing
 
 type ListedKey = (String, String);
-static LISTED: Mutex<Vec<(ListedKey, Instant, Vec<RemoteEntry>)>> = Mutex::new(Vec::new());
+struct Listing {
+    entries: Vec<RemoteEntry>,
+    index: NameIndex,
+}
+
+static LISTED: Mutex<Vec<(ListedKey, Instant, Listing)>> = Mutex::new(Vec::new());
 const LISTED_KEEP: usize = 24;
 const LISTED_TTL: Duration = Duration::from_secs(120);
 
 /// Remote ids of what the user was shown, per folder (no expiry: it records
 /// what a path meant when it was listed). Immich names are numbered by
 /// listing, so deletes and renames are checked against these ids.
-type SeenDir = (ListedKey, HashMap<String, Option<String>>);
+struct SeenEntry {
+    parent_id: Option<String>,
+    first: usize,
+    remote_id: Option<String>,
+}
+
+type NameIndex = std::sync::Arc<HashMap<String, SeenEntry>>;
+type SeenDir = (ListedKey, NameIndex);
 static SEEN: Mutex<Vec<SeenDir>> = Mutex::new(Vec::new());
 const SEEN_KEEP: usize = 64;
 
-fn remember_ids(key: &ListedKey, entries: &[RemoteEntry]) {
-    let map: HashMap<String, Option<String>> = entries.iter().map(|e| (e.name.clone(), e.remote_id.clone())).collect();
+fn remember_ids(key: &ListedKey, entries: &[RemoteEntry]) -> NameIndex {
+    // Keep the first duplicate for both LISTED and SEEN so cached_entry() and
+    // seen_id() always refer to the same item.
+    let mut map = HashMap::with_capacity(entries.len());
+    for (first, entry) in entries.iter().enumerate() {
+        map.entry(entry.name.clone()).or_insert_with(|| SeenEntry {
+            first,
+            remote_id: entry.remote_id.clone(),
+            parent_id: entry.parent_id.clone(),
+        });
+    }
+    let index = std::sync::Arc::new(map);
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|(k, _)| k != key);
     if g.len() >= SEEN_KEEP {
         g.remove(0);
     }
-    g.push((key.clone(), map));
+    g.push((key.clone(), index.clone()));
+    index
 }
 
 /// The remote id the item at `rel` had when its folder was last listed.
 fn seen_id(account: &str, rel: &str) -> Option<String> {
+    seen_identity(account, rel).map(|pair| pair.0)
+}
+
+fn seen_identity(account: &str, rel: &str) -> Option<(String, Option<String>)> {
     let (dir, name) = folderfox_cloud::split_rel(rel);
     let g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let (_, map) = g.iter().find(|(k, _)| k.0 == account && k.1 == dir)?;
-    map.get(name).cloned().flatten()
+    let seen = map.get(name)?;
+    Some((seen.remote_id.clone()?, seen.parent_id.clone()))
 }
 
 /// The id of a destination folder as listed (Immich albums only).
@@ -569,15 +597,15 @@ pub fn has_previews(path: &Path) -> bool {
 }
 
 fn remember(account: &str, dir_rel: &str, entries: &[RemoteEntry]) {
-    remember_media(&(account.to_string(), dir_rel.trim_matches('/').to_string()), entries);
-    remember_ids(&(account.to_string(), dir_rel.trim_matches('/').to_string()), entries);
-    let mut g = LISTED.lock().unwrap_or_else(|e| e.into_inner());
     let key = (account.to_string(), dir_rel.trim_matches('/').to_string());
+    remember_media(&key, entries);
+    let index = remember_ids(&key, entries);
+    let mut g = LISTED.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|(k, _, _)| *k != key);
     if g.len() >= LISTED_KEEP {
         g.remove(0);
     }
-    g.push((key, Instant::now(), entries.to_vec()));
+    g.push((key, Instant::now(), Listing { entries: entries.to_vec(), index }));
 }
 
 fn cached_entry(account: &str, rel: &str) -> Option<RemoteEntry> {
@@ -587,7 +615,7 @@ fn cached_entry(account: &str, rel: &str) -> Option<RemoteEntry> {
     if at.elapsed() > LISTED_TTL {
         return None;
     }
-    list.iter().find(|e| e.name == name).cloned()
+    list.entries.get(list.index.get(name)?.first).cloned()
 }
 
 /// The item at `rel`, from a recent listing or by listing its folder.
@@ -604,19 +632,22 @@ fn resolve_entry(prof: &CloudProfile, rel: &str) -> Result<RemoteEntry, String> 
     list.into_iter().find(|e| e.name == name).ok_or_else(|| trf("Не найдено: {}", &[&name]))
 }
 
-static FRESH: Mutex<Option<(ListedKey, Instant, Vec<RemoteEntry>)>> = Mutex::new(None);
+// Share the immutable listing across thumbnail workers. Only the matching
+// entry is copied, and its ID/name check runs outside the cache lock.
+type FreshListing = Arc<Vec<RemoteEntry>>;
+static FRESH: Mutex<Option<(ListedKey, Instant, FreshListing)>> = Mutex::new(None);
 
 /// A listing no older than a few seconds (one read serves a batch of items).
-fn fresh_list(prof: &CloudProfile, dir: &str) -> Result<Vec<RemoteEntry>, String> {
+fn fresh_list(prof: &CloudProfile, dir: &str) -> Result<FreshListing, String> {
     let key = (prof.id.clone(), dir.trim_matches('/').to_string());
     if let Some((k, at, list)) = FRESH.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && *k == key
         && at.elapsed() < Duration::from_secs(5)
     {
-        return Ok(list.clone());
+        return Ok(Arc::clone(list));
     }
-    let list = folderfox_cloud::list(prof, dir)?;
-    *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now(), list.clone()));
+    let list = Arc::new(folderfox_cloud::list(prof, dir)?);
+    *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now(), Arc::clone(&list)));
     Ok(list)
 }
 
@@ -625,14 +656,14 @@ fn fresh_list(prof: &CloudProfile, dir: &str) -> Result<Vec<RemoteEntry>, String
 /// name, is refused rather than guessed by name.
 fn resolve_by_id(prof: &CloudProfile, rel: &str) -> Result<RemoteEntry, String> {
     let (dir, name) = folderfox_cloud::split_rel(rel);
-    let want = seen_id(&prof.id, rel).ok_or_else(|| trf("«{}»: элемент не найден в списке, обновите папку", &[&name]))?;
+    let (want, parent) = seen_identity(&prof.id, rel).ok_or_else(|| trf("«{}»: элемент не найден в списке, обновите папку", &[&name]))?;
     let list = fresh_list(prof, dir)?;
-    pick_by_id(&list, name, &want).ok_or_else(|| trf("«{}» изменился на сервере, обновите папку", &[&name]))
+    pick_by_id(&list, name, &want, parent.as_deref()).ok_or_else(|| trf("«{}» изменился на сервере, обновите папку", &[&name]))
 }
 
 /// The entry with `id`, only if it still carries `name`.
-fn pick_by_id(list: &[RemoteEntry], name: &str, id: &str) -> Option<RemoteEntry> {
-    list.iter().find(|e| e.remote_id.as_deref() == Some(id) && e.name == name).cloned()
+fn pick_by_id(list: &[RemoteEntry], name: &str, id: &str, parent: Option<&str>) -> Option<RemoteEntry> {
+    list.iter().find(|e| e.remote_id.as_deref() == Some(id) && e.parent_id.as_deref() == parent && e.name == name).cloned()
 }
 
 fn to_entry(account: &str, e: &RemoteEntry) -> Entry {
@@ -735,14 +766,14 @@ pub fn safe_segment(s: &str) -> String {
     }
 }
 
-/// A short stable hash of the original path (FNV-1a, 8 hex digits).
+/// A short stable hash of the original path (FNV-1a 64-bit, 16 hex digits).
 fn short_hash(account: &str, rel: &str) -> String {
-    let mut h: u32 = 0x811c9dc5;
+    let mut h: u64 = 0xcbf29ce484222325;
     for b in account.bytes().chain(std::iter::once(0)).chain(rel.bytes()) {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{h:08x}")
+    format!("{h:016x}")
 }
 
 /// Where a cloud file is kept under `base` once downloaded. Names are made
@@ -767,6 +798,13 @@ pub fn cache_path_in(base: &Path, account: &str, rel: &str) -> PathBuf {
     p
 }
 
+fn entry_cache_path(base: &Path, account: &str, entry: &RemoteEntry) -> PathBuf {
+    let Some(id) = entry.remote_id.as_deref() else {
+        return cache_path_in(base, account, &entry.rel_path);
+    };
+    cache_path_in(&base.join(short_hash(account, id)), account, &entry.rel_path)
+}
+
 fn cache_root() -> PathBuf {
     dirs::cache_dir()
         .map(|d| d.join("FolderFox").join("cloud"))
@@ -780,7 +818,7 @@ pub fn cache_is_fresh(cached_len: u64, cached_time: Option<SystemTime>, remote_s
     }
     match (cached_time.and_then(|t| t.duration_since(UNIX_EPOCH).ok()), remote_modified) {
         (Some(c), Some(r)) => c.as_secs() as i64 >= r,
-        _ => remote_size > 0,
+        _ => false,
     }
 }
 
@@ -796,7 +834,10 @@ fn stamp_path(copy: &Path) -> PathBuf {
 }
 
 pub fn is_stamp(name: &str) -> bool {
-    name.len() == 15 && name.starts_with('.') && name.ends_with(".stamp")
+    let Some(hex) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".stamp")) else {
+        return false;
+    };
+    matches!(hex.len(), 8 | 16) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn stamp_of(m: &std::fs::Metadata) -> String {
@@ -1234,7 +1275,7 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = entry.name.clone();
     job.total_bytes.store(entry.size, Ordering::Relaxed);
     job.total_files.store(1, Ordering::Relaxed);
-    let dest = cache_path_in(&cache_root(), &prof.id, &entry.rel_path);
+    let dest = entry_cache_path(&cache_root(), &prof.id, &entry);
     if usable_copy(&dest, &entry) {
         job.done_bytes.store(entry.size, Ordering::Relaxed);
         return Ok(dest);
@@ -1383,7 +1424,7 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         return None;
     }
     if prof.kind == CloudKind::Immich {
-        let dest = cache_path_in(&cache_root().join(".thumbs"), &prof.id, &entry.rel_path);
+        let dest = entry_cache_path(&cache_root().join(".thumbs"), &prof.id, &entry);
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
             return Some(dest);
         }
@@ -1400,7 +1441,7 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         }
         return Some(dest);
     }
-    let dest = cache_path_in(&cache_root(), &prof.id, &entry.rel_path);
+    let dest = entry_cache_path(&cache_root(), &prof.id, &entry);
     if usable_copy(&dest, &entry) {
         return Some(dest);
     }
@@ -1765,6 +1806,105 @@ fn same_remote(src_acc: &str, src_rel: &str, dest_acc: &str, dest_rel: &str, nam
     same_remote_for(src_acc, src_rel, dest_acc, dest_rel, name, false)
 }
 
+enum WithinAccount {
+    Complete,
+    KeepBoth,
+    Transfer,
+}
+
+/// Apply the same rules even when a plugin elsewhere in the batch selected
+/// the plugin engine. Both callers have already matched canonical account IDs.
+fn within_account(
+    job: &Job,
+    prof: &CloudProfile,
+    entry: &RemoteEntry,
+    rel: &str,
+    name: &str,
+) -> Result<WithinAccount, String> {
+    let same = same_remote_for(&prof.id, &entry.rel_path, &prof.id, rel, name, prof.kind == CloudKind::Ftp);
+    if same && job.op == FileOp::Copy {
+        return Ok(WithinAccount::KeepBoth);
+    }
+    if prof.kind == CloudKind::Immich {
+        link_immich_photo(job, prof, entry, rel)?;
+    } else if same {
+        job.done_files.fetch_add(1, Ordering::Relaxed);
+    } else {
+        return Ok(WithinAccount::Transfer);
+    }
+    Ok(WithinAccount::Complete)
+}
+
+/// An Immich upload can resolve to the original asset. Within one library
+/// only change membership, never follow an upload with asset deletion.
+fn link_immich_photo(job: &Job, prof: &CloudProfile, entry: &RemoteEntry, rel: &str) -> Result<(), String> {
+    let fail = |e: String| format!("{}: {}", entry.name, describe_err(&e));
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = entry.name.clone();
+    // A displayed name may have been sanitized. Compare folders, not filenames,
+    // so moving within an album can never remove its own membership.
+    if folderfox_cloud::split_rel(&entry.rel_path).0 != rel.trim_matches('/') {
+        folderfox_cloud::link_within(prof, entry, rel, dest_id(prof, rel).as_deref()).map_err(fail)?;
+        if job.op == FileOp::Move {
+            if !job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            folderfox_cloud::unlink_within(prof, entry).map_err(fail)?;
+        }
+    }
+    // The remote-to-remote plan budgeted a download and an upload.
+    let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(entry.size)));
+    job.done_bytes.fetch_add(entry.size, Ordering::Relaxed);
+    job.done_files.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+fn add_transfer_totals(job: &Job, bytes: u64, files: u64) {
+    // A native phase may have already finished in this same job.
+    let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(bytes)));
+    job.total_files.fetch_add(files, Ordering::Relaxed);
+}
+
+/// A native move may have recorded a whole directory for Undo. Once a
+/// download adds a child, undoing that rename would take cloud files with
+/// it. Invalidate the ancestor once per merged root, using the new child's
+/// exact path so that independent file moves remain reversible.
+struct LocalMerges(Option<HashSet<PathBuf>>);
+
+impl LocalMerges {
+    fn new(job: &Job) -> Self {
+        // Only the native phase records a destination before cloud planning.
+        let native_move = job.op == FileOp::Move && job.result_path.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        Self(native_move.then(HashSet::new))
+    }
+
+    fn added(&mut self, job: &Job, path: &Path) {
+        let Some(roots) = &mut self.0 else { return };
+        if path.parent() == Some(job.dest.as_path()) {
+            return;
+        }
+        let Ok(relative) = path.strip_prefix(&job.dest) else { return };
+        let Some(root) = relative.iter().next() else { return };
+        if !roots.contains(Path::new(root)) {
+            crate::history::invalidate_replaced(&[path.to_path_buf()]);
+            roots.insert(PathBuf::from(root));
+        }
+    }
+
+    fn ensure_dir(&mut self, job: &Job, dir: &Path, name: &str) -> Result<(), String> {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(trf("«{}» уже существует и это не папка", &[&name])),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                self.added(job, &path);
+                Ok(())
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
 /// Remote directory listing as exact name -> is-folder. Remote names are
 /// case-sensitive, unlike local Windows names.
 fn folder_names(entries: impl IntoIterator<Item = RemoteEntry>) -> HashMap<String, bool> {
@@ -1778,11 +1918,21 @@ fn folder_kind_for(names: &HashMap<String, bool>, name: &str, case_insensitive: 
     if let Some(&is_dir) = names.get(name) {
         return Some(is_dir);
     }
-    if case_insensitive {
-        let lower = name.to_lowercase();
-        return names.iter().find(|(k, _)| k.to_lowercase() == lower).map(|(_, &is_dir)| is_dir);
+    if !case_insensitive {
+        return None;
     }
-    None
+
+    // Keep one scan: Unicode and ASCII keys can match the same name (e.g. K and K).
+    let lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let query = lower.as_deref().unwrap_or(name);
+    names.iter().find_map(|(key, &is_dir)| {
+        let matches = if key.is_ascii() {
+            key.eq_ignore_ascii_case(query)
+        } else {
+            key.to_lowercase().eq_ignore_ascii_case(query)
+        };
+        matches.then_some(is_dir)
+    })
 }
 
 /// Whether an exact remote name is present in a folder listing.
@@ -1802,6 +1952,7 @@ enum Step {
 
 struct Ctx<'a> {
     job: &'a Job,
+    merges: LocalMerges,
     moving: bool,
     profiles: Option<folderfox_cloud::CloudProfiles>,
     /// Exact remote names with is-folder known to exist in a cloud folder
@@ -1821,7 +1972,23 @@ struct Ctx<'a> {
     dav_prune_noted: bool,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(job: &'a Job) -> Self {
+        Self {
+            job,
+            merges: LocalMerges::new(job),
+            moving: job.op == FileOp::Move,
+            profiles: None,
+            names: HashMap::new(),
+            skipped: false,
+            notes: Vec::new(),
+            planned_local_dirs: Vec::new(),
+            planned_remote_dirs: Vec::new(),
+            visited_remote_dirs: HashSet::new(),
+            dav_prune_noted: false,
+        }
+    }
+
     fn prof(&mut self, acc: &str) -> Result<CloudProfile, String> {
         if let Some(p) = adhoc_find(acc) {
             return usable(p);
@@ -1950,14 +2117,7 @@ impl Ctx<'_> {
 
     fn ensure_dir(&mut self, to: &Place, name: &str) -> Result<(), String> {
         match to {
-            Place::Local(dir) => {
-                let p = dir.join(name);
-                match std::fs::symlink_metadata(&p) {
-                    Ok(m) if m.is_dir() => Ok(()),
-                    Ok(_) => Err(trf("«{}» уже существует и это не папка", &[&name])),
-                    Err(_) => std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display())),
-                }
-            }
+            Place::Local(dir) => self.merges.ensure_dir(self.job, dir, name),
             Place::Remote { acc, rel } => {
                 match folder_kind(self.existing(acc, rel)?, name) {
                     Some(true) => return Ok(()),
@@ -1981,7 +2141,7 @@ impl Ctx<'_> {
         };
         let prof = self.prof(acc)?;
         let list = folderfox_cloud::list_complete(&prof, rel).map_err(|e| describe_err(&e))?;
-        verify_remote_entry_size(list.iter().find(|e| e.name == name), name, expected)
+        verify_remote_entry_size(list.iter().find(|e| !e.is_dir && e.name == name), name, expected)
     }
 
     fn do_file(&mut self, from: &Src, to: &Place, name: &str) -> Result<(), String> {
@@ -1989,34 +2149,15 @@ impl Ctx<'_> {
         let fail = |e: String| format!("{name}: {}", describe_err(&e));
         // The item itself: a move is a no-op, a copy keeps both.
         let same = match (from, to) {
-            (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => {
-                let ci = acc == dacc && self.prof(acc)?.kind == CloudKind::Ftp;
-                same_remote_for(acc, &entry.rel_path, dacc, rel, name, ci)
+            (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) if acc == dacc => {
+                match within_account(job, &self.prof(acc)?, entry, rel, name)? {
+                    WithinAccount::Complete => return Ok(()),
+                    WithinAccount::KeepBoth => true,
+                    WithinAccount::Transfer => false,
+                }
             }
             _ => false,
         };
-        if same && self.moving {
-            job.done_files.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        // Inside one Immich library a photo is linked, not transferred (an
-        // upload would return the same asset and a delete would trash it).
-        if let (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) = (from, to)
-            && acc == dacc
-            && !same
-        {
-            let prof = self.prof(acc)?;
-            if prof.kind == CloudKind::Immich {
-                *job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
-                folderfox_cloud::link_within(&prof, entry, rel, dest_id(&prof, rel).as_deref()).map_err(fail)?;
-                if self.moving {
-                    folderfox_cloud::unlink_within(&prof, entry).map_err(fail)?;
-                }
-                job.done_bytes.fetch_add(entry.size, Ordering::Relaxed);
-                job.done_files.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
-            }
-        }
         let mut target = name.to_string();
         let mut overwrite = false;
         // None: free; Some(is_folder): taken.
@@ -2064,6 +2205,9 @@ impl Ctx<'_> {
                 let dest_path = dir.join(&target);
                 let (_got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, None, &progress).map_err(fail)?;
                 if self.moving {
+                    if !overwrite {
+                        self.merges.added(job, &dest_path);
+                    }
                     published_local = Some((dest_path, stamp));
                 }
             }
@@ -2164,8 +2308,8 @@ impl Ctx<'_> {
             Place::Local(dir) => unique_name(|n| std::fs::symlink_metadata(dir.join(n)).is_ok(), name),
             Place::Remote { acc, rel } => {
                 let ci = self.prof(acc)?.kind == CloudKind::Ftp;
-                let taken = self.existing(acc, rel)?.clone();
-                unique_name(|n| folder_kind_for(&taken, n, ci).is_some(), name)
+                let taken = self.existing(acc, rel)?;
+                unique_name(|n| folder_kind_for(taken, n, ci).is_some(), name)
             }
         })
     }
@@ -2216,6 +2360,7 @@ enum PStep {
 
 struct PluginTf<'a> {
     job: &'a Job,
+    merges: LocalMerges,
     moving: bool,
     profs: HashMap<String, CloudProfile>,
     names: HashMap<(String, String), HashMap<String, bool>>,
@@ -2242,7 +2387,23 @@ fn dest_name(notes: &mut Vec<String>, skipped: &mut bool, name: &str, dest: &Pla
     }
 }
 
-impl PluginTf<'_> {
+impl<'a> PluginTf<'a> {
+    fn new(job: &'a Job) -> Self {
+        Self {
+            job,
+            merges: LocalMerges::new(job),
+            moving: job.op == FileOp::Move,
+            profs: HashMap::new(),
+            names: HashMap::new(),
+            notes: Vec::new(),
+            skipped: false,
+            local_src_dirs: Vec::new(),
+            plugin_src_dirs: Vec::new(),
+            cloud_src_dirs: Vec::new(),
+            visited: HashSet::new(),
+        }
+    }
+
     fn prof(&mut self, acc: &str) -> Result<CloudProfile, String> {
         if let Some(p) = self.profs.get(acc) {
             return Ok(p.clone());
@@ -2286,30 +2447,29 @@ impl PluginTf<'_> {
     fn dest_kind(&mut self, to: &Place, name: &str) -> Result<Option<bool>, String> {
         match to {
             Place::Local(dir) => Ok(std::fs::symlink_metadata(dir.join(name)).ok().map(|m| m.is_dir())),
-            Place::Remote { .. } => Ok(self.names_for(to)?.get(name).copied()),
+            Place::Remote { acc, .. } => {
+                let ci = plugin_vfs_id(acc).is_none()
+                    && self.prof(acc).is_ok_and(|p| p.kind == CloudKind::Ftp);
+                Ok(folder_kind_for(self.names_for(to)?, name, ci))
+            }
         }
     }
 
     fn free_name(&mut self, to: &Place, name: &str) -> Result<String, String> {
         match to {
             Place::Local(dir) => Ok(unique_name(|n| std::fs::symlink_metadata(dir.join(n)).is_ok(), name)),
-            Place::Remote { .. } => {
-                let taken = self.names_for(to)?.clone();
-                Ok(unique_name(|n| taken.contains_key(n), name))
+            Place::Remote { acc, .. } => {
+                let ci = plugin_vfs_id(acc).is_none()
+                    && self.prof(acc).is_ok_and(|p| p.kind == CloudKind::Ftp);
+                let taken = self.names_for(to)?;
+                Ok(unique_name(|n| folder_kind_for(taken, n, ci).is_some(), name))
             }
         }
     }
 
     fn ensure_dir(&mut self, to: &Place, name: &str) -> Result<(), String> {
         match to {
-            Place::Local(dir) => {
-                let p = dir.join(name);
-                match std::fs::symlink_metadata(&p) {
-                    Ok(m) if m.is_dir() => Ok(()),
-                    Ok(_) => Err(trf("«{}» уже существует и это не папка", &[&name])),
-                    Err(_) => std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display())),
-                }
-            }
+            Place::Local(dir) => self.merges.ensure_dir(self.job, dir, name),
             Place::Remote { acc, rel } => {
                 match self.dest_kind(to, name)? {
                     Some(true) => return Ok(()),
@@ -2477,30 +2637,34 @@ impl PluginTf<'_> {
     fn do_file(&mut self, from: PSrc, to: &Place, name: &str, size: u64) -> Result<(), String> {
         let job = self.job;
         let prefs = plugin_prefs();
+        let mut same_plugin_copy = false;
         if let PSrc::Plugin { pid: spid, acc: sacc, rel: srel } = &from
             && let Place::Remote { acc: dacc, rel: drel } = to
             && plugin_vfs_id(dacc) == Some(spid.as_str())
             && sacc == dacc
             && srel.trim_matches('/') == join_rel(drel, name).as_str()
-            && self.moving
         {
-            job.done_files.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        if let PSrc::Cloud { acc: sacc, entry } = &from
-            && let Place::Remote { acc: dacc, rel: drel } = to
-            && plugin_vfs_id(dacc).is_none()
-            && self.moving
-        {
-            let ci = self.prof(dacc).is_ok_and(|p| p.kind == CloudKind::Ftp);
-            if same_remote_for(sacc, &entry.rel_path, dacc, drel, name, ci) {
+            if self.moving {
                 job.done_files.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
+            same_plugin_copy = true;
         }
+        let same = same_plugin_copy || match (&from, to) {
+            (PSrc::Cloud { acc, entry }, Place::Remote { acc: dacc, rel }) if acc == dacc => {
+                match within_account(job, &self.prof(acc)?, entry, rel, name)? {
+                    WithinAccount::Complete => return Ok(()),
+                    WithinAccount::KeepBoth => true,
+                    WithinAccount::Transfer => false,
+                }
+            }
+            _ => false,
+        };
         let mut target = name.to_string();
         let mut overwrite = false;
-        if let Some(is_folder) = self.dest_kind(to, name)? {
+        if same {
+            target = self.free_name(to, name)?;
+        } else if let Some(is_folder) = self.dest_kind(to, name)? {
             match job.decide(name) {
                 Conflict::Skip if job.cancel.load(Ordering::Relaxed) => return Err(tr("отменено").into()),
                 Conflict::Skip => {
@@ -2524,9 +2688,13 @@ impl PluginTf<'_> {
         };
         let mut published_local: Option<(PathBuf, LocalFileStamp)> = None;
         let bytes: u64;
+        let mut verify_expected: Option<u64> = None;
+        let mut bytes_already_counted = false;
         match (&from, to) {
             (PSrc::Local(p), Place::Remote { acc, rel }) => {
-                let expected = std::fs::metadata(p).map(|m| m.len()).unwrap_or(size);
+                let expected = local_file_stamp(p)
+                    .map(|s| s.len)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
                 if let Some(pid) = plugin_vfs_id(acc) {
                     crate::plugins::vfs_upload(pid, p, rel.trim_matches('/'), &target, overwrite, &prefs)
                         .map_err(fail)?;
@@ -2534,8 +2702,10 @@ impl PluginTf<'_> {
                     let prof = self.prof(acc)?;
                     folderfox_cloud::put_to(&prof, p, rel, dest_id(&prof, rel).as_deref(), &target, overwrite, &progress)
                         .map_err(fail)?;
+                    bytes_already_counted = true;
                 }
                 bytes = expected;
+                verify_expected = Some(expected);
             }
             (PSrc::Plugin { pid, rel: srel, .. }, Place::Local(dir)) => {
                 let dest_path = dir.join(&target);
@@ -2582,6 +2752,11 @@ impl PluginTf<'_> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("{}: {e}", target));
                 }
+                if overwrite {
+                    crate::history::invalidate_replaced(std::slice::from_ref(&dest_path));
+                } else {
+                    self.merges.added(job, &dest_path);
+                }
                 if self.moving {
                     sync_parent_dir(&dest_path).map_err(|e| format!("{}: {e}", target))?;
                     let dest_stamp =
@@ -2589,10 +2764,7 @@ impl PluginTf<'_> {
                     if !part_stamp.as_ref().is_some_and(|pre| pre.same_published_file(&dest_stamp)) {
                         return Err(tr("файл изменился сразу после сохранения").into());
                     }
-                    published_local = Some((dest_path.clone(), dest_stamp));
-                }
-                if overwrite {
-                    crate::history::invalidate_replaced(std::slice::from_ref(&dest_path));
+                    published_local = Some((dest_path, dest_stamp));
                 }
                 bytes = got;
             }
@@ -2632,7 +2804,9 @@ impl PluginTf<'_> {
                     );
                     let _ = std::fs::remove_file(&tmp);
                     up.map_err(fail)?;
+                    bytes_already_counted = true;
                 }
+                verify_expected = Some(got);
             }
             (PSrc::Cloud { acc: sacc, entry }, Place::Local(dir)) => {
                 let prof = self.prof(sacc)?;
@@ -2640,9 +2814,13 @@ impl PluginTf<'_> {
                 let (got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, None, &progress)
                     .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
                 if self.moving {
+                    if !overwrite {
+                        self.merges.added(job, &dest_path);
+                    }
                     published_local = Some((dest_path, stamp));
                 }
                 bytes = got;
+                bytes_already_counted = true;
             }
             (PSrc::Cloud { acc: sacc, entry }, Place::Remote { acc: dacc, rel: drel }) => {
                 let prof = self.prof(sacc)?;
@@ -2663,6 +2841,8 @@ impl PluginTf<'_> {
                     let _ = std::fs::remove_file(&tmp);
                     up.map_err(fail)?;
                     bytes = got;
+                    bytes_already_counted = true;
+                    verify_expected = if entry.size == 0 && got > 0 { None } else { Some(got) };
                 } else {
                     let dprof = self.prof(dacc)?;
                     let res = download_to(&prof, entry, &tmp, true, false, None, &progress).and_then(|(got, _)| {
@@ -2679,6 +2859,8 @@ impl PluginTf<'_> {
                     });
                     let _ = std::fs::remove_file(&tmp);
                     bytes = res.map_err(fail)?;
+                    bytes_already_counted = true;
+                    verify_expected = if entry.size == 0 && bytes > 0 { None } else { Some(bytes) };
                 }
             }
             (PSrc::Local(_), Place::Local(_)) => return Err(tr("для облака это действие недоступно").into()),
@@ -2688,7 +2870,9 @@ impl PluginTf<'_> {
                 map.insert(target.clone(), false);
             }
         }
-        job.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if !bytes_already_counted {
+            job.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
         job.done_files.fetch_add(1, Ordering::Relaxed);
         if self.moving {
             if !job.proceed() {
@@ -2696,6 +2880,9 @@ impl PluginTf<'_> {
             }
             // Verify uploaded size on remote destination before deleting the source.
             if let Place::Remote { acc: dacc, rel: drel } = to {
+                let Some(expected) = verify_expected else {
+                    return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&target]));
+                };
                 if let Some(dpid) = plugin_vfs_id(dacc) {
                     let list = crate::plugins::vfs_list(dpid, drel.trim_matches('/'), &prefs)
                         .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
@@ -2703,12 +2890,12 @@ impl PluginTf<'_> {
                         .iter()
                         .find(|e| !e.is_dir && e.name == target)
                         .map(|e| vfs_remote(drel.trim_matches('/'), e));
-                    verify_remote_entry_size(found.as_ref(), &target, bytes)?;
+                    verify_remote_entry_size(found.as_ref(), &target, expected)?;
                 } else {
                     let dprof = self.prof(dacc)?;
-                    let list = folderfox_cloud::list(&dprof, drel)
+                    let list = folderfox_cloud::list_complete(&dprof, drel)
                         .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
-                    verify_remote_entry_size(list.iter().find(|e| e.name == target), &target, bytes)?;
+                    verify_remote_entry_size(list.iter().find(|e| !e.is_dir && e.name == target), &target, expected)?;
                 }
             }
             match &from {
@@ -2793,18 +2980,7 @@ impl PluginTf<'_> {
 }
 
 fn transfer_with_plugin_vfs(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
-    let mut tf = PluginTf {
-        job,
-        moving: job.op == FileOp::Move,
-        profs: HashMap::new(),
-        names: HashMap::new(),
-        notes: Vec::new(),
-        skipped: false,
-        local_src_dirs: Vec::new(),
-        plugin_src_dirs: Vec::new(),
-        cloud_src_dirs: Vec::new(),
-        visited: HashSet::new(),
-    };
+    let mut tf = PluginTf::new(job);
     let to = Place::of(dest);
     let mut steps: Vec<PStep> = Vec::new();
     for s in sources {
@@ -2847,8 +3023,7 @@ fn transfer_with_plugin_vfs(job: &Job, sources: &[PathBuf], dest: &Path) -> Resu
             files += 1;
         }
     }
-    job.total_bytes.store(bytes, Ordering::Relaxed);
-    job.total_files.store(files, Ordering::Relaxed);
+    add_transfer_totals(job, bytes, files);
     for step in steps {
         if !job.proceed() {
             return Err(tr("отменено").into());
@@ -2896,18 +3071,7 @@ pub fn run_transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), S
 }
 
 fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
-    let mut ctx = Ctx {
-        job,
-        moving: job.op == FileOp::Move,
-        profiles: None,
-        names: HashMap::new(),
-        skipped: false,
-        notes: Vec::new(),
-        planned_local_dirs: Vec::new(),
-        planned_remote_dirs: Vec::new(),
-        visited_remote_dirs: HashSet::new(),
-        dav_prune_noted: false,
-    };
+    let mut ctx = Ctx::new(job);
     let to = Place::of(dest);
     // Plan: every folder to make and file to move, with the total size.
     let mut steps = Vec::new();
@@ -2951,8 +3115,7 @@ fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
             files += 1;
         }
     }
-    job.total_bytes.store(bytes, Ordering::Relaxed);
-    job.total_files.store(files + moved, Ordering::Relaxed);
+    add_transfer_totals(job, bytes, files + moved);
 
     for step in &steps {
         if !job.proceed() {
@@ -2990,6 +3153,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_engines_link_immich_assets_without_upload_or_delete() {
+        let prof = CloudProfile {
+            id: "immich-test".into(),
+            name: "Photos".into(),
+            kind: CloudKind::Immich,
+            endpoint: String::new(),
+            username: String::new(),
+            secret: String::new(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        };
+        let entry = RemoteEntry {
+            name: "a.jpg".into(),
+            rel_path: "Recent/a.jpg".into(),
+            is_dir: false,
+            size: 12,
+            modified_unix: None,
+            remote_id: Some("asset".into()),
+            thumbnail_url: None,
+            parent_id: None,
+            media: None,
+        };
+        // Both feeds already contain the asset. Immich link/unlink are local
+        // no-ops here. A normal filename conflict would instead skip the file.
+        let dest = Place::Remote { acc: prof.id.clone(), rel: "All photos".into() };
+        for op in [FileOp::Move, FileOp::Copy] {
+            for plugin in [false, true] {
+                let job = Job::for_cloud_test(op, make(&prof.id, "All photos"));
+                add_transfer_totals(&job, 2 * entry.size, 1);
+                let key = (prof.id.clone(), "All photos".to_string());
+                let taken = HashMap::from([(entry.name.clone(), false)]);
+                if plugin {
+                    let mut tf = PluginTf::new(&job);
+                    tf.profs.insert(prof.id.clone(), prof.clone());
+                    tf.names.insert(key, taken);
+                    let src = PSrc::Cloud { acc: prof.id.clone(), entry: entry.clone() };
+                    tf.do_file(src, &dest, &entry.name, entry.size).unwrap();
+                    assert!(!tf.skipped);
+                } else {
+                    let mut ctx = Ctx::new(&job);
+                    ctx.profiles = Some(folderfox_cloud::CloudProfiles { profiles: vec![prof.clone()] });
+                    ctx.names.insert(key, taken);
+                    let src = Src::Remote { acc: prof.id.clone(), entry: entry.clone() };
+                    ctx.do_file(&src, &dest, &entry.name).unwrap();
+                    assert!(!ctx.skipped);
+                }
+                assert_eq!(job.done_files.load(Ordering::Relaxed), 1);
+                assert_eq!(job.done_bytes.load(Ordering::Relaxed), entry.size);
+                assert_eq!(job.total_bytes.load(Ordering::Relaxed), entry.size);
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_planning_preserves_native_progress_in_mixed_jobs() {
+        let job = Job::for_cloud_test(FileOp::Copy, PathBuf::from("out"));
+        job.total_files.store(1, Ordering::Relaxed);
+        job.total_bytes.store(11, Ordering::Relaxed);
+        add_transfer_totals(&job, 40, 2);
+        assert_eq!(job.total_files.load(Ordering::Relaxed), 3);
+        assert_eq!(job.total_bytes.load(Ordering::Relaxed), 51);
+    }
+
+    #[test]
+    fn mixed_move_keeps_undo_on_skip_but_never_moves_downloads_back() {
+        use crate::history::{TEST_HISTORY, UndoEntry, record_for_window, undo_snapshot};
+
+        let _serial = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let moved = dest.join("photos");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("a.jpg"), b"local").unwrap();
+        let job = Job::for_cloud_test(FileOp::Move, dest);
+        *job.result_path.lock().unwrap() = Some(moved.clone());
+        record_for_window(90302, UndoEntry::Move(vec![(dir.path().join("photos"), moved.clone())]));
+        let has_move = || undo_snapshot().iter().any(|e| {
+            matches!(e, UndoEntry::Move(pairs) if pairs.iter().any(|(_, target)| target == &moved))
+        });
+        let mut tf = PluginTf::new(&job);
+        let to = Place::Local(moved.clone());
+        let src = PSrc::Plugin { pid: "offline".into(), acc: "plugin:offline".into(), rel: "a.jpg".into() };
+        tf.do_file(src, &to, "a.jpg", 5).unwrap();
+        assert!(tf.skipped && has_move());
+        tf.ensure_dir(&to, "cloud-only").unwrap();
+        assert!(!has_move());
+    }
+
+    #[test]
     fn drop_rules_follow_explorer() {
         // Same account: plain drag moves, Ctrl copies, Shift moves.
         assert_eq!(drop_op(true, false, false), FileOp::Move);
@@ -3020,10 +3274,11 @@ mod tests {
             media: None,
         };
         let list = vec![e("a.jpg", "1"), e("a (2).jpg", "2")];
-        assert_eq!(pick_by_id(&list, "a (2).jpg", "2").unwrap().remote_id.as_deref(), Some("2"));
+        assert_eq!(pick_by_id(&list, "a (2).jpg", "2", None).unwrap().remote_id.as_deref(), Some("2"));
         // The numbering shifted: the same id is under another name now.
-        assert!(pick_by_id(&list, "a.jpg", "2").is_none());
-        assert!(pick_by_id(&list, "a.jpg", "9").is_none());
+        assert!(pick_by_id(&list, "a.jpg", "2", None).is_none());
+        assert!(pick_by_id(&list, "a.jpg", "9", None).is_none());
+        assert!(pick_by_id(&list, "a (2).jpg", "2", Some("other-album")).is_none());
     }
 
     #[test]
@@ -3224,7 +3479,7 @@ mod tests {
         assert!(cache_is_fresh(10, t(200), 10, Some(100)));
         assert!(!cache_is_fresh(10, t(50), 10, Some(100)), "server file is newer");
         assert!(!cache_is_fresh(9, t(200), 10, Some(100)), "size differs");
-        assert!(cache_is_fresh(10, t(200), 10, None), "size known, no date");
+        assert!(!cache_is_fresh(10, t(200), 10, None), "size alone cannot validate content");
         assert!(!cache_is_fresh(0, None, 0, None), "nothing to compare");
         assert!(cache_is_fresh(5, t(200), 0, Some(100)), "size unknown, date ok");
     }

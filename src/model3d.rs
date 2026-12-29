@@ -64,7 +64,8 @@ pub fn load(path: &Path, ext: &str) -> Result<Mesh, String> {
 }
 
 fn load_stl(path: &Path) -> Result<Vec<[V3; 3]>, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let bytes = crate::viewers::regular::read(path, MAX_MODEL_BYTES).map_err(|e| e.to_string())?;
+    let mut file = std::io::Cursor::new(bytes);
     let mesh = stl_io::read_stl(&mut file).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(mesh.faces.len().min(MAX_TRIS));
     for f in &mesh.faces {
@@ -84,7 +85,7 @@ fn load_stl(path: &Path) -> Result<Vec<[V3; 3]>, String> {
 }
 
 fn load_obj(path: &Path) -> Result<Vec<[V3; 3]>, String> {
-    let data = crate::util::read_limited(path, MAX_MODEL_BYTES)?;
+    let data = crate::viewers::regular::read(path, MAX_MODEL_BYTES).map_err(|e| e.to_string())?;
     let opts = tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() };
     let mut cur = std::io::Cursor::new(data);
     let (models, _) = tobj::load_obj_buf(&mut cur, &opts, |_| Ok((Vec::new(), Default::default())))
@@ -110,7 +111,7 @@ fn load_obj(path: &Path) -> Result<Vec<[V3; 3]>, String> {
 
 /// PLY: ascii or binary little-endian; vertex x/y/z and face vertex lists.
 fn load_ply(path: &Path) -> Result<Vec<[V3; 3]>, String> {
-    let data = crate::util::read_limited(path, MAX_MODEL_BYTES)?;
+    let data = crate::viewers::regular::read(path, MAX_MODEL_BYTES).map_err(|e| e.to_string())?;
     let end = data.windows(10).position(|w| w == b"end_header").ok_or(tr("нет заголовка PLY"))?;
     let header = String::from_utf8_lossy(&data[..end]);
     let mut body = &data[end + 10..];
@@ -245,7 +246,11 @@ fn load_ply(path: &Path) -> Result<Vec<[V3; 3]>, String> {
 /// 3MF: a zip with 3D/3dmodel.model; vertices and triangles of all objects.
 fn load_3mf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
     use quick_xml::events::Event;
-    let mut zip = folderfox_archive::zip_arc::ZipReader::open(path)?;
+    let file = crate::viewers::regular::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_MODEL_BYTES {
+        return Err(tr("Файл слишком большой для предпросмотра").into());
+    }
+    let mut zip = folderfox_archive::zip_arc::ZipReader::from_file(file)?;
     let name = zip
         .entry_names()
         .into_iter()
@@ -331,7 +336,7 @@ fn gltf_buffers(doc: &gltf::Document, dir: &Path, mut blob: Option<Vec<u8>>) -> 
         let data = match buffer.source() {
             gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:") => {
                 // Refuses all but regular files.
-                let mut bytes = crate::util::read_limited(&gltf_file(dir, uri)?, left)?;
+                let mut bytes = crate::viewers::regular::read(&gltf_file(dir, uri)?, left).map_err(|e| e.to_string())?;
                 left -= bytes.len() as u64;
                 bytes.resize(bytes.len().next_multiple_of(4), 0);
                 gltf::buffer::Data(bytes)
@@ -351,7 +356,9 @@ fn gltf_buffers(doc: &gltf::Document, dir: &Path, mut blob: Option<Vec<u8>>) -> 
 fn load_gltf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
     const MAX_DEPTH: usize = 64;
     const MAX_NODES: usize = 65_536;
-    let gltf::Gltf { document: doc, blob } = gltf::Gltf::open(path).map_err(|e| e.to_string())?;
+    let data = crate::viewers::regular::read(path, MAX_MODEL_BYTES).map_err(|e| e.to_string())?;
+    let gltf::Gltf { document: doc, blob } = crate::viewers::regular::parse_gltf(&data)?;
+    drop(data);
     let buffers = gltf_buffers(&doc, path.parent().unwrap_or(Path::new("")), blob)?;
     let mut out = Vec::new();
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or(tr("нет сцены"))?;
@@ -553,6 +560,14 @@ mod tests {
 
     fn triangle_bytes() -> Vec<u8> {
         [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|c| c.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn gltf_rejects_oversized_input_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.glb");
+        std::fs::File::create(&path).unwrap().set_len(MAX_MODEL_BYTES + 1).unwrap();
+        assert_eq!(load_gltf(&path).unwrap_err(), std::io::Error::from(std::io::ErrorKind::FileTooLarge).to_string());
     }
 
     #[test]

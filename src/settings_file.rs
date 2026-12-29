@@ -85,12 +85,17 @@ pub fn read(from: &Path) -> Result<Incoming, String> {
     let wrong = || tr("Это не файл настроек FolderFox.").to_string();
     let file = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|_| wrong())?;
-    if zip.len() > MAX_FILES || zip.by_name(MANIFEST).is_err() {
+    if zip.len() > MAX_FILES || zip.by_name(MANIFEST).is_err() || zip.has_duplicate_names() {
         return Err(wrong());
     }
+    const MAX_TOTAL: u64 = 64 << 20;
+    let mut total = 0u64;
     let mut files = BTreeMap::new();
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_symlink() {
+            return Err(wrong());
+        }
         let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         if !known(&name) {
             continue;
@@ -99,6 +104,10 @@ pub fn read(from: &Path) -> Result<Incoming, String> {
         entry.take(MAX_FILE + 1).read_to_string(&mut text).map_err(|e| format!("{name}: {e}"))?;
         if text.len() as u64 > MAX_FILE {
             return Err(format!("{name}: > {} MB", MAX_FILE >> 20));
+        }
+        total = total.saturating_add(text.len() as u64);
+        if total > MAX_TOTAL {
+            return Err(wrong());
         }
         serde_json::from_str::<serde_json::Value>(&text).map_err(|e| format!("{name}: {e}"))?;
         files.insert(name, text);
@@ -111,13 +120,30 @@ pub fn read(from: &Path) -> Result<Incoming, String> {
     Ok(Incoming { actions: actions + programs, files })
 }
 
-/// Commands among the general settings. The text is read into the type the
-/// program itself reads it into: a list in place of an object says the same to
-/// serde, and would hide a command from a look at the keys. What does not fit
-/// the type is not used by the program either.
+/// Match startup's JSON value parsing (including duplicate keys) and serde's
+/// positional representation. If a sibling is corrupt, startup still recovers
+/// valid commands in objects, including inside the UI and converter settings.
 fn count_programs(text: &str) -> usize {
-    use folderfox_core::toolbar::ToolbarItem;
-    let Ok(general) = serde_json::from_str::<crate::settings::General>(text) else { return 0 };
+    use crate::settings::{General, UiConfig};
+    use folderfox_core::toolbar::{ToolbarItem, ToolbarLayout};
+    use serde::Deserialize as _;
+
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(text) else { return 0 };
+    let general = General::deserialize(&raw).unwrap_or_else(|_| {
+        let mut g = General {
+            terminal: raw["terminal"].as_str().unwrap_or_default().into(),
+            editor: raw["editor"].as_str().unwrap_or_default().into(),
+            ..Default::default()
+        };
+        g.convert.ffmpeg = crate::convert::ConvertConfig::deserialize(&raw["convert"])
+            .map(|c| c.ffmpeg)
+            .unwrap_or_else(|_| raw["convert"]["ffmpeg"].as_str().unwrap_or_default().into());
+        g.ui.toolbar = UiConfig::deserialize(&raw["ui"])
+            .map(|ui| ui.toolbar)
+            .or_else(|_| ToolbarLayout::deserialize(&raw["ui"]["toolbar"]))
+            .unwrap_or_default();
+        g
+    });
     let buttons = general.ui.toolbar.items.iter().filter_map(|item| match item {
         ToolbarItem::Custom(button) => Some(button.command.as_str()),
         _ => None,
@@ -417,6 +443,21 @@ mod tests {
     }
 
     #[test]
+    fn import_warns_for_commands_recovered_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("settings.zip");
+        let text = r#"{
+            "terminal":"preset:tool", "disk_queue_max_per_disk":"oops",
+            "editor":false, "convert":{"ffmpeg":"converter","video_crf":"oops"},
+            "ui":{"show_sidebar":42,"toolbar":{"items":[{"Custom":["1","x","","tool",[]]}]}}
+        }"#;
+        crate::report::write_zip(&zip, &[(MANIFEST.into(), "{}".into()), ("general.json".into(), text.into())]).unwrap();
+        assert_eq!(read(&zip).unwrap().actions, 3);
+        assert_eq!(count_programs(r#"{"terminal":"","terminal":"tool"}"#), 1);
+        assert_eq!(count_programs(r#"{"editor":"code","convert":["ffmpeg"],"ui":42}"#), 2);
+    }
+
+    #[test]
     fn every_command_counts_for_the_warning() {
         let general = |v: serde_json::Value| count_programs(&v.to_string());
         assert_eq!(general(serde_json::json!({ "language": "en", "terminal": " ", "editor": "" })), 0);
@@ -463,10 +504,15 @@ mod tests {
 
     #[test]
     fn empty_import_is_nothing() {
+        use super::{INCOMING, READY_MARKER};
         let a = temp("f");
         apply_in(&a, "T");
         assert!(!a.join("before-import-T").exists());
-        stage_in(&a.join("import"), &Incoming { files: Default::default(), actions: 0 }).unwrap();
+        stage_in(&a.join(INCOMING), &Incoming { files: Default::default(), actions: 0 }).unwrap();
+        assert!(a.join(INCOMING).join(READY_MARKER).is_file());
+        apply_in(&a, "T");
+        assert!(!a.join(INCOMING).exists());
+        assert!(!a.join("before-import-T").exists());
         let _ = std::fs::remove_dir_all(a);
     }
 }

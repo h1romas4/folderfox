@@ -5,10 +5,11 @@
 //! are never reported as proven identical without a hash/byte check.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileFingerprint {
-    pub rel_path: String,
+    pub rel_path: OsString,
     pub size: u64,
     pub mtime_secs: Option<u64>,
     pub content_hash: Option<[u8; 32]>,
@@ -28,7 +29,7 @@ pub enum CompareStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompareRow {
-    pub rel_path: String,
+    pub rel_path: OsString,
     pub status: CompareStatus,
     pub left_size: Option<u64>,
     pub right_size: Option<u64>,
@@ -40,8 +41,14 @@ pub fn compare_sets(
     right: &[FileFingerprint],
     case_insensitive: bool,
 ) -> Vec<CompareRow> {
-    let key_of = |s: &str| if case_insensitive { s.to_lowercase() } else { s.to_string() };
-    let mut map: BTreeMap<String, (Option<&FileFingerprint>, Option<&FileFingerprint>)> =
+    let key_of = |s: &OsStr| {
+        if case_insensitive && let Some(text) = s.to_str() {
+            OsString::from(text.to_lowercase())
+        } else {
+            s.to_os_string()
+        }
+    };
+    let mut map: BTreeMap<OsString, (Option<&FileFingerprint>, Option<&FileFingerprint>)> =
         BTreeMap::new();
     for f in left {
         map.entry(key_of(&f.rel_path)).or_default().0 = Some(f);

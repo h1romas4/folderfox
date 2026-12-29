@@ -72,11 +72,18 @@ pub fn valid_user(s: &str) -> bool {
 /// Strict validation for sshfs host names (plain DNS/IPv4/IPv6): no leading `-`,
 /// no `.`/`..`, no path separators, no whitespace/control chars.
 pub fn valid_host(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s != "."
-        && s != ".."
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '\0'))
+    if s.is_empty()
+        || s.starts_with('-')
+        || s == "."
+        || s == ".."
+        || s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '\0'))
+    {
+        return false;
+    }
+    if s.contains(':') {
+        return s.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    true
 }
 
 /// Percent-decoding; `None` for broken escapes or non-UTF-8 results.
@@ -205,6 +212,11 @@ pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs:
         .spawn()
         .map_err(|e| MountError::Failed(e.to_string()))?;
     if let (Some(pw), Some(mut stdin)) = (password, child.stdin.take()) {
+        if pw.contains(['\r', '\n']) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MountError::Failed("invalid password".into()));
+        }
         let _ = stdin.write_all(pw.as_bytes());
         let _ = stdin.write_all(b"\n");
     }

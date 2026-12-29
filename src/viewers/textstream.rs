@@ -547,7 +547,7 @@ fn block_span(g: &Inner, k: usize) -> Option<(u64, u64, usize)> {
 
 fn count_nl(buf: &[u8], enc: Enc) -> u64 {
     match enc {
-        Enc::Utf8 => buf.iter().filter(|&&b| b == b'\n').count() as u64,
+        Enc::Utf8 => memchr::memchr_iter(b'\n', buf).count() as u64,
         _ => buf.as_chunks::<2>().0.iter().filter(|u| enc.is_nl(u.as_slice())).count() as u64,
     }
 }
@@ -564,6 +564,16 @@ fn scan_chunk(ix: &mut Index, buf: &[u8], base: u64, enc: Enc) {
     let count = count_nl(buf, enc);
     if ix.newlines + count < next_mark {
         ix.newlines += count;
+    } else if enc == Enc::Utf8 && count <= (usable / 16) as u64 {
+        // For dense newlines the sequential loop below is cheaper per match.
+        let mut mark = next_mark;
+        for pos in memchr::memchr_iter(b'\n', buf) {
+            ix.newlines += 1;
+            if ix.newlines == mark {
+                ix.offsets.push(base + pos as u64 + 1);
+                mark += BLOCK_LINES as u64;
+            }
+        }
     } else {
         for (n, u) in buf.chunks_exact(w).enumerate() {
             if enc.is_nl(u) {
@@ -719,6 +729,26 @@ fn cut_mark(out: &mut String) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn scan_utf8_block_boundaries() {
+        for spacing in [1, 15, 16, 80, 4096] {
+            let mut ix = Index { offsets: vec![3], ..Default::default() };
+            let mut data = vec![0xff; spacing * (2 * BLOCK_LINES + 1) + 1];
+            for i in (spacing - 1..data.len() - 1).step_by(spacing) {
+                data[i] = b'\n';
+            }
+            let split = spacing * (BLOCK_LINES - 1);
+            scan_chunk(&mut ix, &data[..split], 3, Enc::Utf8);
+            assert!(ix.last_nl);
+            scan_chunk(&mut ix, &data[split..], 3 + split as u64, Enc::Utf8);
+            let stride = (spacing * BLOCK_LINES) as u64;
+            assert_eq!(ix.offsets, [3, 3 + stride, 3 + 2 * stride]);
+            assert_eq!(ix.newlines, (2 * BLOCK_LINES + 1) as u64);
+            assert_eq!(ix.scanned, 3 + data.len() as u64);
+            assert!(!ix.last_nl);
+        }
+    }
 
     struct Tmp(PathBuf);
 

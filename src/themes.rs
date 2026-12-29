@@ -926,7 +926,7 @@ fn theme_json(theme: &UserTheme) -> String {
     serde_json::to_string_pretty(&theme_to_json_value(theme, None)).unwrap_or_default()
 }
 
-/// Writes the theme to `themes/<name>.json`; returns the file.
+/// Writes the theme under its sanitized name, disambiguating file collisions.
 pub fn export(
     name: &str,
     dark: bool,
@@ -945,7 +945,6 @@ pub fn export(
         d.validate()?;
     }
     let dir = user_dir().ok_or("no config dir")?;
-    let path = dir.join(format!("{}.json", file_stem(name)));
     let theme = UserTheme {
         name: name.to_string(),
         dark,
@@ -954,9 +953,37 @@ pub fn export(
         states,
         design,
     };
-    let json = theme_json(&theme);
-    crate::util::write_bytes_atomic(&path, json.as_bytes(), false).map_err(|e| e.to_string())?;
-    Ok(path)
+    export_in(&dir, &theme).map_err(|e| e.to_string())
+}
+
+fn export_in(dir: &std::path::Path, theme: &UserTheme) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{ErrorKind, Write as _};
+
+    std::fs::create_dir_all(dir)?;
+    let stem = file_stem(&theme.name);
+    let json = theme_json(theme);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(json.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    for n in 1..=99 {
+        let file = if n == 1 { format!("{stem}.json") } else { format!("{stem} ({n}).json") };
+        let path = dir.join(file);
+        // Never replace a file that appeared between choosing a name and publishing.
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(e.error),
+        }
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            && read_text_limited(&path, crate::design::tokens::MAX_THEME_FILE_BYTES as u64)
+                .and_then(|text| parse_theme(&text))
+                .is_ok_and(|old| old.name == theme.name && old.dark == theme.dark)
+        {
+            crate::util::write_bytes_atomic(&path, json.as_bytes(), false)?;
+            return Ok(path);
+        }
+    }
+    Err(std::io::Error::new(ErrorKind::AlreadyExists, "too many themes with the same name"))
 }
 
 fn legacy_preset(key: &str, dark: bool) -> Option<&'static Preset> {
@@ -1167,6 +1194,32 @@ mod tests {
         assert!(parse_theme(r#"{"name":"A","mode":"grey"}"#).is_err());
         assert!(parse_theme(r##"{"name":"A","mode":"dark","colors":{"bg":"#12"}}"##).is_err());
         assert!(parse_theme(r#"{"name":"A","mode":"dark","colors":{"bg":5}}"#).is_err());
+    }
+
+    #[test]
+    fn export_preserves_unrelated_files_and_updates_only_the_matching_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, dark, accent| {
+            export_in(dir.path(), &UserTheme {
+                name: name.into(),
+                dark,
+                colors: PRESETS[0].colors,
+                accent: Some(accent),
+                states: None,
+                design: None,
+            }).unwrap()
+        };
+        let dark = save("a/b", true, 1);
+        let light = save("a/b", false, 2);
+        let other = save("a:b", true, 3);
+        assert_eq!(save("a/b", false, 4), light);
+        for (path, accent) in [(dark, 1), (light, 4), (other, 3)] {
+            assert_eq!(parse_theme(&std::fs::read_to_string(path).unwrap()).unwrap().accent, Some(accent));
+        }
+        let invalid = dir.path().join("Mine.json");
+        std::fs::write(&invalid, "not a theme").unwrap();
+        assert_ne!(save("Mine", true, 5), invalid);
+        assert_eq!(std::fs::read_to_string(invalid).unwrap(), "not a theme");
     }
 
     #[test]

@@ -90,11 +90,20 @@ struct Capture {
 /// Logical size of the icons in the icon pack preview.
 const PACK_PREVIEW_PX: u32 = 32;
 
-/// Current layout of an effective design spec, with a safe fallback.
-fn design_layout_or_default(
-    spec: &crate::design::style::DesignSpec,
-) -> crate::design::style::DesignLayout {
-    spec.layout.clone().unwrap_or_default()
+fn set_radius(a: &mut Appearance, radius: Option<f32>) {
+    a.radius = radius;
+    if let Some(design) = &mut a.design {
+        if let Some(layout) = &mut design.layout {
+            let default = crate::design::style::DesignLayout::default();
+            layout.radius = radius.unwrap_or(default.radius);
+            if *layout == default {
+                design.layout = None;
+            }
+        }
+        if design.is_empty() {
+            a.design = None;
+        }
+    }
 }
 
 fn with_design_layout(
@@ -102,11 +111,13 @@ fn with_design_layout(
     dark: bool,
     change: impl FnOnce(&mut crate::design::style::DesignLayout),
 ) {
-    let mut spec = a.effective_design(dark);
-    let mut layout = design_layout_or_default(&spec);
+    let mut layout = a.effective_design(dark).layout.unwrap_or_default();
+    // Keep an inherited radius dynamic when switching themes.
+    if a.radius_override().is_none() {
+        layout.radius = crate::design::style::DesignLayout::default().radius;
+    }
     change(&mut layout);
-    spec.layout = Some(layout);
-    a.design = Some(spec);
+    a.design.get_or_insert_default().layout = Some(layout);
 }
 
 fn appearance_with_layout(
@@ -166,14 +177,22 @@ fn with_design_surface(
     dark: bool,
     change: impl FnOnce(&mut crate::design::style::DesignSurface),
 ) {
-    let mut spec = a.effective_design(dark);
-    let mut surface = spec
+    let mut surface = a.effective_design(dark)
         .surface
-        .clone()
         .unwrap_or_else(|| surface_from_glass(&a.glass, dark));
     change(&mut surface);
-    spec.surface = Some(surface);
-    a.design = Some(spec);
+    a.design.get_or_insert_default().surface = Some(surface);
+}
+
+fn set_glass_tint(a: &mut Appearance, dark: bool, hex: String) {
+    a.glass.tint.clone_from(&hex);
+    with_design_surface(a, dark, |s| s.tint_top = Some(format!("#{hex}")));
+}
+
+fn reset_glass_opacity(a: &mut Appearance, dark: bool) {
+    a.glass.opacity = None;
+    let opacity = crate::glass::default_opacity(&a.glass, dark);
+    with_design_surface(a, dark, |s| s.opacity = opacity);
 }
 
 /// Captures the effective surface + layout snapshot for both Theme Export and
@@ -186,13 +205,6 @@ fn effective_export_design(
     let mut spec = a.effective_design(dark);
     if spec.surface.is_none() && a.glass.on {
         spec.surface = Some(surface_from_glass(&a.glass, dark));
-    }
-    if spec.layout.is_none()
-        && let Some(r) = a.radius
-    {
-        let mut layout = crate::design::style::DesignLayout::default();
-        layout.radius = r.clamp(0.0, crate::design::style::MAX_RADIUS);
-        spec.layout = Some(layout);
     }
     (!spec.is_empty()).then_some(spec)
 }
@@ -725,13 +737,7 @@ pub fn collect_changed_settings(
         );
     }
     let default_layout_radius = crate::design::style::DesignLayout::default().radius;
-    let effective_radius_override = a
-        .design
-        .as_ref()
-        .and_then(|d| d.layout.as_ref())
-        .map(|l| l.radius)
-        .filter(|&r| (r - default_layout_radius).abs() > 0.01)
-        .or(a.radius);
+    let effective_radius_override = a.radius_override();
     if effective_radius_override != da.radius {
         push_setting(
             &mut out,
@@ -952,20 +958,7 @@ pub fn reset_changed(
             "dark_preset" => a.dark_preset.clone_from(&da.dark_preset),
             "light_preset" => a.light_preset.clone_from(&da.light_preset),
             "colors" => a.colors.clone_from(&da.colors),
-            "radius" => {
-                a.radius = da.radius;
-                if let Some(d) = a.design.as_mut() {
-                    if let Some(layout) = d.layout.as_mut() {
-                        layout.radius = crate::design::style::DesignLayout::default().radius;
-                        if *layout == crate::design::style::DesignLayout::default() {
-                            d.layout = None;
-                        }
-                    }
-                    if d.is_empty() {
-                        a.design = None;
-                    }
-                }
-            }
+            "radius" => set_radius(a, None),
             "ui_font" => a.ui_font.clone_from(&da.ui_font),
             "mono_font" => a.mono_font.clone_from(&da.mono_font),
             "glass.on" => a.glass.on = da.glass.on,
@@ -1447,7 +1440,11 @@ impl SettingsView {
         let generation = crate::icon_theme::generation();
         if self.pack_preview_gen != generation {
             self.pack_preview_gen = generation;
-            self.pack_preview.clear();
+            for (_, images) in self.pack_preview.drain() {
+                for img in images.into_iter().flatten() {
+                    cx.drop_image(img, None);
+                }
+            }
             self.pack_preview_pending.clear();
         }
         if self.pack_preview.contains_key(value) || !self.pack_preview_pending.insert(value.to_string()) {
@@ -1820,7 +1817,7 @@ impl SettingsView {
             let mut a = cx.try_global::<Appearance>().cloned().unwrap_or_default();
             let hex = crate::themes::hex(*c);
             if role == "glass" {
-                a.glass.tint = hex;
+                set_glass_tint(&mut a, cx.theme().mode.is_dark(), hex);
             } else if role == "accent" {
                 a.accent = Some(hex);
             } else {
@@ -3012,10 +3009,7 @@ impl SettingsView {
         };
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let design = current.effective_design(dark);
-        let mut layout = design_layout_or_default(&design);
-        // Honor legacy `Appearance::radius` when no explicit layout override exists.
-        layout.radius = crate::design::resolve::ResolvedDesign::from_appearance(current, dark).radius;
+        let layout = current.effective_design(dark).layout.unwrap_or_default();
         let dirty = self.glass_dirty.clone();
         let slider = |id: &'static str, value: f32, set: Rc<dyn Fn(&mut Appearance, f32)>, cx: &App| -> AnyElement {
             let (slid, released) = (dirty.clone(), dirty.clone());
@@ -3045,14 +3039,12 @@ impl SettingsView {
         };
 
         let radius_slider = {
-            let set_dark = dark;
             slider(
                 "design-radius",
                 (layout.radius / MAX_RADIUS).clamp(0., 1.),
                 Rc::new(move |a, frac| {
                     let radius = (frac * MAX_RADIUS).round();
-                    with_design_layout(a, set_dark, |l| l.radius = radius);
-                    a.radius = None;
+                    set_radius(a, Some(radius));
                 }),
                 cx,
             )
@@ -3246,7 +3238,7 @@ impl SettingsView {
                     })),
             );
         }
-        self.settings_card("Стиль интерфейса", body, cx)
+        body
     }
 
     #[inline(never)]
@@ -3494,8 +3486,7 @@ impl SettingsView {
             );
 
         let resolved_radius = crate::design::resolve::ResolvedDesign::from_appearance(current, dark).radius;
-        let has_radius_override = current.radius.is_some()
-            || current.design.as_ref().and_then(|d| d.layout.as_ref()).is_some();
+        let has_radius_override = current.radius_override().is_some();
         let mut radii = h_flex().flex_wrap().gap_1();
         for (i, (r, label)) in
             [(None, tr("Как в теме")), (Some(0.), tr("Без")), (Some(3.), "3"), (Some(6.), "6"), (Some(10.), "10")]
@@ -3503,29 +3494,11 @@ impl SettingsView {
                 .enumerate()
         {
             let mut next = current.clone();
-            next.radius = None;
+            set_radius(&mut next, r);
             let selected = match r {
                 None => !has_radius_override,
                 Some(val) => has_radius_override && (resolved_radius - val).abs() < 0.5,
             };
-            match r {
-                None => {
-                    if let Some(d) = next.design.as_mut() {
-                        if let Some(layout) = d.layout.as_mut() {
-                            layout.radius = crate::design::style::DesignLayout::default().radius;
-                            if *layout == crate::design::style::DesignLayout::default() {
-                                d.layout = None;
-                            }
-                        }
-                        if d.is_empty() {
-                            next.design = None;
-                        }
-                    }
-                }
-                Some(val) => {
-                    with_design_layout(&mut next, dark, |l| l.radius = val);
-                }
-            }
             radii = radii.child(
                 Button::new(("radius", i))
                     .small()
@@ -4387,10 +4360,7 @@ impl SettingsView {
             });
             let reset = {
                 let mut next = current.clone();
-                next.glass.opacity = None;
-                with_design_surface(&mut next, dark, |s| {
-                    s.opacity = crate::design::style::DesignSurface::default().opacity;
-                });
+                reset_glass_opacity(&mut next, dark);
                 next
             };
             let set_opacity = Rc::new(move |a: &mut Appearance, v: f32| {
@@ -5752,6 +5722,52 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
+
+    #[test]
+    fn layout_edits_preserve_legacy_radius_and_reset_follows_theme() {
+        use super::{Appearance, appearance_with_layout, effective_export_design, set_radius};
+        use crate::design::style::{Density, DesignLayout, DesignSpec};
+
+        let legacy = Appearance { radius: Some(10.), ..Default::default() };
+        let mut edited = appearance_with_layout(&legacy, true, |layout| layout.density = Density::Compact);
+        assert_eq!(edited.radius_override(), Some(10.));
+        assert_eq!(effective_export_design(&edited, true).unwrap().layout.unwrap().radius, 10.);
+        let theme = |radius| DesignSpec {
+            layout: Some(DesignLayout { radius, ..Default::default() }),
+            ..Default::default()
+        };
+        set_radius(&mut edited, None);
+        assert_eq!(edited.radius_override(), None);
+        for radius in [3., 9.] {
+            let resolved = edited.design_over(theme(radius)).layout.unwrap();
+            assert_eq!(resolved.radius, radius);
+            assert_eq!(resolved.density, Density::Compact);
+        }
+        // An explicitly selected 6 px must survive a restart and theme switch.
+        set_radius(&mut edited, Some(6.));
+        let saved = serde_json::to_string(&edited).unwrap();
+        let loaded: Appearance = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.design_over(theme(9.)).layout.unwrap().radius, 6.);
+    }
+
+    #[test]
+    fn glass_picker_and_opacity_reset_update_the_effective_surface() {
+        use super::{Appearance, reset_glass_opacity, set_glass_tint, with_design_surface};
+
+        let mut appearance = Appearance::default();
+        appearance.glass.on = true;
+        appearance.glass.preset = "custom".into();
+        appearance.glass.opacity = Some(0.25);
+        with_design_surface(&mut appearance, true, |surface| surface.rim = 0.4);
+        set_glass_tint(&mut appearance, true, "123abc".into());
+        reset_glass_opacity(&mut appearance, true);
+        let surface = appearance.effective_design(true).surface.unwrap();
+        assert_eq!(appearance.glass.tint, "123abc");
+        assert_eq!(surface.tint_top.as_deref(), Some("#123abc"));
+        assert_eq!(surface.rim, 0.4);
+        assert_eq!(appearance.glass.opacity, None);
+        assert_eq!(surface.opacity, crate::glass::default_opacity(&appearance.glass, true));
+    }
 
     #[test]
     fn post_import_restart_waits_for_active_jobs() {

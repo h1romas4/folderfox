@@ -77,6 +77,7 @@ const ERRORS_RU: &[(&str, &str)] = &[
     ("is inside the Windows folder", "это папка внутри Windows"),
     ("does not contain a FolderFox install", "здесь нет установленного FolderFox"),
     ("is not the all-users install of FolderFox", "это не установка FolderFox для всех пользователей"),
+    ("uninstall FolderFox before switching between per-user and all-users installation", "Чтобы сменить режим установки для одного или всех пользователей, сначала удалите FolderFox."),
     ("an all-users install must be inside {}", "установка для всех пользователей должна быть внутри {}"),
     ("the administrator step failed (exit code {})", "шаг с правами администратора не удался (код {})"),
     ("could not start the administrator step: {}", "шаг с правами администратора не запустился: {}"),

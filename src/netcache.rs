@@ -105,7 +105,7 @@ impl CachedEntry {
             size: self.size,
             modified: self
                 .modified_unix
-                .map(|s| UNIX_EPOCH + Duration::from_secs(s)),
+                .and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s))),
             extra: None,
         };
         entry.set_target(self.target.map(PathBuf::from));
@@ -129,8 +129,12 @@ fn path_key(path: &Path) -> String {
 }
 
 fn normalize_key(path: &Path) -> String {
-    let s = path.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
-    if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        raw.trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase()
+    } else {
+        raw.trim_end_matches('/').to_string()
+    }
 }
 
 /// Saves a listing snapshot for a network/SMB/GVfs path.
@@ -167,8 +171,8 @@ pub fn load(dir: &Path) -> Option<Cached> {
 
 fn load_from(root: &Path, dir: &Path) -> Option<Cached> {
     let file = root.join(path_key(dir));
-    let text = std::fs::read_to_string(file).ok()?;
-    let snap: Snapshot = serde_json::from_str(&text).ok()?;
+    let bytes = crate::util::read_limited(&file, 16 << 20).ok()?;
+    let snap: Snapshot = serde_json::from_slice(&bytes).ok()?;
     if snap.path != normalize_key(dir) {
         return None;
     }
@@ -201,8 +205,8 @@ fn evict_old(root: &Path) {
 
 /// Formats a Unix timestamp into a local human-readable date & time.
 pub fn format_cached_at(unix_secs: u64) -> String {
-    let t = UNIX_EPOCH + Duration::from_secs(unix_secs);
-    crate::fs::format_time(Some(t))
+    let t = UNIX_EPOCH.checked_add(Duration::from_secs(unix_secs));
+    crate::fs::format_time(t)
 }
 
 #[cfg(test)]

@@ -365,9 +365,7 @@ fn parse_content_range(value: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
 }
 
 fn promote_part(part: &Path, dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
+    // A failed replacement must leave the installed model in place.
     fs::rename(part, dest).map_err(|e| e.to_string())
 }
 
@@ -623,6 +621,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_promotion_keeps_installed_model() {
+        let dir = std::env::temp_dir().join(format!("ff-sem-promote-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("model");
+        fs::write(&dest, b"installed").unwrap();
+        assert!(promote_part(&dir.join("missing.part"), &dest).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"installed");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_unsafe_archive_paths() {
         assert!(is_safe_rel_path(Path::new("bin/llama-server")));
         assert!(!is_safe_rel_path(Path::new("../escape")));
@@ -654,6 +663,11 @@ mod tests {
         let mut cache = VerifiedCache::default();
         assert!(cache.matches("k", &file, &sha, Some(5)));
         // Same size and mtime: served from the cache.
+        assert!(cache.matches("k", &file, &sha, Some(5)));
+        fs::write(&file, b"changed").unwrap();
+        assert!(!cache.matches("k", &file, &sha, None));
+        assert!(!cache.entries.contains_key("k"));
+        fs::write(&file, b"hello").unwrap();
         assert!(cache.matches("k", &file, &sha, Some(5)));
         // Wrong pinned digest is rejected and dropped from the cache.
         assert!(!cache.matches("k", &file, &"0".repeat(64), Some(5)));

@@ -839,9 +839,26 @@ impl DateBand {
 }
 
 /// Calendar days since the entry was modified (0 = today).
+/// Caches today's local date for 1s on the calling thread so filtering/sorting
+/// a million rows doesn't call `chrono::Local::now()` a million times.
 fn days_ago(e: &Entry) -> Option<i64> {
+    thread_local! {
+        static TODAY: std::cell::Cell<Option<(std::time::Instant, chrono::NaiveDate)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let today = TODAY.with(|cell| {
+        let now = std::time::Instant::now();
+        if let Some((at, date)) = cell.get()
+            && now.duration_since(at) < std::time::Duration::from_secs(1)
+        {
+            return date;
+        }
+        let date = chrono::Local::now().date_naive();
+        cell.set(Some((now, date)));
+        date
+    });
     let modified: chrono::DateTime<chrono::Local> = e.modified?.into();
-    Some((chrono::Local::now().date_naive() - modified.date_naive()).num_days().max(0))
+    Some((today - modified.date_naive()).num_days().max(0))
 }
 
 /// How rows are grouped under headers.

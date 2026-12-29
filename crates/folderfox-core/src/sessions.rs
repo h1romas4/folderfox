@@ -1,6 +1,6 @@
 //! Named workspace sessions and versioned crash-recovery snapshots (`FEN-014.2`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -42,29 +42,7 @@ impl Default for SessionSnapshot {
     }
 }
 
-impl SessionSnapshot {
-    /// Replaces unreachable/offline tab paths with `fallback` using a caller-supplied
-    /// non-blocking availability predicate (never stalls startup on dead SMB shares).
-    pub fn sanitize_paths<F>(&mut self, fallback: &Path, mut is_available: F)
-    where
-        F: FnMut(&Path) -> bool,
-    {
-        for tab in &mut self.tabs {
-            if !is_available(&tab.left) {
-                tab.left = fallback.to_path_buf();
-            }
-            if let Some(ref right) = tab.right
-                && !is_available(right)
-            {
-                tab.right = None;
-                tab.right_active = false;
-            }
-        }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = 0;
-        }
-    }
-}
+impl SessionSnapshot {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

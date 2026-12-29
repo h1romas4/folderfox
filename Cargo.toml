@@ -20,7 +20,7 @@ exclude = ["crates/folderfox-preview-worker"]
 
 [package]
 name = "folderfox"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -35,6 +35,9 @@ name = "folderfox-look"
 path = "src/bin/folderfox_look.rs"
 
 [dependencies]
+tempfile = "3"
+memchr = "2"
+zeroize = "1"
 folderfox-core = { path = "crates/folderfox-core" }
 folderfox-archive = { path = "crates/folderfox-archive" }
 folderfox-cloud = { path = "crates/folderfox-cloud" }
@@ -115,7 +118,6 @@ dhat-heap = ["dep:dhat"]
 
 # Simulated windows and clicks for UI tests; never part of a release build.
 [dev-dependencies]
-tempfile = "3"
 # Signing packages in the tests of the plugins.
 base64 = "0.22"
 blake2 = "0.11"

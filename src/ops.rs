@@ -302,38 +302,38 @@ async fn open_for_report(path: &Path) -> OpenOutcome {
 }
 
 static OPEN_ARC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static OPEN_ARC_CACHE: std::sync::Mutex<Option<std::collections::HashMap<(String, String), (PathBuf, u64, Option<std::time::SystemTime>)>>> =
-    std::sync::Mutex::new(None);
+type OpenArcCache = std::collections::HashMap<(PathBuf, String), (PathBuf, queue::FileStamp, queue::FileStamp)>;
+static OPEN_ARC_CACHE: std::sync::Mutex<Option<OpenArcCache>> = std::sync::Mutex::new(None);
 
 /// Resolves archive members into a private temp folder, returning `(local_path, from_archive)`.
 /// Reuses an existing extracted file only when it is completely unmodified; otherwise extracts
 /// into a fresh unique directory so edits saved by an external editor are never erased.
 fn prepare_open_target(path: &Path) -> Result<(PathBuf, bool), String> {
     if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
-        let key = (arc.to_string_lossy().into_owned(), inner.clone());
-        if let Some((cached, len, mtime)) = OPEN_ARC_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(&key).cloned())
+        let key = (arc.clone(), inner.clone());
+        let source_stamp = || std::fs::metadata(&arc).ok().filter(|m| m.is_file()).map(|m| queue::FileStamp::of(&m));
+        let before = source_stamp();
+        let hit = OPEN_ARC_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().and_then(|m| m.get(&key).cloned());
+        if let Some((cached, source, extracted)) = hit
+            && before.as_ref() == Some(&source)
             && let Ok(meta) = std::fs::symlink_metadata(&cached)
-            && meta.is_file()
-            && meta.len() == len
-            && meta.modified().ok() == mtime
+            && meta.is_file() && queue::FileStamp::of(&meta) == extracted
         {
             return Ok((cached, true));
         }
         let seq = OPEN_ARC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = open_temp_dir(&key.0, &key.1).join(format!("{}-{seq}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = open_temp_dir(&arc.to_string_lossy(), &inner).join(format!("{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&out) {
+        if let Some(source) = before
+            && source_stamp().as_ref() == Some(&source)
+            && let Ok(meta) = std::fs::symlink_metadata(&out)
+        {
             let mut g = OPEN_ARC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             let map = g.get_or_insert_with(std::collections::HashMap::new);
-            if map.len() > 256 {
-                map.clear();
-            }
-            map.insert(key, (out.clone(), meta.len(), meta.modified().ok()));
+            if map.len() >= 256 { map.clear(); }
+            map.insert(key, (out.clone(), source, queue::FileStamp::of(&meta)));
         }
         return Ok((out, true));
     }
@@ -405,20 +405,20 @@ pub fn copy_relative_for_window(
     win: u64,
     src_root: PathBuf,
     dest_root: PathBuf,
-    rel_path: String,
+    rel_path: std::ffi::OsString,
 ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let (done_tx, done_rx) = futures::channel::oneshot::channel();
-        let mut dest_dir = dest_root.clone();
-        let parts: Vec<&str> = rel_path.split('/').collect();
-        for part in parts.iter().take(parts.len().saturating_sub(1)) {
-            dest_dir.push(part);
+        if let Err(e) = queue::relative_copy_parts(&rel_path) {
+            let _ = tx.send(Err(e));
+            return;
         }
+        let dest_dir = dest_root.join(Path::new(&rel_path).parent().unwrap_or(Path::new("")));
         queue::start_relative_copy_job(win, src_root, dest_root.clone(), rel_path, done_tx);
         let result = futures::executor::block_on(done_rx);
-        let touched = Touched { dirs: vec![dest_root, dest_dir], trees: Vec::new() };
-        note_touched(touched.clone());
+        let touched = Touched { dirs: vec![dest_root, dest_dir], ..Touched::default() };
+        let touched = note_touched(touched);
         if let Ok(res) = result {
             let _ = tx.send(res);
         }
@@ -435,6 +435,16 @@ pub fn run_for_window(
     sources: Vec<PathBuf>,
     dest: Option<PathBuf>,
 ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    run_for_window_guarded(win, op, sources, dest, ())
+}
+
+pub(crate) fn run_for_window_guarded(
+    win: u64,
+    op: FileOp,
+    sources: Vec<PathBuf>,
+    dest: Option<PathBuf>,
+    guard: impl Send + 'static,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
     // Debug trace on stderr: the operation, its paths and the outcome.
     let desc = std::env::var_os("FOLDERFOX_DEBUG").map(|_| format!("{op:?} {sources:?} -> {dest:?}"));
     if let Some(desc) = &desc {
@@ -447,8 +457,9 @@ pub fn run_for_window(
         let touched = Touched::of(op, &sources, dest.as_deref());
         let inner = queue::with_window(win, || run_inner(op, sources, dest));
         let result = futures::executor::block_on(inner);
+        drop(guard);
         // Also after an error or a cancel: part of the work may be done.
-        note_touched(touched.clone());
+        let touched = note_touched(touched);
         if let Ok(result) = result {
             if let Some(desc) = &desc {
                 crate::debug_log!("op done: {desc}: {result:?}");
@@ -464,12 +475,14 @@ pub fn run_for_window(
 /// What a finished operation changed, so that every pane showing it can read
 /// it again: folder watchers do not see archives and are unreliable on
 /// network drives.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Touched {
     /// Folders (also inside archives) whose direct items changed.
     dirs: Vec<PathBuf>,
     /// Items written into the destination: folders may have been merged.
     trees: Vec<PathBuf>,
+    /// The last direct folder is a component prefix of every tree.
+    has_common_dest: bool,
 }
 
 impl Touched {
@@ -486,44 +499,53 @@ impl Touched {
         if let Some(d) = dest {
             t.dirs.push(d.to_path_buf());
             t.trees.extend(sources.iter().filter_map(|s| s.file_name()).map(|n| d.join(n)));
+            // Unix appends a single normal component. Windows joins can replace
+            // a drive or normalize verbatim paths, so verify the prefix there.
+            t.has_common_dest = !t.trees.is_empty()
+                && (!cfg!(windows) || t.trees.iter().all(|tree| tree.starts_with(d)));
         }
         t
     }
 
     /// Every folder whose contents changed.
-    pub fn folders(&self) -> Vec<PathBuf> {
-        self.dirs.iter().chain(&self.trees).cloned().collect()
+    pub fn folders(&self) -> impl Iterator<Item = &PathBuf> + Clone {
+        self.dirs.iter().chain(&self.trees)
     }
 
     /// Whether a pane showing `dir` has to be read again.
     pub fn affects(&self, dir: &Path) -> bool {
         self.dirs.iter().any(|d| crate::util::path_eq(d, dir))
-            || self.trees.iter().any(|t| crate::util::path_starts_with(dir, t))
+            || ((!self.has_common_dest || crate::util::path_starts_with(dir, self.dirs.last().unwrap()))
+                && self.trees.iter().any(|t| crate::util::path_starts_with(dir, t)))
     }
 }
 
 /// Finished operations by number; each window remembers the last one it saw.
-static TOUCHED: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, Touched)>)> =
+static TOUCHED: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, std::sync::Arc<Touched>)>)> =
     std::sync::Mutex::new((0, std::collections::VecDeque::new()));
 const TOUCHED_KEEP: usize = 64;
 
 /// Folders changed by something else than `run` (the Recycle Bin).
 pub fn note_changed_dirs(dirs: Vec<PathBuf>) {
-    note_touched(Touched { dirs, trees: Vec::new() });
+    note_touched(Touched { dirs, ..Touched::default() });
 }
 
-fn note_touched(t: Touched) {
+fn note_touched(t: Touched) -> std::sync::Arc<Touched> {
+    let t = std::sync::Arc::new(t);
     let mut log = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
     log.0 += 1;
     let n = log.0;
-    log.1.push_back((n, t));
+    log.1.push_back((n, t.clone()));
     if log.1.len() > TOUCHED_KEEP {
-        log.1.pop_front();
+        let expired = log.1.pop_front();
+        drop(log);
+        drop(expired);
     }
+    t
 }
 
 /// Operations finished after number `seen`, which is moved to the newest.
-pub fn touched_since(seen: &mut u64) -> Vec<Touched> {
+pub fn touched_since(seen: &mut u64) -> Vec<std::sync::Arc<Touched>> {
     let log = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
     let from = std::mem::replace(seen, log.0);
     log.1.iter().filter(|(n, _)| *n > from).map(|(_, t)| t.clone()).collect()
@@ -3027,12 +3049,17 @@ mod imp {
     /// characters and '/' is percent-encoded, byte by byte).
     pub(super) fn uri_encode(path: &Path) -> String {
         use std::os::unix::ffi::OsStrExt;
-        let mut out = String::from("file://");
-        for &b in path.as_os_str().as_bytes() {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let bytes = path.as_os_str().as_bytes();
+        let mut out = String::with_capacity("file://".len() + bytes.len());
+        out.push_str("file://");
+        for &b in bytes {
             if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
                 out.push(b as char);
             } else {
-                out.push_str(&format!("%{b:02X}"));
+                out.push('%');
+                out.push(HEX[usize::from(b >> 4)] as char);
+                out.push(HEX[usize::from(b & 0x0f)] as char);
             }
         }
         out
@@ -3418,6 +3445,39 @@ mod tests {
     }
 
     #[test]
+    fn touched_matches_full_tree_scan() {
+        let mut sources = vec![PathBuf::from("src/item"), PathBuf::from("src/item"), PathBuf::from("/"), PathBuf::from("../odd")];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            sources.push(PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xff")));
+        }
+        #[cfg(windows)]
+        sources.push(PathBuf::from(r"src\D:other"));
+        let mut destinations = vec!["", ".", "..", "./a", "a/../b", "/a//./box.zip/in/", "/"];
+        #[cfg(windows)]
+        destinations.extend([r"C:", r"C:\Root", r"\\server\share", r"\\?\C:\root\..\dest"]);
+        #[cfg(not(windows))]
+        destinations.push("//root");
+        for dest in destinations {
+            let d = Path::new(dest);
+            let t = Touched::of(FileOp::Move, &sources, Some(d));
+            let trees: Vec<_> = sources.iter().filter_map(|s| s.file_name()).map(|n| d.join(n)).collect();
+            assert!(t.folders().eq(t.dirs.iter().chain(&trees)));
+            let mut panes = vec![d.to_owned(), d.join("other"), PathBuf::from("src"), PathBuf::from("/elsewhere")];
+            panes.extend(trees.iter().cloned());
+            panes.extend(trees.iter().map(|p| p.join("deep")));
+            #[cfg(windows)]
+            panes.push(PathBuf::from(r"c:\ROOT\ITEM\deep"));
+            for pane in panes {
+                let expected = t.dirs.iter().any(|p| crate::util::path_eq(p, &pane))
+                    || trees.iter().any(|p| crate::util::path_starts_with(&pane, p));
+                assert_eq!(t.affects(&pane), expected, "{dest:?} {pane:?}");
+            }
+        }
+    }
+
+    #[test]
     fn finished_operations_name_the_folders_to_read_again() {
         let (src, arc) = (PathBuf::from("/a/src"), PathBuf::from("/a/box.zip/in"));
         let t = Touched::of(FileOp::Copy, &[src.join("x"), src.join("dir")], Some(&arc));
@@ -3703,6 +3763,24 @@ mod tests {
         use super::*;
         use core::prelude::v1::test;
         use super::super::imp;
+
+        #[test]
+        fn uri_encode_matches_reference_for_every_byte() {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let mut bytes = Vec::new();
+            let mut expected = String::from("file://");
+            for b in 0..=u8::MAX {
+                bytes.push(b);
+                if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+                    expected.push(b as char);
+                } else {
+                    expected.push_str(&format!("%{b:02X}"));
+                }
+                assert_eq!(imp::uri_encode(std::path::Path::new(OsStr::from_bytes(&bytes))), expected);
+            }
+        }
 
         #[test]
         fn uri_roundtrip() {
@@ -4139,6 +4217,14 @@ mod tests {
         assert_ne!(first, second, "reopening after edit must use a new working copy");
         assert_eq!(std::fs::read(&first).unwrap(), b"user-saved-edit", "previous edits must survive");
         assert_eq!(std::fs::read(&second).unwrap(), b"archive-v1");
+        assert_eq!(super::prepare_open_target(&virtual_path).unwrap().0, second);
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&arc).unwrap());
+        z.start_file("note.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut z, b"archive-updated").unwrap();
+        z.finish().unwrap();
+        let (third, _) = super::prepare_open_target(&virtual_path).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(std::fs::read(&third).unwrap(), b"archive-updated");
         let _ = std::fs::remove_dir_all(&d);
     }
 

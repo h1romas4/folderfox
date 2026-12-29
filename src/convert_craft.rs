@@ -303,16 +303,11 @@ fn run(src: &Path, dst: &Path, photo: Option<&Photo>, ffmpeg: Option<&Path>, can
 }
 
 fn read_limited(src: &Path) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", tr("Не удалось прочитать файл")))?;
-    // A FIFO or device would block `read` forever.
-    if !meta.is_file() {
-        return Err(tr("Не удалось прочитать файл: это не обычный файл").to_string());
-    }
-    let len = meta.len();
-    if len > MAX_DOC_BYTES {
-        return Err(tr("Файл слишком большой (больше 512 МБ)").to_string());
-    }
-    std::fs::read(src).map_err(|e| format!("{}: {e}", tr("Не удалось прочитать файл")))
+    crate::viewers::regular::read(src, MAX_DOC_BYTES).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidInput => tr("Не удалось прочитать файл: это не обычный файл").to_string(),
+        std::io::ErrorKind::FileTooLarge => tr("Файл слишком большой (больше 512 МБ)").to_string(),
+        _ => format!("{}: {e}", tr("Не удалось прочитать файл")),
+    })
 }
 
 fn write_all(mut f: File, bytes: &[u8]) -> Result<(), String> {
@@ -417,8 +412,8 @@ fn convert_sheet(src: &Path, src_ext: &str, tmp: File, dst_ext: &str, cancel: &A
         "ods" => write_ods(&sheets)?,
         "csv" => write_csv(&sheets)?,
         "json" => write_json(&sheets)?,
-        "md" => write_md(&sheets),
-        "html" => write_html(&sheets),
+        "md" => write_md(&sheets)?,
+        "html" => write_html(&sheets)?,
         _ => return Err(tr("Неподдерживаемый формат назначения").to_string()),
     };
     check_cancel(cancel)?;
@@ -433,12 +428,13 @@ fn read_sheets(bytes: &[u8], ext: &str) -> Result<Vec<Sheet>, String> {
             use craft_xlsx::{Limits, Package, SheetKind};
             let mut package = Package::open(bytes, &Limits::default()).map_err(|e| bad(&e))?;
             let workbook = package.workbook().map_err(|e| bad(&e))?;
-            let strings = package.shared_strings().unwrap_or_default();
+            let strings = crate::viewers::spreadsheet::strings(&mut package).map_err(|e| bad(&e))?;
             for entry in workbook.sheets.iter().filter(|e| e.kind == SheetKind::Worksheet && e.part.is_some()) {
                 let mut cells = BTreeMap::new();
-                package
+                let part = package
                     .sheet(entry, |row| {
                         for cell in &row.cells {
+                            crate::viewers::spreadsheet::check_string(&cell.value, &strings)?;
                             let v = cell.value.resolve(&strings, workbook.date_1904);
                             if !v.is_empty() && (cell.at.row as usize) < MAX_ROWS && (cell.at.col as usize) < MAX_COLS {
                                 cells.insert((cell.at.row, cell.at.col), v);
@@ -447,6 +443,9 @@ fn read_sheets(bytes: &[u8], ext: &str) -> Result<Vec<Sheet>, String> {
                         Ok(())
                     })
                     .map_err(|e| bad(&e))?;
+                if let Some(reason) = part.damaged {
+                    return Err(bad(&reason));
+                }
                 out.push(Sheet { name: entry.name.clone(), cells });
             }
         }
@@ -561,7 +560,8 @@ fn json_cell(v: Option<&Value>) -> serde_json::Value {
 /// duplicates get a numeric suffix.
 fn json_headers(sheet: &Sheet) -> Vec<String> {
     let cols = sheet.cells.keys().map(|k| k.1).max().map_or(0, |m| m as usize + 1);
-    let mut used: Vec<String> = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    let mut next = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(cols);
     for c in 0..cols as u32 {
         let base = match sheet.cells.get(&(0, c)) {
@@ -573,15 +573,35 @@ fn json_headers(sheet: &Sheet) -> Vec<String> {
         };
         let base = if base.is_empty() { format!("col_{}", c + 1) } else { base };
         let mut candidate = base.clone();
-        let mut n = 2;
-        while used.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
+        let n = next.entry(base.to_ascii_lowercase()).or_insert(2);
+        while !used.insert(candidate.to_ascii_lowercase()) {
             candidate = format!("{base}_{n}");
-            n += 1;
+            *n += 1;
         }
-        used.push(candidate.clone());
         out.push(candidate);
     }
     out
+}
+
+/// JSON duplicates every header per row and stores a full map in memory.
+/// Bound the whole workbook before expanding even one sparse rectangle.
+fn check_dense_export(sheets: &[Sheet], json: bool) -> Result<(), String> {
+    let mut fields_left = if json { 1_000_000 } else { MAX_CSV_FIELDS };
+    let mut bytes_left = MAX_CSV_BYTES;
+    let too_large = || tr("Книга слишком большая для конвертации").to_string();
+    for sheet in sheets {
+        let Some((r, c)) = sheet_bounds(sheet) else { continue };
+        let rows = r as usize + 1;
+        let fields = rows.saturating_mul(c as usize + 1);
+        fields_left = fields_left.checked_sub(fields).ok_or_else(too_large)?;
+        // Minimum per-field overhead, plus the content that is copied.
+        bytes_left = bytes_left.checked_sub(fields.saturating_mul(10)).ok_or_else(too_large)?;
+        for (&(row, _), v) in &sheet.cells {
+            let copies = if json && row == 0 { rows } else { 1 };
+            bytes_left = bytes_left.checked_sub(value_text(v).len().saturating_mul(copies)).ok_or_else(too_large)?;
+        }
+    }
+    Ok(())
 }
 
 fn sheet_json_rows(sheet: &Sheet) -> Vec<serde_json::Value> {
@@ -599,6 +619,7 @@ fn sheet_json_rows(sheet: &Sheet) -> Vec<serde_json::Value> {
 }
 
 fn write_json(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    check_dense_export(sheets, true)?;
     let root = if sheets.len() == 1 {
         serde_json::Value::Array(sheet_json_rows(&sheets[0]))
     } else {
@@ -637,7 +658,8 @@ fn md_row(sheet: &Sheet, r: u32, max_col: u32) -> String {
     line
 }
 
-fn write_md(sheets: &[Sheet]) -> Vec<u8> {
+fn write_md(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    check_dense_export(sheets, false)?;
     let multi = sheets.len() > 1;
     let mut out = String::new();
     for sheet in sheets {
@@ -656,7 +678,7 @@ fn write_md(sheets: &[Sheet]) -> Vec<u8> {
         }
         out.push('\n');
     }
-    out.into_bytes()
+    Ok(out.into_bytes())
 }
 
 fn html_esc(s: &str) -> String {
@@ -674,7 +696,8 @@ fn html_esc(s: &str) -> String {
     o
 }
 
-fn write_html(sheets: &[Sheet]) -> Vec<u8> {
+fn write_html(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    check_dense_export(sheets, false)?;
     let title = sheets.first().map_or("Spreadsheet", |s| s.name.as_str());
     let mut out = String::from("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str(&format!("<title>{}</title>\n", html_esc(title)));
@@ -709,7 +732,7 @@ th { background: #f2f2f2; }\n\
         out.push_str("</table>\n");
     }
     out.push_str("</body>\n</html>\n");
-    out.into_bytes()
+    Ok(out.into_bytes())
 }
 
 /// First sheet only, values only, UTF-8 with BOM (Excel needs it for Cyrillic).
@@ -1404,10 +1427,10 @@ mod tests {
         assert_eq!(json["First"][0]["name_2"], 4.5);
         assert_eq!(json["First"][0]["name"], "line1\nline2|pipe");
         assert!(json["Second"][0]["b"].is_null());
-        let md = String::from_utf8(write_md(&sheets)).unwrap();
+        let md = String::from_utf8(write_md(&sheets).unwrap()).unwrap();
         assert!(md.contains("## First") && md.contains("## Second"), "{md}");
         assert!(md.contains("line1<br>line2\\|pipe"), "{md}");
-        let html = String::from_utf8(write_html(&sheets)).unwrap();
+        let html = String::from_utf8(write_html(&sheets).unwrap()).unwrap();
         assert!(html.contains("<h2>First</h2>") && html.contains("<h2>Second</h2>"), "{html}");
         assert!(html.contains("&lt;b&gt;&quot;x&quot;&amp;&#39;&lt;/b&gt;&#39;"), "{html}");
         std::fs::remove_dir_all(&dir).ok();
@@ -1458,6 +1481,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&back2).unwrap().trim_start_matches('\u{feff}'), text);
         run(&ods, &dir.join("d.xlsx")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dense_exports_reject_large_sparse_grids_and_repeated_headers() {
+        let mut sheet = Sheet { name: "test".into(), cells: BTreeMap::new() };
+        sheet.cells.insert(((MAX_ROWS - 1) as u32, (MAX_COLS - 1) as u32), Value::text("x"));
+        let sheets = [sheet];
+        assert!(write_json(&sheets).is_err());
+        assert!(write_md(&sheets).is_err());
+        assert!(write_html(&sheets).is_err());
+        let mut sheet = Sheet { name: "test".into(), cells: BTreeMap::new() };
+        sheet.cells.insert((0, 0), Value::text("h".repeat(8192)));
+        sheet.cells.insert((20000, 0), Value::text("x"));
+        assert!(write_json(&[sheet]).is_err());
     }
 
     #[test]
@@ -1700,7 +1737,7 @@ mod tests {
 
     /// Damaged files end as an error: nothing hangs, nothing gets out.
     #[test]
-    fn damaged_photos_are_errors() {
+    fn damaged_photos_do_not_panic_and_empty_photos_are_rejected() {
         let dir = scratch("damaged");
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8 * 3, y as u8 * 5, 90])));
         let avif = crate::photo_codecs::write_avif(&img, 85, None).unwrap();
@@ -1725,7 +1762,10 @@ mod tests {
                 let _ = crate::viewers::util::decode_image_path(&path);
                 let _ = crate::viewers::raw::photo_facts(&path);
             }
+            std::fs::write(&path, []).unwrap();
+            assert!(crate::viewers::util::decode_image_path(&path).is_err());
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

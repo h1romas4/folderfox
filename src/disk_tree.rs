@@ -245,7 +245,27 @@ pub fn scan(root: &Path, old: Option<(&Tree, &Changed)>, skip: &[PathBuf], progr
     let at = now();
     let journal = journal_of(root);
     let old = old.filter(|(t, c)| t.root == root && !matches!(c, Changed::Everything));
+    // USN resolves IDs to canonical paths. The UI can use different case
+    // and separators for the same folder.
+    #[cfg(windows)]
+    let folded = match old {
+        Some((_, Changed::Folders(paths))) => paths.iter()
+            .map(|p| crate::index_changes::key(&p.to_string_lossy()))
+            .collect::<HashSet<_>>(),
+        _ => HashSet::new(),
+    };
+    let changed_folder = |changed: &Changed, path: &Path| {
+        let Changed::Folders(paths) = changed else { return false };
+        #[cfg(windows)]
+        return !paths.is_empty() && folded.contains(&crate::index_changes::key(&path.to_string_lossy()));
+        #[cfg(not(windows))]
+        paths.contains(path)
+    };
+    let scanned_at = old.map_or(0, |(tree, _)| tree.at);
     let own = std::fs::metadata(root).ok().map_or(0, |m| secs(m.modified().ok()));
+    // A replacement of the root itself may only notify its parent, which is
+    // outside this scan. We already stat the root, so validate that too.
+    let old = old.filter(|(tree, _)| own != 0 && tree.nodes[0].own == own);
     let raw = |parent: usize, name: String, own: u32| Raw {
         parent,
         name,
@@ -279,11 +299,12 @@ pub fn scan(root: &Path, old: Option<(&Tree, &Changed)>, skip: &[PathBuf], progr
             drop(w);
 
             let known = job.old.zip(old);
-            let fresh = job.fresh || matches!(known, Some((_, (_, Changed::Under(p)))) if *p == job.path);
+            let fresh = job.fresh || matches!(known, Some((_, (_, Changed::Under(p))))
+                if crate::util::path_starts_with(&job.path, p));
             let reuse = known.filter(|(id, (tree, changed))| {
                 !fresh
                     && tree.nodes[*id].flags & DENIED == 0
-                    && !matches!(changed, Changed::Folders(set) if set.contains(&job.path))
+                    && !changed_folder(changed, &job.path)
             });
             // Name → (node of the old tree, its time) of the folders inside.
             let before: HashMap<&str, (usize, u32)> = known
@@ -309,7 +330,11 @@ pub fn scan(root: &Path, old: Option<(&Tree, &Changed)>, skip: &[PathBuf], progr
                         if skip.contains(&path) || job.depth >= MAX_DEPTH {
                             continue;
                         }
-                        let old = before.get(name.as_str()).map(|b| b.0);
+                        // A new child can reuse the name of a deleted folder.
+                        // A timestamp in the scan second is ambiguous too.
+                        let old = before.get(name.as_str())
+                            .filter(|&&(_, previous)| reuse.is_some() || (own != 0 && own == previous && own < scanned_at))
+                            .map(|b| b.0);
                         let id = w.raw.len();
                         w.raw.push(raw(job.id, name, own));
                         w.jobs.push(Job { id, path, old, fresh, depth: job.depth + 1 });
@@ -752,17 +777,24 @@ impl Filter {
                 let size_ok = self.min.is_none_or(|m| n.size >= m) && self.max.is_none_or(|m| n.size <= m);
                 let age = u64::from(now.saturating_sub(n.newest));
                 let age_ok = self.older.is_none_or(|a| n.newest > 0 && age >= a) && self.newer.is_none_or(|a| age <= a);
-                let named = !n.is_small() && self.name_ok(&tree.name(id).to_lowercase());
+                let name_matches = || {
+                    self.names.is_empty() || (!n.is_small() && self.name_ok(&tree.name(id).to_lowercase()))
+                };
                 if n.is_dir() {
                     // A big folder says little ("Users" is over 1 GB too):
                     // by size alone only files are found.
                     let whole = folders && (!self.names.is_empty() || self.older.is_some()) && n.size > 0;
-                    if whole && size_ok && age_ok && (self.names.is_empty() || named) {
+                    if whole && size_ok && age_ok && name_matches() {
                         out.push(id);
                     } else if self.min.is_none_or(|m| n.size >= m) {
                         stack.push(id);
                     }
-                } else if !n.is_small() && named && size_ok && age_ok && (!self.duplicates || duplicates.contains(&id)) {
+                } else if !n.is_small()
+                    && size_ok
+                    && age_ok
+                    && (!self.duplicates || duplicates.contains(&id))
+                    && name_matches()
+                {
                     out.push(id);
                 }
             }
@@ -1025,6 +1057,44 @@ mod tests {
         std::fs::remove_dir_all(tmp.0.join("app")).unwrap();
         let s = again(&Changed::Folders([tmp.0.clone()].into()));
         assert!(!s.contains_key(&tmp.0.join("app")));
+    }
+
+    #[test]
+    fn replaced_directory_does_not_inherit_stale_children() {
+        let tmp = sample("recreated");
+        let mut old = full(&tmp.0);
+        let id = old.nearest(&tmp.0.join("app"));
+        old.nodes[id].own = 1;
+        std::fs::remove_dir_all(tmp.0.join("app")).unwrap();
+        std::fs::create_dir(tmp.0.join("app")).unwrap();
+        let changed = Changed::Folders([tmp.0.clone()].into());
+        let next = scan(&tmp.0, Some((&old, &changed)), &[], &Progress::default()).unwrap();
+        assert_eq!(sizes(&next), sizes(&full(&tmp.0)));
+    }
+
+    #[test]
+    fn replaced_root_does_not_inherit_stale_listing() {
+        let tmp = sample("recreated-root");
+        let mut old = full(&tmp.0);
+        old.nodes[0].own = 1;
+        std::fs::remove_dir_all(&tmp.0).unwrap();
+        std::fs::create_dir(&tmp.0).unwrap();
+        let changed = Changed::Folders(HashSet::new());
+        let next = scan(&tmp.0, Some((&old, &changed)), &[], &Progress::default()).unwrap();
+        assert_eq!(sizes(&next), sizes(&full(&tmp.0)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usn_paths_ignore_case_and_separator_style() {
+        let tmp = sample("usn-path");
+        let old = full(&tmp.0);
+        put(tmp.0.join("films/new.mkv"), 400 * K, 10);
+        let path = PathBuf::from(tmp.0.join("FILMS").to_string_lossy().replace('\\', "/"));
+        for changed in [Changed::Folders([path.clone()].into()), Changed::Under(path)] {
+            let next = scan(&tmp.0, Some((&old, &changed)), &[], &Progress::default()).unwrap();
+            assert_eq!(sizes(&next), sizes(&full(&tmp.0)));
+        }
     }
 
     #[test]

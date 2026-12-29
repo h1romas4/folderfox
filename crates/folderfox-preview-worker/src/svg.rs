@@ -63,28 +63,10 @@ fn parse(data: &[u8]) -> Result<resvg::usvg::Tree, String> {
 }
 
 fn read_limited(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Never block on a FIFO or device node if pointed to by a path or symlink.
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let f = opts.open(path).map_err(|e| e.to_string())?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("Пустой рисунок".into());
-    }
-    if meta.len() > cap {
-        return Err("LIMIT_EXCEEDED".into());
-    }
-    let mut out = Vec::new();
-    f.take(cap + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
-    if out.len() as u64 > cap {
-        return Err("LIMIT_EXCEEDED".into());
-    }
-    Ok(out)
+    crate::regular::read(path, cap).map_err(|e| match e.kind() {
+        std::io::ErrorKind::FileTooLarge => "LIMIT_EXCEEDED".into(),
+        _ => e.to_string(),
+    })
 }
 
 fn gunzip_limited(data: &[u8], cap: u64) -> Result<Vec<u8>, String> {

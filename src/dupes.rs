@@ -402,7 +402,7 @@ impl Render for DupesView {
                                 let p_chk = path.clone();
                                 let p_rev = path;
                                 h_flex()
-                                    .id(("dupe-file", gi * 10_000 + fi))
+                                    .id((gpui_kit::SharedString::from(format!("dupe-file-{gi}")), fi))
                                     .gap_2()
                                     .px_1()
                                     .py_0p5()
@@ -410,7 +410,7 @@ impl Render for DupesView {
                                     .items_center()
                                     .hover(move |s| s.bg(accent))
                                     .child(
-                                        Checkbox::new(("dupe-chk", gi * 10_000 + fi))
+                                        Checkbox::new((gpui_kit::SharedString::from(format!("dupe-chk-{gi}")), fi))
                                             .checked(checked)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !this.selected.remove(&p_chk) {
@@ -421,7 +421,7 @@ impl Render for DupesView {
                                     )
                                     .child(
                                         div()
-                                            .id(("dupe-path", gi * 10_000 + fi))
+                                            .id((gpui_kit::SharedString::from(format!("dupe-path-{gi}")), fi))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()

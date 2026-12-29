@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
-use windows::Win32::UI::Shell::{ASSOC_FILTER_RECOMMENDED, BHID_DataObject, IAssocHandler, SHAssocEnumHandlers};
-use windows::core::{HSTRING, PWSTR};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    ASSOC_FILTER_RECOMMENDED, BHID_DataObject, IAssocHandler, ILCreateFromPathW, ILFree,
+    IShellItemArray, SHAssocEnumHandlers, SHCreateShellItemArrayFromIDLists,
+};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 use crate::localized::{expand_env, resolve_indirect};
 use crate::sta;
+use crate::wide::wide;
 
 /// More than this is not a menu any more.
 const MAX: usize = 16;
@@ -101,11 +106,31 @@ pub fn open(ext: &str, name: &str, files: &[PathBuf]) -> Result<(), String> {
 
 fn run(h: &IAssocHandler, files: &[PathBuf]) -> Result<(), String> {
     let refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-    let array = unsafe { crate::pkgverbs::make_shell_array(&refs) }.ok_or("file not found")?;
+    let array = unsafe { make_shell_array(&refs) }.ok_or("file not found")?;
     unsafe {
         let data: IDataObject = array.BindToHandler(None, &BHID_DataObject).map_err(|e| e.message())?;
         h.Invoke(&data).map_err(|e| e.message())
     }
+}
+
+unsafe fn make_shell_array<P: AsRef<Path>>(items: &[P]) -> Option<IShellItemArray> {
+    let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+    for p in items {
+        let w = wide(p.as_ref());
+        let pidl = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
+        if !pidl.is_null() {
+            pidls.push(pidl);
+        }
+    }
+    if pidls.is_empty() {
+        return None;
+    }
+    let consts: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| *p as *const _).collect();
+    let arr = unsafe { SHCreateShellItemArrayFromIDLists(&consts) }.ok();
+    for p in pidls {
+        unsafe { ILFree(Some(p)) };
+    }
+    arr
 }
 
 #[cfg(test)]

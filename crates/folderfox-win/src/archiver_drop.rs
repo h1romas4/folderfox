@@ -2,17 +2,33 @@
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub struct ProtectedDrop {
     pub paths: Vec<PathBuf>,
-    /// Remove after the queued transfer finishes or is cancelled.
-    pub temp_dir: PathBuf,
+    /// Move into the queued transfer so closing its window cannot remove live files.
+    pub guard: DropGuard,
 }
 
-pub fn is_archiver_temp_path(path: &Path) -> bool {
-    matches_root(path, &std::env::temp_dir())
+#[derive(Clone)]
+pub struct DropGuard {
+    _dir: Arc<StagingDir>,
+}
+
+const LEASE: &str = ".in-use";
+
+struct StagingDir {
+    path: PathBuf,
+    lease: Option<fs::File>,
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 fn matches_root(path: &Path, root: &Path) -> bool {
@@ -120,7 +136,32 @@ fn cleanup(root: &Path, now: SystemTime) {
                 .and_then(|t| now.duration_since(t).ok())
                 .is_some_and(|age| age > Duration::from_secs(3600))
         {
-            let _ = fs::remove_dir_all(entry.path());
+            // A transfer can outlive the stale threshold, even in another process.
+            let dir = entry.path();
+            let lease_path = dir.join(LEASE);
+            let lease = match fs::File::open(&lease_path) {
+                Ok(file) if file.try_lock().is_ok() => Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None, // Older versions.
+                _ => continue,
+            };
+            // On Windows an open lease handle blocks removing the directory or
+            // the lease file itself, so clear everything else first.
+            if let Ok(inner) = fs::read_dir(&dir) {
+                for item in inner.flatten() {
+                    if item.file_name() == LEASE {
+                        continue;
+                    }
+                    let p = item.path();
+                    if item.file_type().is_ok_and(|t| t.is_dir()) {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+            drop(lease);
+            let _ = fs::remove_file(&lease_path);
+            let _ = fs::remove_dir(&dir);
         }
     }
 }
@@ -135,17 +176,12 @@ fn protect_in(paths: &[PathBuf], root: &Path) -> Option<ProtectedDrop> {
         return None;
     }
     cleanup(root, SystemTime::now());
-    let dir = create_drop_dir(root).ok()?;
-    match stage_paths(paths, root, &dir) {
-        Ok(paths) => Some(ProtectedDrop {
-            paths,
-            temp_dir: dir,
-        }),
-        Err(_) => {
-            let _ = fs::remove_dir_all(dir);
-            None
-        }
-    }
+    let mut dir = StagingDir { path: create_drop_dir(root).ok()?, lease: None };
+    let lease = fs::File::create_new(dir.path.join(LEASE)).ok()?;
+    lease.try_lock().ok()?;
+    dir.lease = Some(lease);
+    let paths = stage_paths(paths, root, &dir.path).ok()?;
+    Some(ProtectedDrop { paths, guard: DropGuard { _dir: Arc::new(dir) } })
 }
 
 fn stage_paths(paths: &[PathBuf], root: &Path, dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -213,11 +249,15 @@ mod tests {
         assert!(drop.paths[0].join("empty").is_dir());
         assert!(!drop.paths[0].join("link").exists());
         assert_eq!(drop.paths[1], other);
-        cleanup(&root, SystemTime::now());
-        assert!(drop.temp_dir.exists());
+        let staged = drop.paths[0].clone();
+        let queued = drop.guard.clone();
+        std::mem::drop(drop);
         cleanup(&root, SystemTime::now() + Duration::from_secs(3610));
-        assert!(!drop.temp_dir.exists());
+        assert!(staged.exists());
+        std::mem::drop(queued);
+        assert!(!staged.exists());
         assert!(other.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -233,13 +273,33 @@ mod tests {
         let drop = protect_in(&[a.clone(), b.clone()], &root).unwrap();
         assert_eq!(fs::read_to_string(&drop.paths[0]).unwrap(), "one");
         assert_eq!(fs::read_to_string(&drop.paths[1]).unwrap(), "two");
-        fs::remove_dir_all(&drop.temp_dir).unwrap();
+        // Cancellation before dispatch releases the entire staging directory.
+        std::mem::drop(drop);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         assert_eq!(fs::read_to_string(&a).unwrap(), "one");
         assert_eq!(fs::read_to_string(&b).unwrap(), "two");
         fs::remove_file(&b).unwrap();
         assert!(protect_in(&[a, b], &root).is_none());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_cleanup_reclaims_abandoned_and_legacy_staging_only() {
+        let root = create_drop_dir(&std::env::temp_dir()).unwrap();
+        let abandoned = create_drop_dir(&root).unwrap();
+        let legacy = create_drop_dir(&root).unwrap();
+        let lease = fs::File::create_new(abandoned.join(LEASE)).unwrap();
+        lease.try_lock().unwrap();
+        let later = SystemTime::now() + Duration::from_secs(3610);
+        cleanup(&root, later);
+        assert!(abandoned.is_dir());
+        assert!(!legacy.exists());
+        // A crash releases the lock but leaves the lease file behind.
+        drop(lease);
+        cleanup(&root, later);
+        assert!(!abandoned.exists());
+        fs::remove_dir(root).unwrap();
     }
 
     #[cfg(unix)]

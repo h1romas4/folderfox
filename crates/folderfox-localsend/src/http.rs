@@ -319,7 +319,8 @@ fn handle_connection<S: Read + Write>(
                 drop(f);
                 // Atomically place into a free name without clobbering existing files or symlinks.
                 for _ in 0..64 {
-                    let target = unique_target(&base_target);
+                    let target = unique_target(&base_target)
+                        .ok_or_else(|| CopyError::Io(io::Error::new(io::ErrorKind::AlreadyExists, "target name exhausted")))?;
                     match folderfox_core::fsmove::rename_no_replace(&part, &target) {
                         Ok(()) => return Ok(()),
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -733,6 +734,12 @@ fn parse_query(q: &str) -> HashMap<String, String> {
         .collect()
 }
 
+#[cfg(test)]
+#[test]
+fn malformed_escape_preserves_utf8() {
+    assert_eq!(percent_decode("%a\u{44f}+%好%20"), "%a\u{44f} %好 ");
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -740,7 +747,8 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3])
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
             i += 3;
@@ -752,19 +760,24 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn unique_target(wanted: &Path) -> PathBuf {
-    if !wanted.exists() {
-        return wanted.to_path_buf();
+fn unique_target(wanted: &Path) -> Option<PathBuf> {
+    let taken = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|_| true)
+            .unwrap_or_else(|e| e.kind() != io::ErrorKind::NotFound)
+    };
+    if !taken(wanted) {
+        return Some(wanted.to_path_buf());
     }
     let parent = wanted.parent().unwrap_or(Path::new(""));
     let name = wanted.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     for n in 2..10_000u32 {
         let candidate = parent.join(folderfox_core::transfer::numbered_name(name, false, n));
-        if !candidate.exists() {
-            return candidate;
+        if !taken(&candidate) {
+            return Some(candidate);
         }
     }
-    wanted.to_path_buf()
+    None
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 use crate::design::{empty_state, inline_error_banner, modal_footer, modal_header};
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,50 +133,32 @@ impl FileMetaStamp {
     }
 }
 
-/// Lossless key for matching files without collapsing distinct non-UTF-8 Unix names.
-fn exact_name_key(os: &std::ffi::OsStr) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        if let Ok(s) = std::str::from_utf8(os.as_bytes()) {
-            return s.to_string();
-        }
-        let mut hex = String::with_capacity(os.as_bytes().len() * 2 + 2);
-        hex.push_str("\0x");
-        for b in os.as_bytes() {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
-        hex
-    }
-    #[cfg(not(unix))]
-    {
-        crate::util::name_key(&os.to_string_lossy())
-    }
+// Keep OS bytes through comparison, hashing and copying. Escape only labels
+// whose invalid bytes would otherwise collapse to replacement characters.
+fn display_relative(path: &OsStr) -> String {
+    path.to_str().map_or_else(|| format!("{path:?}"), str::to_owned)
 }
 
 fn scan_dir(
     dir: &Path,
-    hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>,
+    hashes: Option<&HashMap<OsString, ([u8; 32], FileMetaStamp)>>,
     recursive: bool,
     cancel: &AtomicBool,
 ) -> ScanOutcome {
     let mut out = ScanOutcome::default();
-    if let Err(e) = walk_dir(dir, "", "", 0, recursive, hashes, cancel, &mut out) {
+    if let Err(e) = walk_dir(dir, OsStr::new(""), 0, recursive, hashes, cancel, &mut out) {
         out.files.clear();
         out.dir_err = Some(e.to_string());
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk_dir(
     dir: &Path,
-    rel_prefix: &str,
-    key_prefix: &str,
+    rel_prefix: &OsStr,
     depth: usize,
     recursive: bool,
-    hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>,
+    hashes: Option<&HashMap<OsString, ([u8; 32], FileMetaStamp)>>,
     cancel: &AtomicBool,
     out: &mut ScanOutcome,
 ) -> std::io::Result<()> {
@@ -200,9 +183,11 @@ fn walk_dir(
             out.skipped += 1;
             continue;
         };
-        let raw_name = entry.file_name();
-        let name = raw_name.to_string_lossy().into_owned();
-        let key_part = exact_name_key(&raw_name);
+        let mut rel_path = rel_prefix.to_os_string();
+        if !rel_path.is_empty() {
+            rel_path.push("/");
+        }
+        rel_path.push(entry.file_name());
         if ft.is_dir() {
             if !recursive {
                 continue;
@@ -211,9 +196,7 @@ fn walk_dir(
                 out.skipped += 1;
                 continue;
             }
-            let next_rel = if rel_prefix.is_empty() { name } else { format!("{rel_prefix}/{name}") };
-            let next_key = if key_prefix.is_empty() { key_part } else { format!("{key_prefix}/{key_part}") };
-            if walk_dir(&entry.path(), &next_rel, &next_key, depth + 1, recursive, hashes, cancel, out).is_err() {
+            if walk_dir(&entry.path(), &rel_path, depth + 1, recursive, hashes, cancel, out).is_err() {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
@@ -228,8 +211,6 @@ fn walk_dir(
             out.skipped += 1;
             continue;
         };
-        let rel_path = if rel_prefix.is_empty() { name } else { format!("{rel_prefix}/{name}") };
-        let hash_key = if key_prefix.is_empty() { key_part } else { format!("{key_prefix}/{key_part}") };
         let mtime_secs = meta
             .modified()
             .ok()
@@ -239,7 +220,7 @@ fn walk_dir(
         // Only attach a previously computed hash if the file's identity and
         // metadata still match what was hashed.
         let content_hash = hashes
-            .and_then(|m| m.get(&hash_key))
+            .and_then(|m| m.get(&rel_hash_key(&rel_path)))
             .filter(|(_, stamped)| *stamped == cur_stamp)
             .map(|(h, _)| *h);
         out.files.push(FileFingerprint {
@@ -252,37 +233,21 @@ fn walk_dir(
     Ok(())
 }
 
-/// Builds a filesystem path from a forward-slash relative path, component by
-/// component, so nested paths work the same on every platform.
-fn join_rel(dir: &Path, rel_path: &str) -> PathBuf {
-    let mut out = dir.to_path_buf();
-    for part in rel_path.split('/') {
-        out.push(part);
-    }
-    out
-}
-
 /// The destination folder for a copy of `rel_path` into `dir` (its parent below `dir`).
 #[cfg(test)]
 fn copy_dest_dir(dir: &Path, rel_path: &str) -> PathBuf {
-    let full = join_rel(dir, rel_path);
+    let full = dir.join(rel_path);
     full.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dir.to_path_buf())
 }
 
-/// Hash-map key for a forward-slash relative path; matches the per-component
-/// key built during `walk_dir` (including non-UTF-8 Unix names).
-fn rel_hash_key(rel_path: &str) -> String {
-    let mut key = String::with_capacity(rel_path.len());
-    for (i, part) in rel_path.split('/').enumerate() {
-        if i > 0 {
-            key.push('/');
-        }
-        key.push_str(&exact_name_key(std::ffi::OsStr::new(part)));
+fn rel_hash_key(rel_path: &OsStr) -> OsString {
+    if cfg!(windows) && let Some(name) = rel_path.to_str() {
+        return name.to_lowercase().into();
     }
-    key
+    rel_path.to_os_string()
 }
 
 /// SHA-256 of a file with before/after metadata verification; `None` if the
@@ -328,15 +293,15 @@ fn compare_dirs(left: &Path, right: &Path, recursive: bool, cancel: &AtomicBool)
 }
 
 /// Hashes the `names` present in both folders (progress by bytes) and compares again.
-fn compare_hashed(left: &Path, right: &Path, names: &[String], recursive: bool, w: &Work) -> CompareOutcome {
-    let size = |dir: &Path, n: &String| std::fs::metadata(join_rel(dir, n)).map_or(0, |m| m.len());
+fn compare_hashed(left: &Path, right: &Path, names: &[OsString], recursive: bool, w: &Work) -> CompareOutcome {
+    let size = |dir: &Path, n: &OsString| std::fs::metadata(dir.join(n)).map_or(0, |m| m.len());
     let total: u64 = names.iter().map(|n| size(left, n) + size(right, n)).sum();
     w.total.store(total, Ordering::Relaxed);
     let (mut lh, mut rh) = (HashMap::new(), HashMap::new());
     let mut hash_errors = 0usize;
     for n in names {
-        let lp = join_rel(left, n);
-        let rp = join_rel(right, n);
+        let lp = left.join(n);
+        let rp = right.join(n);
         let key = rel_hash_key(n);
         match sha256_file_stamped(&lp, &w.cancel, &w.done) {
             Some(pair) => {
@@ -452,7 +417,7 @@ impl QuickCompareModal {
     /// Copies one side's entry over the other side through the ops worker,
     /// keeping all symlink/reparse checks and directory creation inside the
     /// worker itself to prevent queue-wait TOCTOU.
-    fn copy_entry(&mut self, rel_path: String, left_to_right: bool, window: &Window, cx: &mut Context<Self>) {
+    fn copy_entry(&mut self, rel_path: OsString, left_to_right: bool, window: &Window, cx: &mut Context<Self>) {
         if self.work.is_some() || self.copying {
             return;
         }
@@ -546,7 +511,7 @@ impl QuickCompareModal {
         if self.work.is_some() || self.copying {
             return;
         }
-        let names: Vec<String> = self
+        let names: Vec<OsString> = self
             .rows
             .iter()
             .filter(|r| matches!(r.status, CompareStatus::UnverifiedSameSizeMtime | CompareStatus::SameSizeDiffMtime))
@@ -590,7 +555,7 @@ impl QuickCompareModal {
                     .min_w_0()
                     .gap_1()
                     .items_center()
-                    .child(div().min_w_0().truncate().text_color(fg).child(row.rel_path.clone()))
+                    .child(div().min_w_0().truncate().text_color(fg).child(display_relative(&row.rel_path)))
                     .child(div().flex_shrink_0().text_color(muted).child(crate::fs::format_size(size)))
             } else {
                 h_flex().flex_1().min_w_0().text_color(muted).child("—")
@@ -601,7 +566,7 @@ impl QuickCompareModal {
                     .min_w_0()
                     .gap_1()
                     .items_center()
-                    .child(div().min_w_0().truncate().text_color(fg).child(row.rel_path.clone()))
+                    .child(div().min_w_0().truncate().text_color(fg).child(display_relative(&row.rel_path)))
                     .child(div().flex_shrink_0().text_color(muted).child(crate::fs::format_size(size)))
             } else {
                 h_flex().flex_1().min_w_0().text_color(muted).child("—")
@@ -850,6 +815,45 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_remain_distinct_through_scan_hash_and_copy() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let left = root.path().join("left");
+        let right = root.path().join("right");
+        let sub = OsStr::from_bytes(b"dir-\xfe");
+        let names = [b"a-\xff".as_slice(), b"a-\xfe", "a-�".as_bytes()].map(|raw| {
+            let mut path = sub.to_os_string();
+            path.push("/");
+            path.push(OsStr::from_bytes(raw));
+            path
+        });
+        for dir in [&left, &right] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(left.join(name), [i as u8]).unwrap();
+        }
+        let rows = compare_dirs(&left, &right, true, &AtomicBool::new(false)).rows;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.status == CompareStatus::OnlyLeft));
+        assert_ne!(display_relative(&names[0]), display_relative(&names[1]));
+        for (i, name) in names.iter().enumerate() {
+            let rx = crate::ops::copy_relative_for_window(0, left.clone(), right.clone(), name.clone());
+            futures::executor::block_on(rx).unwrap().unwrap();
+            assert_eq!(std::fs::read(right.join(name)).unwrap(), [i as u8]);
+        }
+        std::fs::write(right.join(&names[1]), [42]).unwrap();
+        let result = compare_hashed(&left, &right, &names, true, &Work::default());
+        assert_eq!(result.hash_errors, 0);
+        assert_eq!(result.rows.len(), 3);
+        for row in result.rows {
+            let want = if row.rel_path == names[1] { CompareStatus::VerifiedDifferent } else { CompareStatus::VerifiedEqual };
+            assert_eq!(row.status, want);
+        }
+    }
+
     #[test]
     fn scan_dir_reports_missing_dir_error() {
         let missing = std::env::temp_dir().join(format!("folderfox-qc-missing-{}", std::process::id()));
@@ -912,11 +916,11 @@ mod tests {
         let flat = scan_dir(&left, None, false, &cancel);
         assert!(flat.dir_err.is_none());
         assert!(flat.files.iter().any(|f| f.rel_path == "top.txt"));
-        assert!(!flat.files.iter().any(|f| f.rel_path.contains('/')), "flat scan must skip subdirectories");
+        assert!(!flat.files.iter().any(|f| f.rel_path.as_encoded_bytes().contains(&b'/')), "flat scan must skip subdirectories");
 
         let recursive = scan_dir(&left, None, true, &cancel);
         assert!(recursive.dir_err.is_none());
-        let paths: Vec<&str> = recursive.files.iter().map(|f| f.rel_path.as_str()).collect();
+        let paths: Vec<&str> = recursive.files.iter().map(|f| f.rel_path.to_str().unwrap()).collect();
         assert!(paths.contains(&"top.txt"));
         assert!(paths.contains(&"sub/nested.txt"));
         assert!(paths.contains(&"sub/deeper/deep.txt"));
@@ -969,7 +973,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let outcome = scan_dir(&left, None, true, &cancel);
         assert!(outcome.dir_err.is_none());
-        let paths: Vec<&str> = outcome.files.iter().map(|f| f.rel_path.as_str()).collect();
+        let paths: Vec<&str> = outcome.files.iter().map(|f| f.rel_path.to_str().unwrap()).collect();
         assert!(paths.contains(&"real/file.txt"));
         assert!(paths.iter().all(|p| !p.starts_with("loop/")), "directory symlinks must not be followed");
         let _ = std::fs::remove_dir_all(&root);
@@ -989,8 +993,6 @@ mod tests {
     #[test]
     fn join_rel_resolves_parent_destination_folder() {
         let root = Path::new("/right");
-        let nested = join_rel(root, "sub/deep/file.txt");
-        assert_eq!(nested, root.join("sub").join("deep").join("file.txt"));
         assert_eq!(copy_dest_dir(root, "sub/deep/file.txt"), root.join("sub").join("deep"));
         assert_eq!(copy_dest_dir(root, "top.txt"), root);
     }

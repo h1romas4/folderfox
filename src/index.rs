@@ -196,8 +196,37 @@ static WATCHED: AtomicU64 = AtomicU64::new(0);
 /// Linux: the inotify watch limit was reached (some folders are not watched live).
 static WATCH_LIMIT: AtomicBool = AtomicBool::new(false);
 
-fn changes_file() -> Option<PathBuf> {
-    index_dir().map(|d| d.join("changes.json"))
+/// Serializes changes.json writers with a second instance or the elevated
+/// MFT helper. The lock is never held while scanning or compressing an index.
+fn lock_publication(index: &Path) -> io::Result<std::fs::File> {
+    let path = index.with_file_name("publish.lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
+fn staged_changes(index: &Path, built: u64) -> PathBuf {
+    index.with_file_name(format!("changes.{built}.json"))
+}
+
+fn read_layer(index: &Path, built: u64) -> Changes {
+    let current = index.with_file_name("changes.json");
+    let read = |f: &Path| {
+        std::fs::read(f).ok()
+            .and_then(|b| serde_json::from_slice::<Changes>(&b).ok())
+            .filter(|c| c.built == built)
+    };
+    // A publisher may promote the staged file just as we try to open it.
+    read(&current)
+        .or_else(|| read(&staged_changes(index, built)))
+        .or_else(|| read(&current))
+        .unwrap_or_else(|| Changes::new(built))
 }
 
 /// Build time of the index on disk (0 when there is none).
@@ -206,12 +235,7 @@ fn built_secs() -> u64 {
 }
 
 fn load_changes() -> Changes {
-    let built = built_secs();
-    changes_file()
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| serde_json::from_slice::<Changes>(&b).ok())
-        .filter(|c| c.built == built)
-        .unwrap_or_else(|| Changes::new(built))
+    index_file().map_or_else(Changes::default, |file| read_layer(&file, built_secs()))
 }
 
 /// The layer for the index on disk now: reloaded when another process (the
@@ -225,34 +249,41 @@ fn changes() -> std::sync::MutexGuard<'static, Changes> {
     g
 }
 
+/// A separate MFT process can swap the snapshot between opening its handle
+/// and reading the layer. Never merge results from different generations.
+fn open_snapshot(file: &Path) -> io::Result<(Index, std::sync::MutexGuard<'static, Changes>)> {
+    for _ in 0..3 {
+        let idx = Index::open(file)?;
+        let layer = changes();
+        if idx.meta.built == layer.built {
+            return Ok((idx, layer));
+        }
+    }
+    Err(io::ErrorKind::WouldBlock.into())
+}
+
 fn save_changes(c: &mut Changes) {
     if !c.dirty {
         return;
     }
-    // The index was replaced meanwhile (another process): this layer is stale.
-    if c.built != built_secs() {
-        return;
+    let Some(file) = index_file() else { return };
+    let Ok(_lock) = lock_publication(&file) else { return };
+    // Recheck the generation under the same cross-process lock as publication.
+    if c.built == built_secs() && write_changes(&file.with_file_name("changes.json"), c).is_ok() {
+        c.dirty = false;
+        let _ = std::fs::remove_file(staged_changes(&file, c.built));
     }
-    write_changes(c);
-    c.dirty = false;
 }
 
-/// Starts over after the index was (re)built: no changes, journal positions
-/// as of the start of the build.
-/// Called before the new index is renamed into place, so `changes.json`
-/// already belongs to it when another process sees the new index.
-fn reset_changes(built: u64, journals: HashMap<String, (u64, i64)>) {
+fn write_changes(path: &Path, c: &Changes) -> io::Result<()> {
+    let bytes = serde_json::to_vec(c).map_err(io::Error::other)?;
+    crate::util::write_bytes_atomic(path, &bytes, false)
+}
+
+fn initial_layer(built: u64, journals: HashMap<String, (u64, i64)>) -> Changes {
     let mut c = Changes::new(built);
     c.journals = journals;
-    write_changes(&c);
-    *CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = c;
-}
-
-/// Writes the layer whatever index is on disk now.
-fn write_changes(c: &Changes) {
-    if let Some(f) = changes_file() {
-        let _ = crate::util::write_bytes_atomic(&f, &serde_json::to_vec(c).unwrap_or_default(), false);
-    }
+    c
 }
 
 /// Folder names left out of the live watch on Linux: caches and build
@@ -286,16 +317,50 @@ fn inotify_watch_budget() -> usize {
     inotify_budget_from(env.as_deref(), max_watches.as_deref())
 }
 
+// Keep recent blocks only for this refresh and its open snapshot.
+#[derive(Default)]
+struct RefreshBlocks {
+    recent: std::collections::VecDeque<(usize, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl RefreshBlocks {
+    const LIMIT: usize = 128;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    fn read(&mut self, idx: &mut Index, id: usize) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+        let entry = if let Some(pos) = self.recent.iter().position(|(key, _)| *key == id) {
+            self.recent.remove(pos).unwrap()
+        } else {
+            let raw = idx.block(id)?;
+            // Process unusually large blocks without retaining their allocation.
+            if raw.capacity() > Self::MAX_BYTES {
+                return Ok(std::borrow::Cow::Owned(raw));
+            }
+            while self.recent.len() == Self::LIMIT || self.bytes + raw.capacity() > Self::MAX_BYTES {
+                self.bytes -= self.recent.pop_front().unwrap().1.capacity();
+            }
+            self.bytes += raw.capacity();
+            (id, raw)
+        };
+        self.recent.push_back(entry);
+        Ok(std::borrow::Cow::Borrowed(&self.recent.back().unwrap().1))
+    }
+}
+
 /// Direct child folders of `dir` in the snapshot (keys as in `index_changes::key`).
-fn base_child_dirs(idx: &mut Index, dir: &Path) -> HashSet<String> {
+fn base_child_dirs(idx: &mut Index, cache: &mut RefreshBlocks, dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let text = dir.to_string_lossy().to_lowercase();
+    let dir_key = crate::util::path_key(dir);
     let Ok(blocks) = candidate_blocks(idx, text.trim_end_matches(['/', '\\'])) else { return out };
     for b in blocks {
-        let Ok(raw) = idx.block(b as usize) else { continue };
+        let Ok(raw) = cache.read(idx, b as usize) else { continue };
         for rec in raw.split(|&x| x == 0).filter(|r| r.len() > 1 && r[0] == b'd') {
             let path = Path::new(std::str::from_utf8(&rec[1..]).unwrap_or(""));
-            if path.parent().is_some_and(|p| crate::util::path_eq(p, dir))
+            if path
+                .parent()
+                .is_some_and(|p| Path::new(&crate::util::path_key(p)) == Path::new(&dir_key))
                 && let Some(name) = path.file_name()
             {
                 out.insert(crate::index_changes::key(&name.to_string_lossy()));
@@ -317,15 +382,12 @@ fn refresh_dirs(dirs: Vec<PathBuf>) {
     let mut skip = skip_list();
     // FolderFox's own files change on every save: never a reason to list.
     skip.extend(index_dir());
-    let skip_fn = |p: &Path| {
-        skip.iter().any(|s| crate::util::path_starts_with(p, s))
-            || p.file_name().is_some_and(|n| skip_name(&n.to_string_lossy()))
-    };
-    let Some(mut idx) = index_file().and_then(|f| Index::open(&f).ok()) else { return };
+    let skip_fn = |p: &Path| skip_dir(p, &skip);
+    let Some((mut idx, layer)) = index_file().and_then(|f| open_snapshot(&f).ok()) else { return };
     // Snapshot `built` and known child dirs under `CHANGES`, then drop the lock
     // before doing any directory reads or zstd block decompression.
     let (built, initial_known): (u64, HashMap<String, HashSet<String>>) = {
-        let c = changes();
+        let c = layer;
         if c.built == 0 || c.overflow {
             return;
         }
@@ -339,6 +401,7 @@ fn refresh_dirs(dirs: Vec<PathBuf>) {
     };
     let mut stack: Vec<(PathBuf, bool)> = dirs.into_iter().map(|d| (d, true)).collect();
     let mut batch = Vec::new();
+    let mut cache = RefreshBlocks::default();
     while let Some((d, check_base)) = stack.pop() {
         if skip_fn(&d) {
             continue;
@@ -346,13 +409,13 @@ fn refresh_dirs(dirs: Vec<PathBuf>) {
         let k = crate::index_changes::key(&d.to_string_lossy());
         let known: HashSet<String> = match initial_known.get(&k) {
             Some(s) => s.clone(),
-            None if check_base => base_child_dirs(&mut idx, &d),
+            None if check_base => base_child_dirs(&mut idx, &mut cache, &d),
             None => HashSet::new(),
         };
         let (mtime, children) = match crate::index_changes::list_fs(&d) {
             Some((m, mut ch)) => {
                 ch.retain(|c| !skip_fn(&d.join(&c.name)));
-                ch.sort_by_key(|c| crate::index_changes::key(&c.name));
+                crate::index_changes::sort_children(&mut ch);
                 (m, Some(ch))
             }
             None => (-1, None),
@@ -563,8 +626,14 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
 fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
     use notify::{RecursiveMode, Watcher as _};
     let excluded = config().excluded;
+    if root.file_name().is_some_and(|name| NO_LIVE_WATCH.iter().any(|n| name == *n)) {
+        return;
+    }
     #[cfg(target_os = "linux")]
     let budget = inotify_watch_budget();
+    #[cfg(target_os = "linux")]
+    static WATCHED_INODES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, u64)>>> =
+        std::sync::OnceLock::new();
     // BFS so top-level folders across the tree get watches before one deep subtree
     // consumes the entire inotify watch budget.
     let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
@@ -580,9 +649,38 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
         if excluded.iter().any(|e| crate::util::path_starts_with(&dir, e)) {
             continue;
         }
+        #[cfg(target_os = "linux")]
+        let inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(&dir).ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(ino) = inode
+            && WATCHED_INODES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&ino)
+        {
+            continue;
+        }
         match watcher.watch(&dir, RecursiveMode::NonRecursive) {
             Ok(()) => {
-                WATCHED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(target_os = "linux")]
+                let is_new = inode
+                    .map(|ino| {
+                        WATCHED_INODES
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(ino)
+                    })
+                    .unwrap_or(true);
+                #[cfg(not(target_os = "linux"))]
+                let is_new = true;
+                if is_new {
+                    WATCHED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
                 WATCH_LIMIT.store(true, Ordering::Relaxed);
@@ -608,7 +706,10 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
 /// position (read without admin rights). A lost position means a rebuild.
 #[cfg(windows)]
 fn catch_up_offline() {
-    let journals = changes().journals.clone();
+    let (built, journals) = {
+        let c = changes();
+        (c.built, c.journals.clone())
+    };
     let mut dirs = Vec::new();
     let mut moved = HashMap::new();
     let mut lost = false;
@@ -634,6 +735,10 @@ fn catch_up_offline() {
     }
     {
         let mut c = changes();
+        // An MFT rebuild may have installed a different journal while we read.
+        if c.built != built {
+            return;
+        }
         for (root, pos) in moved {
             if c.journals.get(&root) != Some(&pos) {
                 c.journals.insert(root, pos);
@@ -745,7 +850,7 @@ pub fn status() -> Status {
         && let Ok(idx) = Index::open(&file)
     {
         s.records = Some(idx.meta.records);
-        s.built = Some(UNIX_EPOCH + Duration::from_secs(idx.meta.built));
+        s.built = UNIX_EPOCH.checked_add(Duration::from_secs(idx.meta.built));
         s.bytes = idx.meta.file_len;
     }
     s
@@ -840,6 +945,11 @@ fn skip_name(name: &str) -> bool {
     cfg!(windows) && (name.eq_ignore_ascii_case("$Recycle.Bin") || name.eq_ignore_ascii_case("System Volume Information"))
 }
 
+fn skip_dir(path: &Path, skip: &[PathBuf]) -> bool {
+    skip.iter().any(|s| crate::util::path_starts_with(path, s))
+        || (cfg!(windows) && path.iter().any(|name| skip_name(&name.to_string_lossy())))
+}
+
 /// Folders never indexed: pruned system paths and the user's exclusions.
 pub(crate) fn skip_list() -> Vec<PathBuf> {
     let mut skip = pruned_paths();
@@ -870,7 +980,7 @@ pub(crate) fn walk_roots(roots: &[PathBuf], skip: &[PathBuf], rec: &mut Records)
 /// Records `root` and everything under it (links are recorded, not followed).
 fn walk(root: &Path, skip: &[PathBuf], out: &mut Records, dir_times: &mut Vec<(i64, String)>, cancel: &AtomicBool) {
     let Some(text) = root.to_str() else { return };
-    if skip.iter().any(|s| crate::util::path_starts_with(root, s)) {
+    if skip_dir(root, skip) {
         return;
     }
     out.push(true, text);
@@ -946,9 +1056,12 @@ struct Posting {
 }
 
 /// Writes `records` (sorted) as the index at `file` (through a temporary file).
-/// `publish(built)` runs right before the new file replaces the old one, so
-/// the change layer for it is on disk first.
-fn write_index(records: &Records, file: &Path, publish: &mut dyn FnMut(u64)) -> io::Result<()> {
+/// Prepare the matching layer before exposing the new generation.
+fn write_index(
+    records: &Records,
+    file: &Path,
+    prepare: impl FnOnce(u64, &Changes) -> io::Result<Changes>,
+) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -957,7 +1070,9 @@ fn write_index(records: &Records, file: &Path, publish: &mut dyn FnMut(u64)) -> 
     let _ = std::fs::remove_file(&tmp);
     // Always later than the index it replaces: other processes notice it.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let built = now.max(built_secs() + 1);
+    let previous = Index::open(file).map_or(0, |i| i.meta.built);
+    let built = now.max(previous.saturating_add(1));
+    UNIX_EPOCH.checked_add(Duration::from_secs(built)).ok_or_else(|| io::Error::other("invalid index timestamp"))?;
     let result = (|| -> io::Result<()> {
         let mut w = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
         w.write_all(MAGIC)?;
@@ -1028,21 +1143,49 @@ fn write_index(records: &Records, file: &Path, publish: &mut dyn FnMut(u64)) -> 
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    publish(built);
-    // Windows refuses to replace a file a search has open: retry a moment.
-    let mut last = None;
-    for _ in 0..20 {
-        match std::fs::rename(&tmp, file) {
+    let result = (|| {
+        let _refresh = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layer = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let _publication = lock_publication(file)?;
+        if Index::open(file).map_or(0, |i| i.meta.built) != previous {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let current = (layer.built != previous).then(|| read_layer(file, previous));
+        let next = prepare(built, current.as_ref().unwrap_or(&layer))?;
+        publish_index(file, &tmp, &next)?;
+        if index_file().as_deref() == Some(file) {
+            *layer = next;
+        }
+        let _ = std::fs::remove_file(staged_changes(file, previous));
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A reader can see the new index as soon as the rename succeeds. Its layer
+/// must then be readable even if the MFT helper exits before the second rename.
+fn publish_index(file: &Path, tmp: &Path, next: &Changes) -> io::Result<()> {
+    let staged = staged_changes(file, next.built);
+    write_changes(&staged, next)?;
+    for attempt in 0..20 {
+        match std::fs::rename(tmp, file) {
             Ok(()) => {
                 *META_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // On failure keep the generation-specific layer for read_layer.
+                let _ = std::fs::rename(&staged, file.with_file_name("changes.json"));
                 return Ok(());
             }
-            Err(e) => last = Some(e),
+            Err(_) if cfg!(windows) && attempt < 19 => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = std::fs::remove_file(staged);
+                return Err(e);
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = std::fs::remove_file(&tmp);
-    Err(last.unwrap_or_else(|| io::Error::other("rename")))
+    unreachable!()
 }
 
 // ------------------------------------------------------------------ reader
@@ -1082,13 +1225,6 @@ impl Index {
         let fmeta = file.metadata()?;
         let len = fmeta.len();
         let mtime = fmeta.modified().ok();
-        if let Some((cp, cl, cm, cached)) = META_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-            && cp == path
-            && *cl == len
-            && *cm == mtime
-        {
-            return Ok(Index { file, meta: cached.clone() });
-        }
         if len < HEADER + FOOTER {
             return Err(bad());
         }
@@ -1098,6 +1234,15 @@ impl Index {
             return Err(bad());
         }
         let (records, built) = (u64_at(&head, 16), u64_at(&head, 24));
+        UNIX_EPOCH.checked_add(Duration::from_secs(built)).ok_or_else(bad)?;
+        if let Some((cp, cl, cm, cached)) = META_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && cp == path
+            && *cl == len
+            && *cm == mtime
+            && cached.built == built
+        {
+            return Ok(Index { file, meta: cached.clone() });
+        }
         let mut foot = [0u8; FOOTER as usize];
         file.seek(SeekFrom::Start(len - FOOTER))?;
         file.read_exact(&mut foot)?;
@@ -1209,10 +1354,16 @@ fn path_matches_query(path: &str, q_norm: &str, whole_path: bool, wild: bool) ->
     let lower = path.to_lowercase();
     let norm;
     let target = if whole_path {
-        norm = lower.replace('\\', "/");
-        norm.as_str()
-    } else {
+        if cfg!(windows) {
+            norm = lower.replace('\\', "/");
+            norm.as_str()
+        } else {
+            lower.as_str()
+        }
+    } else if cfg!(windows) {
         lower.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(&lower)
+    } else {
+        lower.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&lower)
     };
     if wild {
         crate::everything::name_matches(q_norm, target)
@@ -1278,8 +1429,7 @@ pub fn search(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result
     let q_norm = if whole_path { q.replace('\\', "/") } else { q.clone() };
     let mut out = Vec::with_capacity(limit.min(256));
     let mut seen: HashSet<String> = HashSet::new();
-    let mut idx = Index::open(&file).map_err(|e| e.to_string())?;
-    let c = changes();
+    let (mut idx, c) = open_snapshot(&file).map_err(|e| e.to_string())?;
     for (n, (path, is_dir)) in c.entries().enumerate() {
         if out.len() >= limit || (n % 4096 == 0 && cancelled()) {
             return Ok(out);
@@ -1335,17 +1485,28 @@ fn candidate_blocks(idx: &mut Index, q: &str) -> Result<Vec<u32>, String> {
     if tris.is_empty() {
         return Ok((0..idx.meta.blocks.len() as u32).collect());
     }
-    let mut lists = Vec::new();
+    // Look up posting-list counts in memory first and decode smallest-first,
+    // bailing as soon as any trigram is missing or the intersection empties.
+    let mut ranked: Vec<(u32, u32)> = Vec::with_capacity(tris.len());
     for t in tris {
-        match idx.postings(t).map_err(|e| e.to_string())? {
-            Some(l) => lists.push(l),
-            None => return Ok(Vec::new()),
+        match idx.meta.tris.binary_search_by_key(&t, |e| e.0) {
+            Ok(i) => ranked.push((idx.meta.tris[i].3, t)),
+            Err(_) => return Ok(Vec::new()),
         }
     }
-    lists.sort_by_key(Vec::len);
-    let mut acc = lists[0].clone();
-    for l in &lists[1..] {
-        acc = intersect(&acc, l);
+    ranked.sort_unstable_by_key(|&(count, _)| count);
+    let mut acc = match idx.postings(ranked[0].1).map_err(|e| e.to_string())? {
+        Some(l) => l,
+        None => return Ok(Vec::new()),
+    };
+    for &(_, t) in &ranked[1..] {
+        if acc.is_empty() {
+            return Ok(acc);
+        }
+        match idx.postings(t).map_err(|e| e.to_string())? {
+            Some(l) => acc = intersect(&acc, &l),
+            None => return Ok(Vec::new()),
+        }
     }
     Ok(acc)
 }
@@ -1392,14 +1553,16 @@ fn search_in(idx: &mut Index, query: &str, limit: usize, cancelled: &dyn Fn() ->
 
 /// Whether a path is `dir` or inside it, on the strings of the index.
 fn under(path: &str, dir: &str) -> bool {
-    let dir = dir.trim_end_matches(['/', '\\']);
     if cfg!(windows) {
+        let dir = dir.trim_end_matches(['/', '\\']);
         let p = path.to_lowercase();
         let d = dir.to_lowercase();
         p == d || (p.starts_with(&d) && p[d.len()..].starts_with(['/', '\\'])) || (d.is_empty() && !p.is_empty())
     } else {
+        let dir = dir.trim_end_matches('/');
+        let sep = if dir.contains('\\') { ['/', '\\'] } else { ['/', '/'] };
         path == dir
-            || (path.starts_with(dir) && path[dir.len()..].starts_with(['/', '\\']))
+            || (path.starts_with(dir) && path[dir.len()..].starts_with(sep))
             || (dir.is_empty() && !path.is_empty())
     }
 }
@@ -1427,6 +1590,9 @@ fn spawn_job(job: impl FnOnce(&AtomicBool) -> Result<(), String> + Send + 'stati
                 crate::debug_log!("index build worker panicked: {}", panic_message(payload));
                 Err(tr("Операция прервана из-за внутренней ошибки").to_string())
             });
+            if result.is_ok() {
+                start_live_watcher();
+            }
             if let Ok(mut e) = LAST_ERROR.lock() {
                 *e = result.err();
             }
@@ -1461,9 +1627,8 @@ fn build_from(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(), String> {
         return Err(tr("отменено").into());
     }
     rec.sort();
-    write_dir_times(&dir_times);
-    write_index(&rec, &file, &mut |built| reset_changes(built, journals.clone())).map_err(|e| e.to_string())
-
+    write_index(&rec, &file, |built, _| Ok(initial_layer(built, journals))).map_err(|e| e.to_string())?;
+    write_dir_times(&file.with_file_name("dirs.tsv"), None, &dir_times).map_err(|e| e.to_string())
 }
 
 /// Current NTFS journal position of every root's volume (Windows).
@@ -1484,12 +1649,29 @@ pub fn journal_positions(roots: &[PathBuf]) -> HashMap<String, (u64, i64)> {
 
 /// Linux: every indexed folder with its mtime at build time (`dirs.tsv`),
 /// for the sweep that finds what changed while FolderFox was closed.
-fn write_dir_times(dirs: &[(i64, String)]) {
+fn write_dir_times(f: &Path, rescan: Option<&Path>, dirs: &[(i64, String)]) -> io::Result<()> {
     if cfg!(windows) {
-        return;
+        return Ok(());
     }
-    let Some(f) = index_dir().map(|d| d.join("dirs.tsv")) else { return };
     let mut text = String::with_capacity(dirs.len() * 48);
+    if let Some(dir) = rescan {
+        use std::io::BufRead as _;
+        match std::fs::File::open(f) {
+            Ok(old) => {
+                for line in io::BufReader::new(old).lines() {
+                    let line = line?;
+                    if let Some((_, path)) = line.split_once('\t')
+                        && !Path::new(path).starts_with(dir)
+                    {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     for (m, p) in dirs {
         if !p.contains(['\n', '\t']) {
             text.push_str(&m.to_string());
@@ -1498,7 +1680,7 @@ fn write_dir_times(dirs: &[(i64, String)]) {
             text.push('\n');
         }
     }
-    let _ = crate::util::write_bytes_atomic(&f, text.as_bytes(), false);
+    crate::util::write_bytes_atomic(f, text.as_bytes(), false)
 }
 
 /// Writes an index built elsewhere (the elevated MFT builder) and starts
@@ -1507,7 +1689,7 @@ fn write_dir_times(dirs: &[(i64, String)]) {
 pub fn write_built(mut rec: Records, journals: HashMap<String, (u64, i64)>) -> Result<(), String> {
     let file = index_file().ok_or("no data dir")?;
     rec.sort();
-    write_index(&rec, &file, &mut |built| reset_changes(built, journals.clone())).map_err(|e| e.to_string())
+    write_index(&rec, &file, |built, _| Ok(initial_layer(built, journals))).map_err(|e| e.to_string())
 }
 
 /// Scans `dir` again: its paths in the index are replaced by what is on
@@ -1519,10 +1701,11 @@ pub fn rescan(dir: PathBuf) -> Result<(), String> {
 fn rescan_now(dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let file = index_file().ok_or("no data dir")?;
     let Some(dir_text) = dir.to_str() else { return Err(tr("путь не в UTF-8").into()) };
-    let old = if file.is_file() {
-        Index::open(&file).and_then(|mut i| i.all_records()).map_err(|e| e.to_string())?
+    let (old, previous) = if file.is_file() {
+        let mut idx = Index::open(&file).map_err(|e| e.to_string())?;
+        (idx.all_records().map_err(|e| e.to_string())?, idx.meta.built)
     } else {
-        Records::default()
+        (Records::default(), 0)
     };
     let mut rec = Records::default();
     for i in 0..old.spans.len() {
@@ -1544,14 +1727,18 @@ fn rescan_now(dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
     }
     rec.sort();
     // Changes inside `dir` are in the new snapshot; the others stay.
-    write_index(&rec, &file, &mut |built| {
-        let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        c.forget_under(dir);
-        c.built = built;
-        c.dirty = false;
-        write_changes(&c);
+    write_index(&rec, &file, |built, current| {
+        if current.built != previous {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let mut next = current.clone();
+        next.forget_under(dir);
+        next.built = built;
+        next.dirty = false;
+        Ok(next)
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    write_dir_times(&file.with_file_name("dirs.tsv"), Some(dir), &dir_times).map_err(|e| e.to_string())
 }
 
 /// Leaves `dir` out of the index (or takes it back) and updates the index.
@@ -1572,16 +1759,18 @@ pub fn reset() -> Result<(), String> {
     if BUILDING.load(Ordering::SeqCst) {
         return Err(tr("индекс уже строится").into());
     }
+    let Some(file) = index_file().filter(|f| f.exists()) else { return Ok(()) };
+    let _refresh = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut layer = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let _publication = lock_publication(&file).map_err(|e| e.to_string())?;
+    let previous = built_secs();
+    std::fs::remove_file(&file).map_err(|e| e.to_string())?;
     *META_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = Changes::new(0);
-    if let Some(d) = index_dir() {
-        let _ = std::fs::remove_file(d.join("changes.json"));
-        let _ = std::fs::remove_file(d.join("dirs.tsv"));
-    }
-    match index_file() {
-        Some(f) if f.exists() => std::fs::remove_file(f).map_err(|e| e.to_string()),
-        _ => Ok(()),
-    }
+    *layer = Changes::new(0);
+    let _ = std::fs::remove_file(staged_changes(&file, previous));
+    let _ = std::fs::remove_file(file.with_file_name("changes.json"));
+    let _ = std::fs::remove_file(file.with_file_name("dirs.tsv"));
+    Ok(())
 }
 
 /// Trims the working set (idle tray mode); the index keeps nothing big in memory.
@@ -1620,6 +1809,173 @@ mod tests {
     }
 
     #[test]
+    fn publishes_layer_only_after_successful_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let records = records(&[("/child", false)]);
+        let journals = HashMap::from([("volume".to_string(), (111, 222))]);
+        write_index(&records, &file, |built, _| Ok(initial_layer(built, journals.clone()))).unwrap();
+        let built = Index::open(&file).unwrap().meta.built;
+        let next = initial_layer(built + 1, HashMap::from([("volume".to_string(), (111, 333))]));
+        assert!(publish_index(&file, &dir.path().join("missing"), &next).is_err());
+        assert_eq!(Index::open(&file).unwrap().meta.built, built);
+        assert_eq!(read_layer(&file, built).journals, journals);
+        assert!(!staged_changes(&file, next.built).exists());
+    }
+
+    #[test]
+    fn another_process_can_load_journals_before_layer_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let journals = HashMap::from([("volume".to_string(), (555, 777))]);
+        // Force promotion to fail after a successful index rename.
+        std::fs::create_dir(dir.path().join("changes.json")).unwrap();
+        write_index(&Records::default(), &file, |built, _| Ok(initial_layer(built, journals.clone()))).unwrap();
+        let built = Index::open(&file).unwrap().meta.built;
+        assert_eq!(read_layer(&file, built).journals, journals);
+        std::fs::remove_dir(dir.path().join("changes.json")).unwrap();
+        write_changes(&dir.path().join("changes.json"), &Changes::new(built - 1)).unwrap();
+        assert_eq!(read_layer(&file, built).journals, journals);
+        std::fs::rename(staged_changes(&file, built), dir.path().join("changes.json")).unwrap();
+        assert_eq!(read_layer(&file, built).journals, journals);
+    }
+
+    #[test]
+    fn failed_layer_staging_keeps_previous_index_and_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let journals = HashMap::from([("volume".to_string(), (111, 222))]);
+        write_index(&Records::default(), &file, |built, _| Ok(initial_layer(built, journals.clone()))).unwrap();
+        let built = Index::open(&file).unwrap().meta.built;
+        let tmp = dir.path().join("temporary");
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::create_dir(staged_changes(&file, built + 1)).unwrap();
+        assert!(publish_index(&file, &tmp, &Changes::new(built + 1)).is_err());
+        assert_eq!(Index::open(&file).unwrap().meta.built, built);
+        assert_eq!(read_layer(&file, built).journals, journals);
+    }
+
+    #[test]
+    fn rejects_unrepresentable_build_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        write_index(&Records::default(), &file, |built, _| Ok(Changes::new(built))).unwrap();
+        let mut data = std::fs::read(&file).unwrap();
+        data[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        std::fs::write(&file, data).unwrap();
+        assert!(Index::open(&file).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rescan_replaces_only_its_own_sweep_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("dirs.tsv");
+        write_dir_times(&f, None, &[(1, "/a".into()), (1, "/a/old".into()), (5, "/abc".into())]).unwrap();
+        write_dir_times(&f, Some(Path::new("/a")), &[(2, "/a".into()), (3, "/a/new".into())]).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "5\t/abc\n2\t/a\n3\t/a/new\n");
+        write_dir_times(&f, Some(Path::new("/a")), &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "5\t/abc\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watcher_skips_system_subtrees() {
+        assert!(skip_dir(Path::new(r"C:\$RECYCLE.bin\S-1-5\nested"), &[]));
+        assert!(skip_dir(Path::new("C:/System Volume Information/sub"), &[]));
+        assert!(!skip_dir(Path::new(r"C:\Users\Me\$Recycle.Bin.backup"), &[]));
+    }
+
+    #[test]
+    fn refresh_blocks_reuse_and_evict() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let mut r = records(&[("/alpha/sub", true), ("/alpha/sub/deep", true), ("/alpha/file", false), ("/beta/other", true)]);
+        for i in 0..BLOCK * RefreshBlocks::LIMIT {
+            r.push(false, &format!("/z/{i:05}"));
+        }
+        r.sort();
+        write_index(&r, &file, |built, _| Ok(Changes::new(built))).unwrap();
+        let mut idx = Index::open(&file).unwrap();
+        let mut cache = RefreshBlocks::default();
+        for (dir, child) in [("/alpha", "sub"), ("/beta", "other"), ("/alpha/", "sub")] {
+            assert_eq!(base_child_dirs(&mut idx, &mut cache, Path::new(dir)), HashSet::from([child.to_owned()]));
+        }
+        assert_eq!(cache.recent.len(), 1);
+        for id in 1..RefreshBlocks::LIMIT {
+            cache.read(&mut idx, id).unwrap();
+        }
+        cache.read(&mut idx, 0).unwrap();
+        cache.read(&mut idx, RefreshBlocks::LIMIT).unwrap();
+        assert_eq!(cache.recent.len(), RefreshBlocks::LIMIT);
+        assert!(cache.recent.iter().all(|(id, _)| *id != 1));
+        assert!(cache.read(&mut idx, usize::MAX).is_err());
+        assert_eq!(cache.read(&mut idx, 0).unwrap().as_ref(), idx.block(0).unwrap());
+        assert_eq!(cache.bytes, cache.recent.iter().map(|(_, raw)| raw.capacity()).sum::<usize>());
+    }
+
+    #[test]
+    fn refresh_blocks_sparse() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let mut r = Records::default();
+        for i in 0..257 * BLOCK {
+            r.push(i % BLOCK == 0, &format!("/tree/{i:06}"));
+        }
+        write_index(&r, &file, |built, _| Ok(Changes::new(built))).unwrap();
+        let mut idx = Index::open(&file).unwrap();
+        let mut cache = RefreshBlocks::default();
+        // A coprime stride visits every block twice, with adjacent hits.
+        for i in 0..514 {
+            let id = (i * 73) % 257;
+            let expected = idx.block(id).unwrap();
+            for _ in 0..2 {
+                assert_eq!(cache.read(&mut idx, id).unwrap().as_ref(), expected);
+            }
+            assert!(cache.bytes <= RefreshBlocks::MAX_BYTES);
+            assert!(cache.recent.len() <= RefreshBlocks::LIMIT);
+        }
+        let expected = (0..257).map(|i| format!("{:06}", i * BLOCK)).collect::<HashSet<_>>();
+        assert_eq!(base_child_dirs(&mut idx, &mut cache, Path::new("/tree")), expected);
+    }
+
+    #[test]
+    fn refresh_blocks_errors_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let mut r = Records::default();
+        for size in [5000, 5000, 9000] {
+            let path = "x".repeat(size);
+            for _ in 0..BLOCK {
+                r.push(false, &path);
+            }
+        }
+        write_index(&r, &file, |built, _| Ok(Changes::new(built))).unwrap();
+        let mut idx = Index::open(&file).unwrap();
+        let mut cache = RefreshBlocks::default();
+        cache.read(&mut idx, 0).unwrap();
+        let bytes = cache.bytes;
+        assert!(bytes > 0 && bytes <= RefreshBlocks::MAX_BYTES);
+        // A short read must leave the LRU intact and allow a retry.
+        let empty = tempfile::tempfile().unwrap();
+        let original = std::mem::replace(&mut idx.file, empty);
+        assert_eq!(cache.read(&mut idx, 1).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(cache.bytes, bytes);
+        assert_eq!(cache.recent[0].0, 0);
+        assert!(cache.read(&mut idx, 0).is_ok());
+        idx.file = original;
+        assert_eq!(cache.read(&mut idx, 1).unwrap().as_ref(), idx.block(1).unwrap());
+        assert_eq!(cache.recent.len(), 1);
+        assert_eq!(cache.recent[0].0, 1);
+        let large = cache.read(&mut idx, 2).unwrap();
+        assert!(matches!(large, std::borrow::Cow::Owned(_)));
+        assert_eq!(large.as_ref(), idx.block(2).unwrap());
+        assert_eq!(cache.recent.len(), 1);
+        assert_eq!(cache.recent[0].0, 1);
+        assert_eq!(cache.bytes, cache.recent[0].1.capacity());
+    }
+
+    #[test]
     fn varints_round_trip() {
         let mut b = Vec::new();
         for v in [0, 1, 127, 128, 300, u32::MAX] {
@@ -1641,7 +1997,7 @@ mod tests {
         paths.push(("/home/me/Проекты/FolderFox/README.md".into(), false));
         paths.push(("/home/me/notes/folderfox-ideas.txt".into(), false));
         let refs: Vec<(&str, bool)> = paths.iter().map(|(p, d)| (p.as_str(), *d)).collect();
-        write_index(&records(&refs), &file, &mut |_| {}).unwrap();
+        write_index(&records(&refs), &file, |built, _| Ok(Changes::new(built))).unwrap();
         let mut idx = Index::open(&file).unwrap();
         assert_eq!(idx.meta.records, 2003);
         let never = || false;
@@ -1676,7 +2032,7 @@ mod tests {
         walk(Path::new("/usr"), &[], &mut rec, &mut Vec::new(), &AtomicBool::new(false));
         let walked = t.elapsed();
         rec.sort();
-        write_index(&rec, &file, &mut |_| {}).unwrap();
+        write_index(&rec, &file, |built, _| Ok(Changes::new(built))).unwrap();
         let built = t.elapsed();
         let raw: usize = rec.data.len() + rec.spans.len();
         let size = std::fs::metadata(&file).unwrap().len();

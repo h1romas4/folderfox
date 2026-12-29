@@ -419,6 +419,11 @@ fn parse(section: &str) -> Fmt {
             continue;
         }
         let digit = |k: usize| chars.get(k).is_some_and(|n| matches!(n, '0' | '#' | '?'));
+        // Unquoted fraction placeholders (# ?/?, ?/8) are unsupported.
+        // Fall back to the original value instead of rounding the numerator.
+        if c == '/' && i > 0 && digit(i - 1) && (digit(i + 1) || chars.get(i + 1).is_some_and(char::is_ascii_digit)) {
+            return Fmt { general: true, tokens: vec![Tok::Num], ..Fmt::default() };
+        }
         let opens = digit(i) || (c == '.' && digit(i + 1));
         if !opens || !num.is_empty() {
             // A comma, point or anything else outside the number is text.
@@ -618,6 +623,15 @@ mod tests {
 
     fn en(v: f64, code: &str) -> String {
         format(v, code, false, Locale::EN)
+    }
+
+    #[test]
+    fn fractions_fall_back_to_general() {
+        for code in ["# ?/?", "# ??/??", "# ?/8", "?/16"] {
+            assert_eq!(en(1.25, code), "1.25");
+            assert_eq!(en(-0.5, code), "-0.5");
+        }
+        assert_eq!(en(1.25, r#"0.00"/8""#), "1.25/8");
     }
 
     #[test]

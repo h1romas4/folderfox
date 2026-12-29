@@ -4,6 +4,9 @@ use super::*;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 
+#[path = "sidebar_pins.rs"]
+mod sidebar_pins;
+
 /// Maps an accent name (Russian or English) to its hex color.
 fn workspace_color_name(name: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
@@ -1925,7 +1928,6 @@ impl Workspace {
         }
 
         // Pinned folders: drop folders on the heading to pin them.
-        let pins = self.pins.clone();
         list = list.child(
             div()
                 .id("pins-heading")
@@ -1947,7 +1949,7 @@ impl Workspace {
                 }))
                 .child(heading(tr("Закреплённые"))),
         );
-        if pins.is_empty() {
+        if self.pins.is_empty() {
             list = list.child(
                 div()
                     .px_2()
@@ -1958,11 +1960,7 @@ impl Workspace {
             );
         }
         let pin_groups = session::pin_groups();
-        let group_members = |pin: &PathBuf| {
-            pin_groups
-                .iter()
-                .any(|g| g.paths.iter().any(|p| crate::util::path_eq(p, pin)))
-        };
+        let (ungrouped, grouped) = sidebar_pins::partition(&self.pins, &pin_groups);
         let render_pin_row = |this: &Self,
                               i: usize,
                               pin: PathBuf,
@@ -2080,19 +2078,12 @@ impl Workspace {
                 .into_any_element()
         };
         let mut pin_row_idx = 0usize;
-        let ungrouped: Vec<PathBuf> =
-            pins.iter().filter(|p| !group_members(p)).cloned().collect();
         for pin in ungrouped {
             let i = pin_row_idx;
             pin_row_idx += 1;
             list = list.child(render_pin_row(self, i, pin, false, cx));
         }
-        for (gi, group) in pin_groups.iter().enumerate() {
-            let members: Vec<PathBuf> = pins
-                .iter()
-                .filter(|p| group.paths.iter().any(|gp| crate::util::path_eq(gp, p)))
-                .cloned()
-                .collect();
+        for (gi, (group, members)) in pin_groups.iter().zip(grouped).enumerate() {
             if members.is_empty() {
                 continue;
             }

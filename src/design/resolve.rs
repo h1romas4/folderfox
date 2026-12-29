@@ -67,14 +67,7 @@ impl ResolvedDesign {
     /// mutating any GPUI state.
     pub fn from_appearance(a: &Appearance, dark: bool) -> Self {
         let spec: DesignSpec = a.effective_design(dark);
-        let mut layout = spec.layout.unwrap_or_default();
-        // Legacy `appearance.json` files only stored `radius`; keep honoring it
-        // whenever the new design layout has not supplied its own radius.
-        if let Some(radius) = a.radius
-            && a.design.as_ref().and_then(|d| d.layout.as_ref()).is_none()
-        {
-            layout.radius = radius;
-        }
+        let layout = spec.layout.unwrap_or_default();
         let radius = layout.radius.clamp(0.0, MAX_RADIUS);
         let islands_gap = layout.islands_gap.clamp(0.0, MAX_ISLANDS_GAP);
         let radius_lg = (radius * 1.5).clamp(0.0, 20.0);

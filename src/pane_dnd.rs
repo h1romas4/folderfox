@@ -122,7 +122,7 @@ pub(super) fn compute_ghost_drop(
     rows.sort_by(|a, b| b.1.conflict.cmp(&a.1.conflict).then_with(|| a.0.cmp(&b.0)));
     rows.truncate(max_rows);
     let entries: Vec<GhostDropEntry> = rows.into_iter().map(|(_, entry)| entry).collect();
-    let overflow = incoming_count.saturating_sub(entries.len());
+    let overflow = seen.len().saturating_sub(entries.len());
     Some(GhostDropPreview {
         dest_dir: dest_dir.to_path_buf(),
         incoming_count,
@@ -546,25 +546,28 @@ pub fn drop_files(paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &
         run_drop(FileOp::Recycle, paths, None, window, cx);
         return;
     }
-    #[allow(unused_mut)]
-    let mut paths = paths;
-    #[allow(unused_mut)]
-    let mut forced_copy = false;
     #[cfg(windows)]
     if let Some(protected) = folderfox_win::archiver_drop::protect_archiver_drop(&paths) {
-        paths = protected.paths;
-        forced_copy = true;
+        run_drop_guarded(FileOp::Copy, protected.paths, Some(dest), window, cx, protected.guard);
+        return;
     }
-    let op = if forced_copy { FileOp::Copy } else { plan.to_file_op() };
+    let op = plan.to_file_op();
     crate::debug_log!("drop {paths:?} -> {dest:?}: {op:?}");
     run_drop(op, paths, Some(dest), window, cx);
 }
 
 pub(super) fn run_drop(op: FileOp, paths: Vec<PathBuf>, dest: Option<PathBuf>, window: &mut Window, cx: &mut App) {
+    run_drop_guarded(op, paths, dest, window, cx, ());
+}
+
+fn run_drop_guarded(
+    op: FileOp, paths: Vec<PathBuf>, dest: Option<PathBuf>, window: &mut Window, cx: &mut App,
+    guard: impl Clone + Send + 'static,
+) {
     let (count, at) = (paths.len(), dest.clone());
     confirm_bulk(op, count, at.as_deref(), window, cx, move |window, cx| {
         let win_id = window.window_handle().window_id().as_u64();
-        let outcome = ops::run_for_window(win_id, op, paths.clone(), dest.clone());
+        let outcome = ops::run_for_window_guarded(win_id, op, paths.clone(), dest.clone(), guard.clone());
         window
             .spawn(cx, async move |cx| {
                 if let Ok(Err(e)) = outcome.await {

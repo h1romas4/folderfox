@@ -372,7 +372,7 @@ fn crop_scale(img: &image::RgbaImage, r: [f32; 4], out: (u32, u32)) -> Result<(B
     // Output pixels per source pixel, kept for the slightly larger region.
     let k = out.0 as f32 / ((r[2] - r[0]) * wf).max(1e-3);
     let (ow, oh) = (((cw as f32 * k).round() as u32).clamp(1, 8192), ((ch as f32 * k).round() as u32).clamp(1, 8192));
-    let crop = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+    let crop = image::imageops::crop_imm(img, x0, y0, cw, ch);
     use image::imageops::FilterType;
     // Far past 1:1 the pixels themselves are shown, crisp.
     let filter = if k >= 3. {
@@ -382,7 +382,7 @@ fn crop_scale(img: &image::RgbaImage, r: [f32; 4], out: (u32, u32)) -> Result<(B
     } else {
         FilterType::CatmullRom
     };
-    let scaled = image::imageops::resize(&crop, ow, oh, filter);
+    let scaled = image::imageops::resize(&*crop, ow, oh, filter);
     Ok(((ow, oh, scaled.into_raw()), taken))
 }
 
@@ -2543,7 +2543,7 @@ enum Loaded {
 /// without NUL bytes: (text, truncated).
 fn read_text(path: &Path, ext: &str) -> Option<(String, bool)> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = viewers::regular::open(path).ok()?;
     let mut buf = vec![0u8; TEXT_LIMIT + 1];
     let mut len = 0;
     while len < buf.len() {
@@ -2584,7 +2584,10 @@ fn read_text(path: &Path, ext: &str) -> Option<(String, bool)> {
         }
         String::from_utf8_lossy(raw).into_owned()
     };
-    let mut text = text.replace("\r\n", "\n").replace('\t', "    ");
+    let mut text = text.replace("\r\n", "\n");
+    if !matches!(ext, "tsv" | "csv") {
+        text = text.replace('\t', "    ");
+    }
     if let Some((cut, _)) = text.match_indices('\n').nth(TEXT_LINES) {
         text.truncate(cut);
         truncated = true;
@@ -4312,6 +4315,30 @@ fn find_matches(text: &str, query: &str) -> Vec<FindMatch> {
     if query.trim().is_empty() || text.is_empty() {
         return Vec::new();
     }
+    if query.is_ascii() && text.is_ascii() {
+        if query.len() > text.len() {
+            return Vec::new();
+        }
+        // ASCII folding preserves byte offsets. Advance the line cursor only
+        // when a match starts beyond the current newline.
+        let folded = text.to_ascii_lowercase();
+        let needle = query.to_ascii_lowercase();
+        let mut newlines = text.match_indices('\n').map(|(i, _)| i);
+        let mut line = 0;
+        let mut line_start = 0;
+        let mut line_end = newlines.next().unwrap_or(text.len());
+        let mut out = Vec::new();
+        for (start, _) in folded.match_indices(&needle) {
+            while start > line_end {
+                line += 1;
+                line_start = line_end + 1;
+                line_end = newlines.next().unwrap_or(text.len());
+            }
+            let end = start + needle.len();
+            out.push(FindMatch { start, end, line, line_start, line_end });
+        }
+        return out;
+    }
     let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     if needle.is_empty() {
         return Vec::new();
@@ -4958,6 +4985,20 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_tracks_ascii_start_lines_across_newlines() {
+        let text = "A\nB\r\n\nb\n";
+        assert_eq!(
+            find_matches(text, "\nB"),
+            vec![
+                FindMatch { start: 1, end: 3, line: 0, line_start: 0, line_end: 1 },
+                FindMatch { start: 5, end: 7, line: 2, line_start: 5, line_end: 5 },
+            ]
+        );
+        assert_eq!(find_matches("K", "k")[0].end, 3);
+        assert_eq!(find_matches("K", "K")[0].end, 1);
+    }
+
+    #[test]
     fn find_matches_are_non_overlapping() {
         let text = "aaaa";
         let found = find_matches(text, "aa");
@@ -4983,6 +5024,20 @@ mod tests {
         assert_eq!(sheet_match_counts(&rows, "paris"), (2, 3));
         assert_eq!(sheet_match_counts(&rows, "name"), (0, 3));
         assert_eq!(sheet_match_counts(&rows, "zzz"), (0, 3));
+    }
+
+    #[test]
+    fn file_reader_preserves_tab_delimiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("table.tsv");
+        std::fs::write(&path, "a\tb\r\n1\t2\r\n").unwrap();
+        for ext in ["tsv", "csv"] {
+            let (text, truncated) = read_text(&path, ext).unwrap();
+            assert!(!truncated);
+            let sheet = delimited_sheet("table", &text, sniff_delimiter(&text, ext));
+            assert_eq!(sheet.rows, vec![vec!["a", "b"], vec!["1", "2"]]);
+        }
+        assert_eq!(read_text(&path, "txt").unwrap().0, "a    b\n1    2\n");
     }
 
     #[test]

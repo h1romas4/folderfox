@@ -236,7 +236,7 @@ fn data_info(src: &str, info: &mut Info) {
 }
 
 fn read_text(path: &Path, limit: u64) -> Result<(String, u64), String> {
-    let f = std::fs::File::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
+    let f = super::regular::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut buf = Vec::new();
     f.take(limit).read_to_end(&mut buf).map_err(|e| trf("Ошибка чтения: {}", &[&crate::i18n::say(&e)]))?;

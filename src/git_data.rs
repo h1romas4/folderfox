@@ -233,7 +233,8 @@ pub fn history(dir: &Path, query: &Query, skip: usize, running: &Running) -> Res
             }
             Ok(parse_log(&data))
         }
-        Err(_) if bytes(dir, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() => Ok(Vec::new()),
+        Err(_) if bytes(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+            && bytes(dir, &["rev-parse", "--verify", "-q", "HEAD"]).is_err() => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
@@ -784,12 +785,13 @@ pub fn pending(dir: &Path) -> Option<Pending> {
     }
 }
 
-/// The files left in conflict.
-pub fn conflicts(dir: &Path) -> Vec<String> {
+/// The files left in conflict. Returns `Err` when git cannot answer so callers
+/// never mistake a failed check for a clean merge/rebase.
+pub fn conflicts(dir: &Path) -> Result<Vec<String>, String> {
     // A submodule in conflict itself is still listed.
     let args = ["diff", "--name-only", "--diff-filter=U", "-z", crate::gitcmd::IGNORE_SUBMODULES];
-    let list = bytes(dir, &args).unwrap_or_default();
-    list.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
+    let list = bytes(dir, &args)?;
+    Ok(list.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
 }
 
 /// Whose version of a file in conflict is taken.
@@ -910,7 +912,7 @@ mod tests {
     #[test]
     fn changes_and_conflicts_run_nothing_from_a_submodule() {
         let trap = crate::gitcmd::submodule_trap::Trap::new();
-        assert!(conflicts(&trap.repo).is_empty());
+        assert!(conflicts(&trap.repo).unwrap().is_empty());
         assert!(String::from_utf8_lossy(&file_patch(&trap.repo, "top", false).unwrap().data).contains("+two"));
         assert!(file_patch(&trap.repo, "sub", false).unwrap().data.is_empty());
         assert!(file_patch(&trap.repo, "sub", true).unwrap().data.is_empty());
@@ -1047,7 +1049,7 @@ mod tests {
         assert_eq!(pending(&r.0), None);
         assert!(text(&r.0, &["merge", "other"]).is_err());
         assert_eq!(pending(&r.0), Some(Pending::Merge));
-        assert_eq!(conflicts(&r.0), ["f", "gone"]);
+        assert_eq!(conflicts(&r.0).unwrap(), ["f", "gone"]);
         let before = conflict_text(&r.0, "f").unwrap();
         assert!(before.contains("<<<<<<<"));
         assert!(save_resolved(&r.0, "f", "old text", "both\n").is_err());
@@ -1056,7 +1058,7 @@ mod tests {
         take_side(&r.0, "gone", Side::Theirs).unwrap();
         assert!(!r.0.join("gone").exists());
         assert!(take_side(&r.0, "gone", Side::Ours).is_err());
-        assert!(conflicts(&r.0).is_empty());
+        assert!(conflicts(&r.0).unwrap().is_empty());
         Pending::Merge.go_on(&r.0).unwrap();
         assert_eq!((pending(&r.0), r.read("f")), (None, "both\n".into()));
         assert_eq!((parents(&r.0, "HEAD").len(), parents(&r.0, "HEAD~3").len()), (2, 0));

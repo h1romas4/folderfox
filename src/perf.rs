@@ -212,7 +212,9 @@ mod tests {
 
     #[test]
     fn counts_frames_and_calls() {
+        let before = LIST_DIRS.load(Ordering::Relaxed);
         count_list_dir();
+        assert!(LIST_DIRS.load(Ordering::Relaxed) > before);
         drop(frame());
         drop(frame());
         let text = badge();

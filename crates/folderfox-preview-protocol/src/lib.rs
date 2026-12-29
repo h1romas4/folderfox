@@ -490,15 +490,25 @@ pub fn write_frame<T: Serialize>(
 }
 
 /// Reads one framed message, validating header and payload caps before allocation.
-/// Returns `Ok(None)` on clean EOF at a frame boundary.
+/// Returns `Ok(None)` on clean EOF at a frame boundary (0 bytes read).
 pub fn read_frame<T: for<'de> Deserialize<'de>>(
     r: &mut impl Read,
 ) -> io::Result<Option<(T, Vec<u8>)>> {
     let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let mut read = 0usize;
+    while read < len_buf.len() {
+        match r.read(&mut len_buf[read..]) {
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated frame length prefix",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     let hdr_len = u32::from_le_bytes(len_buf) as usize;
     if hdr_len == 0 || hdr_len > MAX_HEADER_BYTES {

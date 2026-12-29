@@ -1,11 +1,11 @@
 //! Optional interceptor for File Explorer (`CabinetWClass`) windows launched
 //! directly via `explorer.exe /select,<file>` by download managers (IDM, etc.).
 //!
-//! Uses an out-of-context `SetWinEventHook(EVENT_OBJECT_SHOW)` (no DLL
+//! Uses an out-of-context hook for window show and destroy events (no DLL
 //! injection), queries `IShellWindows` for the window's folder and selection,
 //! closes the Explorer window, and notifies FolderFox to open the same location.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
     SHGetNameFromIDList, SIGDN_FILESYSPATH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
+    DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
     KillTimer, MSG, OBJID_WINDOW, PostMessageW, SetTimer, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER,
 };
@@ -38,6 +38,7 @@ pub struct CaughtExplorer {
 type CatchHandler = Box<dyn Fn(CaughtExplorer) + Send>;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static RESET: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 static HANDLER: Mutex<Option<CatchHandler>> = Mutex::new(None);
@@ -49,20 +50,16 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Ignores newly opened Explorer windows for `d` (used when FolderFox intentionally
-/// opens Explorer via "Open in Explorer").
-pub fn quiet_for(d: Duration) {
-    QUIET_UNTIL.store(now_ms() + d.as_millis() as u64, Ordering::Relaxed);
-}
-
 pub fn set_enabled(on: bool, on_caught: impl Fn(CaughtExplorer) + Send + 'static) {
-    ON.store(on, Ordering::Relaxed);
     if !on {
+        ON.store(false, Ordering::Release);
+        RESET.store(true, Ordering::Release);
         return;
     }
     if let Ok(mut h) = HANDLER.lock() {
         *h = Some(Box::new(on_caught));
     }
+    ON.store(true, Ordering::Release);
     if STARTED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -72,30 +69,46 @@ pub fn set_enabled(on: bool, on_caught: impl Fn(CaughtExplorer) + Send + 'static
 }
 
 thread_local! {
-    static SEEN: std::cell::RefCell<HashSet<isize>> = std::cell::RefCell::new(HashSet::new());
-    static WAITING: std::cell::RefCell<Vec<(isize, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+    // None marks a quiet or already processed window until its destruction.
+    static WINDOWS: std::cell::RefCell<HashMap<isize, Option<Instant>>> = std::cell::RefCell::default();
 }
 
-unsafe extern "system" fn on_show(
+fn reset_if_disabled() {
+    // The setting can change on a different thread, even twice between ticks.
+    if RESET.swap(false, Ordering::Acquire) {
+        WINDOWS.with_borrow_mut(HashMap::clear);
+    }
+}
+
+unsafe extern "system" fn on_event(
     _: HWINEVENTHOOK,
-    _: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
     id_child: i32,
     _: u32,
     _: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() || !ON.load(Ordering::Relaxed) {
-        return;
-    }
-    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd || class_name(hwnd) != "CabinetWClass" {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
         return;
     }
     let key = hwnd.0 as isize;
-    if !SEEN.with(|s| s.borrow_mut().insert(key)) || now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
+    if event == EVENT_OBJECT_DESTROY {
+        // Class and ancestor queries can already fail for a destroyed HWND.
+        WINDOWS.with_borrow_mut(|windows| windows.remove(&key));
         return;
     }
-    WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
+    if !ON.load(Ordering::Acquire) || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd || class_name(hwnd) != "CabinetWClass" {
+        return;
+    }
+    remember_window(key, now_ms() < QUIET_UNTIL.load(Ordering::Relaxed));
+}
+
+fn remember_window(key: isize, quiet: bool) {
+    reset_if_disabled();
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.entry(key).or_insert_with(|| (!quiet).then(Instant::now));
+    });
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -108,10 +121,10 @@ fn run_loop() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let hook = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_SHOW,
             None,
-            Some(on_show),
+            Some(on_event),
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
@@ -134,34 +147,74 @@ fn run_loop() {
 }
 
 fn poll_waiting() {
-    let due: Vec<(isize, Instant)> = WAITING.with(|w| {
-        w.borrow()
-            .iter()
-            .copied()
+    reset_if_disabled();
+    let due: Vec<(isize, Instant)> = WINDOWS.with_borrow(|windows| {
+        windows.iter()
+            .filter_map(|(&key, &first)| Some((key, first?)))
             .filter(|(_, t)| t.elapsed() >= Duration::from_millis(550))
             .collect()
     });
     for (key, first) in due {
-        if !ON.load(Ordering::Relaxed) {
-            WAITING.with(|w| w.borrow_mut().clear());
+        if !ON.load(Ordering::Acquire) {
             return;
         }
-        let done = match read_explorer_place(key) {
-            Some(caught) => {
-                let _ = unsafe { PostMessageW(Some(HWND(key as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                if let Ok(h) = HANDLER.lock()
-                    && let Some(f) = h.as_ref()
-                {
-                    f(caught);
-                }
-                true
+        let caught = read_explorer_place(key);
+        if caught.is_none() && first.elapsed() < Duration::from_secs(4) {
+            continue;
+        }
+        // COM may pump events while resolving the folder, including HWND reuse.
+        reset_if_disabled();
+        if ON.load(Ordering::Acquire) && finish_pending(key, first) && let Some(caught) = caught {
+            let _ = unsafe { PostMessageW(Some(HWND(key as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            if let Ok(h) = HANDLER.lock()
+                && let Some(f) = h.as_ref()
+            {
+                f(caught);
             }
-            None => first.elapsed() >= Duration::from_secs(4),
-        };
-        if done {
-            WAITING.with(|w| w.borrow_mut().retain(|(k, _)| *k != key));
         }
     }
+}
+
+fn finish_pending(key: isize, first: Instant) -> bool {
+    WINDOWS.with_borrow_mut(|windows| {
+        let Some(slot) = windows.get_mut(&key) else { return false };
+        slot.take_if(|t| *t == first).is_some()
+    })
+}
+
+#[test]
+fn destroy_and_disable_forget_quiet_and_pending_windows_before_handle_reuse() {
+    let key = 123isize;
+    for quiet in [true, false] {
+        remember_window(key, quiet);
+        let pending = WINDOWS.with_borrow(|windows| windows[&key]);
+        assert_eq!(pending.is_none(), quiet);
+        remember_window(key, !quiet);
+        assert_eq!(WINDOWS.with_borrow(|windows| windows[&key]), pending);
+        unsafe {
+            on_event(
+                HWINEVENTHOOK::default(), EVENT_OBJECT_DESTROY, HWND(key as *mut _),
+                OBJID_WINDOW.0, 0, 0, 0,
+            );
+        }
+        let first = pending.unwrap_or_else(Instant::now);
+        let next = first + Duration::from_secs(1);
+        WINDOWS.with_borrow_mut(|windows| assert_eq!(windows.insert(key, Some(next)), None));
+        assert!(!finish_pending(key, first));
+        assert!(finish_pending(key, next));
+        assert!(!finish_pending(key, next));
+        WINDOWS.with_borrow_mut(HashMap::clear);
+    }
+    // Disable and re-enable before the next timer tick.
+    remember_window(10, true);
+    remember_window(20, false);
+    RESET.store(true, Ordering::Release);
+    remember_window(10, false);
+    WINDOWS.with_borrow(|windows| {
+        assert_eq!(windows.len(), 1);
+        assert!(windows[&10].is_some());
+    });
+    WINDOWS.with_borrow_mut(HashMap::clear);
 }
 
 fn read_explorer_place(target_hwnd: isize) -> Option<CaughtExplorer> {

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -164,7 +164,13 @@ fn scan(store: &Mutex<Store>, dir: &Path, reuse: Reuse, skip: &[PathBuf], stop: 
         };
         total = total.saturating_add(bytes);
     }
-    lock(store).put(dir, total, at);
+    if depth == 0 {
+        // Read the latest value and propagate the delta under the same lock.
+        // Another pane may have finished measuring this folder in the meantime.
+        lock(store).set(dir, total, at);
+    } else {
+        lock(store).put(dir, total, at);
+    }
     Some(total)
 }
 
@@ -174,17 +180,7 @@ fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
 
 /// Scans `dir` and corrects the folders above it.
 fn rescan_in(store: &Mutex<Store>, dir: &Path, reuse: Reuse, skip: &[PathBuf], stop: &AtomicBool) -> Option<u64> {
-    let old = lock(store).get(dir);
-    let total = scan(store, dir, reuse, skip, stop, 0)?;
-    if let Some(old) = old.filter(|o| o.bytes != total) {
-        // `scan` has stored the new total already: step back, then pass the
-        // difference on.
-        let mut s = lock(store);
-        let at = s.get(dir).map_or(0, |t| t.checked);
-        s.put(dir, old.bytes, at);
-        s.set(dir, total, at);
-    }
-    Some(total)
+    scan(store, dir, reuse, skip, stop, 0)
 }
 
 /// Lists a changed folder again; nothing to do when its total is unknown.
@@ -195,14 +191,14 @@ fn refresh_in(store: &Mutex<Store>, dir: &Path, skip: &[PathBuf], stop: &AtomicB
         lock(store).totals.remove(&hash(dir));
         return true;
     }
-    let since = now().saturating_sub(TRUST_WATCHED);
-    rescan_in(store, dir, Reuse::Since(since), skip, stop).is_some_and(|t| t != old.bytes)
+    rescan_in(store, dir, reuse_policy(), skip, stop).is_some_and(|t| t != old.bytes)
 }
 
 // ------------------------------------------------------------- the app's store
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(load()));
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static TRUST_AFTER: AtomicU32 = AtomicU32::new(0);
 /// Grows when totals change: panes showing sizes look again.
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -217,7 +213,24 @@ fn load() -> Store {
 
 /// Whether changes are followed at all (the setting).
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, Ordering::Relaxed);
+    if ENABLED.swap(on, Ordering::AcqRel) != on {
+        // Measurements made while notifications were disabled may already be
+        // stale. No disk reads or full cache traversal on the settings thread.
+        TRUST_AFTER.store(now().saturating_add(1), Ordering::Release);
+        REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn reuse_policy() -> Reuse {
+    reuse_since(ENABLED.load(Ordering::Acquire), crate::index::is_live(), now(), TRUST_AFTER.load(Ordering::Acquire))
+}
+
+fn reuse_since(enabled: bool, live: bool, now: u32, after: u32) -> Reuse {
+    if !enabled {
+        return Reuse::Nothing;
+    }
+    let trust = if live { TRUST_WATCHED } else { TRUST_UNWATCHED };
+    Reuse::Since(now.saturating_sub(trust - 1).max(after))
 }
 
 pub fn revision() -> u64 {
@@ -244,8 +257,7 @@ pub fn save() {
 /// The stored total and whether it needs no new scan.
 pub fn known(dir: &Path) -> Option<(u64, bool)> {
     let t = lock(&STORE).get(dir)?;
-    let trust = if crate::index::is_live() { TRUST_WATCHED } else { TRUST_UNWATCHED };
-    Some((t.bytes, now().saturating_sub(t.checked) < trust))
+    Some((t.bytes, matches!(reuse_policy(), Reuse::Since(since) if t.checked >= since)))
 }
 
 /// Scans `dir` for the list. `None` when stopped, or for a folder of the
@@ -255,8 +267,7 @@ pub fn measure(dir: &Path, stop: &AtomicBool) -> Option<u64> {
     if skip.iter().any(|s| crate::util::path_starts_with(dir, s)) {
         return None;
     }
-    let trust = if crate::index::is_live() { TRUST_WATCHED } else { TRUST_UNWATCHED };
-    rescan_in(&STORE, dir, Reuse::Since(now().saturating_sub(trust)), &skip, stop)
+    rescan_in(&STORE, dir, reuse_policy(), &skip, stop)
 }
 
 /// Folders reported changed by the watcher or the journal.
@@ -267,9 +278,10 @@ pub fn refresh(dirs: &[PathBuf]) {
     let skip = crate::index::unsized_paths();
     let mut changed = false;
     // Deepest first, so that a parent already finds its folders corrected.
-    let mut dirs: Vec<&PathBuf> = dirs.iter().collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for d in dirs {
+    // Count components once and preserve watcher order at equal depths.
+    let mut dirs: Vec<_> = dirs.iter().map(|d| (d.components().count(), d)).collect();
+    dirs.sort_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+    for (_, d) in dirs {
         changed |= refresh_in(&STORE, d, &skip, &NEVER);
     }
     if changed {
@@ -345,6 +357,36 @@ mod tests {
         refresh_in(&s, root, &[], &NEVER);
         assert_eq!(bytes(&s, root), Some(165));
         assert_eq!(bytes(&s, &root.join("d")), Some(5));
+    }
+
+    #[test]
+    fn simultaneous_rescans_apply_one_delta_to_ancestors() {
+        let t = tree("concurrent");
+        let (root, s) = (&t.0, Mutex::new(Store::default()));
+        rescan_in(&s, root, Reuse::Nothing, &[], &NEVER);
+        std::fs::write(root.join("a/b/two"), [0; 150]).unwrap();
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    ready.wait();
+                    assert_eq!(rescan_in(&s, &root.join("a/b"), Reuse::Nothing, &[], &NEVER), Some(150));
+                });
+            }
+        });
+        assert_eq!(bytes(&s, &root.join("a")), Some(160));
+        assert_eq!(bytes(&s, root), Some(1160));
+    }
+
+    #[test]
+    fn missed_notifications_invalidate_even_recent_children() {
+        let t = tree("disabled");
+        let (root, s) = (&t.0, Mutex::new(Store::default()));
+        let at = now().saturating_add(10);
+        lock(&s).put(&root.join("a"), 1, at);
+        assert!(reuse_since(false, true, at, 0) == Reuse::Nothing);
+        let resumed = reuse_since(true, true, at + 2, at + 1);
+        assert_eq!(rescan_in(&s, root, resumed, &[], &NEVER), Some(1110));
     }
 
     #[test]

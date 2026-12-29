@@ -575,10 +575,10 @@ fn bad_name(name: &str) -> bool {
 const SFTP_ROLLBACK_INCOMPLETE: &str = "SFTP: замена не завершена";
 
 /// Error returned when the new file could not be moved into place and the old
-/// one could not be restored either: the old file is still under `backup`.
-fn rollback_incomplete_error(rename_error: &str, backup: &str, rollback_error: &str) -> String {
+/// one could not be restored either. A lost server reply leaves both paths uncertain.
+fn rollback_incomplete_error(rename_error: &str, backup: &str, temp: &str, rollback_error: &str) -> String {
     format!(
-        "{SFTP_ROLLBACK_INCOMPLETE}: {rename_error}; вернуть прежний файл из {backup} не удалось ({rollback_error}); старая версия осталась в {backup}"
+        "{SFTP_ROLLBACK_INCOMPLETE}: {rename_error}; вернуть прежний файл из {backup} не удалось ({rollback_error}); проверьте {backup} и {temp}"
     )
 }
 
@@ -599,6 +599,53 @@ fn unique_sftp_sibling(p: &CloudProfile, remote_dir: &str, target: &str, ext: &s
             return cand;
         }
     }
+}
+
+async fn publish_upload(s: &SftpSession, temp: &str, target: &str, backup: &str, overwrite: bool) -> Result<(), String> {
+    let moved: Result<(), String> = async {
+        if overwrite {
+            // Atomic replace where the server can, else park the old file
+            // and rename in its place.
+            if s.posix_rename(temp, target).await.map_err(|e| err("rename", e))? {
+                return Ok(());
+            }
+            // No atomic replace: park the old file under a backup name, so
+            // a failure can put it back (the data is never deleted first).
+            if s.try_exists(target).await.map_err(|e| err("stat", e))? {
+                if let Err(e) = s.rename(target, backup).await {
+                    let move_err = err("rename", &e);
+                    return match e {
+                        russh_sftp::client::error::Error::Status(_) => Err(move_err),
+                        _ => Err(backup_move_uncertain_error(target, temp, backup, &move_err)),
+                    };
+                }
+                return match s.rename(temp, target).await {
+                    Ok(()) => {
+                        let _ = s.remove_file(backup).await;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let rename_err = err("rename", e);
+                        match s.rename(backup, target).await {
+                            Ok(()) => Err(rename_err),
+                            Err(rollback_err) => Err(rollback_incomplete_error(
+                                &rename_err,
+                                backup,
+                                temp,
+                                &err("rename", rollback_err),
+                            )),
+                        }
+                    }
+                };
+            }
+        }
+        s.rename(temp, target).await.map_err(|e| err("rename", e))
+    }
+    .await;
+    if moved.as_ref().is_err_and(|e| !is_rollback_incomplete_error(e)) {
+        let _ = s.remove_file(temp).await;
+    }
+    moved
 }
 
 /// Uploads under a temporary name and renames it into place, so a failed or
@@ -636,54 +683,7 @@ pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, overwrite
             let _ = s.remove_file(temp.as_str()).await;
             return Err(e);
         }
-        let moved: Result<(), String> = async {
-            if overwrite {
-                // Atomic replace where the server can, else park the old file
-                // and rename in its place.
-                if s.posix_rename(temp.as_str(), target.as_str()).await.map_err(|e| err("rename", e))? {
-                    return Ok(());
-                }
-                // No atomic replace: park the old file under a backup name, so
-                // a failure can put it back (the data is never deleted first).
-                if s.try_exists(target.as_str()).await.unwrap_or(false) {
-                    if let Err(e) = s.rename(target.as_str(), backup.as_str()).await {
-                        let move_err = err("rename", &e);
-                        return match e {
-                            russh_sftp::client::error::Error::Status(_) => Err(move_err),
-                            _ => Err(backup_move_uncertain_error(
-                                target.as_str(),
-                                temp.as_str(),
-                                backup.as_str(),
-                                &move_err,
-                            )),
-                        };
-                    }
-                    return match s.rename(temp.as_str(), target.as_str()).await {
-                        Ok(()) => {
-                            let _ = s.remove_file(backup.as_str()).await;
-                            Ok(())
-                        }
-                        Err(e) => {
-                            let rename_err = err("rename", e);
-                            match s.rename(backup.as_str(), target.as_str()).await {
-                                Ok(()) => Err(rename_err),
-                                Err(rollback_err) => Err(rollback_incomplete_error(
-                                    &rename_err,
-                                    backup.as_str(),
-                                    &err("rename", rollback_err),
-                                )),
-                            }
-                        }
-                    };
-                }
-            }
-            s.rename(temp.as_str(), target.as_str()).await.map_err(|e| err("rename", e))
-        }
-        .await;
-        if moved.is_err() {
-            let _ = s.remove_file(temp.as_str()).await;
-        }
-        moved
+        publish_upload(&s, &temp, &target, &backup, overwrite).await
     });
     if res.is_err() && progress.cancelled() && !matches!(&res, Err(e) if is_rollback_incomplete_error(e)) {
         return Err(CANCELLED.into());
@@ -837,8 +837,62 @@ mod tests {
     }
 
     #[test]
+    fn failed_stat_aborts_replace_and_failed_rollback_preserves_both_files() {
+        use russh_sftp::protocol::{Attrs, SftpString, Status, StatusCode};
+        use russh_sftp::server;
+        use std::sync::Mutex;
+
+        struct Mock {
+            reject_stat: bool,
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl server::Handler for Mock {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::Failure
+            }
+            async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, StatusCode> {
+                self.calls.lock().unwrap().push(format!("stat {path}"));
+                if self.reject_stat {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                Ok(Attrs { id, attrs: Default::default() })
+            }
+            async fn rename(&mut self, id: u32, from: SftpString, to: SftpString) -> Result<Status, StatusCode> {
+                self.calls.lock().unwrap().push(format!("rename {from} {to}"));
+                if from != "target" {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                Ok(Status { id, status_code: StatusCode::Ok, error_message: String::new(), language_tag: String::new() })
+            }
+            async fn remove(&mut self, _: u32, path: SftpString) -> Result<Status, StatusCode> {
+                self.calls.lock().unwrap().push(format!("remove {path}"));
+                Err(StatusCode::Failure)
+            }
+        }
+
+        rt().block_on(async {
+            for reject_stat in [true, false] {
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let (client, peer) = tokio::io::duplex(8192);
+                server::run(peer, Mock { reject_stat, calls: calls.clone() }).await;
+                let session = SftpSession::new(client).await.unwrap();
+                let error = publish_upload(&session, ".part", "target", ".bak", true).await.unwrap_err();
+                let calls = calls.lock().unwrap();
+                if reject_stat {
+                    assert!(error.starts_with("SFTP stat"), "{error}");
+                    assert_eq!(*calls, ["stat target", "remove .part"]);
+                } else {
+                    assert!(is_rollback_incomplete_error(&error) && error.contains(".bak") && error.contains(".part"));
+                    assert_eq!(*calls, ["stat target", "rename target .bak", "rename .part target", "rename .bak target"]);
+                }
+            }
+        });
+    }
+
+    #[test]
     fn rollback_incomplete_error_names_backup_and_both_errors() {
-        let msg = rollback_incomplete_error("SFTP rename: denied", "/srv/a/.part.bak", "SFTP rename: busy");
+        let msg = rollback_incomplete_error("SFTP rename: denied", "/srv/a/.part.bak", "/srv/a/.part", "SFTP rename: busy");
         assert!(is_rollback_incomplete_error(&msg));
         assert!(msg.contains("SFTP rename: denied"), "{msg}");
         assert!(msg.contains("/srv/a/.part.bak"), "{msg}");

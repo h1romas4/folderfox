@@ -50,31 +50,37 @@ fn v4_cache() -> &'static Mutex<HashMap<String, bool>> {
 }
 
 /// Short-timeout agent for API calls; transfers use `transfer_agent`.
-fn api_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_global(Some(crate::HTTP_API_TIMEOUT))
-        .build()
-        .into()
+fn api_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_global(Some(crate::HTTP_API_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 /// Agent for file transfers: no overall deadline (large files), only
 /// per-phase and idle read/write timeouts.
-fn transfer_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
-        .build()
-        .into()
+fn transfer_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 fn uses_webdav_endpoint(p: &CloudProfile) -> bool {
@@ -559,24 +565,38 @@ pub fn put(
             let backup_name = format!(".folderfox-{}-{}.bak", std::process::id(), crate::next_seq());
             let backup_rel = if dir.is_empty() { backup_name.clone() } else { format!("{dir}/{backup_name}") };
             let has_old = list(p, dir)?.iter().any(|e| e.name == name);
-            if has_old {
-                rename_file(&target_rel, &backup_name)?;
-            }
-            if let Err(e) = rename_file(&upload_rel, name) {
-                if has_old {
-                    let _ = rename_file(&backup_rel, name);
-                }
-                return Err(e);
-            }
+            publish_upload(&upload_rel, &target_rel, has_old.then_some(backup_rel.as_str()), rename_file)?;
             if has_old {
                 let del = json!({ "uris": [file_uri(&backup_rel)] });
                 let _ = api(p, Method::Delete, "/file", &[], Some(&del));
             }
-            Ok(())
+            Ok::<_, String>(())
         })();
         if let Err(e) = swap {
             return Err(format!("Cloudreve: файл загружен как {tmp_name}, заменить не удалось: {e}"));
         }
+    }
+    Ok(())
+}
+
+fn publish_upload(
+    upload: &str,
+    target: &str,
+    backup: Option<&str>,
+    mut rename: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let name = crate::split_rel(target).1;
+    if let Some(old) = backup {
+        rename(target, crate::split_rel(old).1)
+            .map_err(|e| format!("{e}. Проверьте прежний файл в {target} и {old}"))?;
+    }
+    if let Err(e) = rename(upload, name) {
+        if let Some(old) = backup
+            && let Err(restore) = rename(old, name)
+        {
+            return Err(format!("{e}. Не удалось восстановить прежний файл из {old} ({restore}), проверьте {old} и {upload}"));
+        }
+        return Err(e);
     }
     Ok(())
 }
@@ -624,11 +644,22 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
             Err(_) if progress.cancelled() => return Err(CANCELLED.into()),
             Err(e) => return Err(format!("Cloudreve загрузка части {idx}: {e}")),
         };
-        if let Ok(v) = resp.body_mut().read_json::<Value>() {
-            parse_envelope(v).map_err(|(_, m)| format!("Cloudreve загрузка части {idx}: {m}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Cloudreve загрузка части {idx}: {}", resp.status()));
         }
+        check_chunk_reply(resp.body_mut(), via_api).map_err(|e| format!("Cloudreve загрузка части {idx}: {e}"))?;
     }
     Ok(())
+}
+
+fn check_chunk_reply(body: &mut ureq::Body, via_api: bool) -> Result<(), String> {
+    let bytes = body.with_config().limit(1024 * 1024).read_to_vec()
+        .map_err(|e| format!("некорректный ответ API ({e})"))?;
+    if bytes.is_empty() && !via_api {
+        return Ok(());
+    }
+    let v = serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("некорректный ответ API ({e})"))?;
+    parse_envelope(v).map(|_| ()).map_err(|(_, m)| m)
 }
 
 /// Creates the folder `name` inside `parent_rel` (v4 `PUT /file/create`).
@@ -690,6 +721,48 @@ mod tests {
             key_file: String::new(),
             jumps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn failed_swap_reports_both_recovery_paths_and_errors() {
+        let mut calls = Vec::new();
+        let err = publish_upload("d/.part", "d/item", Some("d/.bak"), |from, to| {
+            calls.push((from.to_string(), to.to_string()));
+            match from {
+                "d/item" => Ok(()),
+                "d/.part" => Err("publish failed".into()),
+                _ => Err("restore failed".into()),
+            }
+        }).unwrap_err();
+        assert_eq!(calls, [
+            ("d/item".into(), ".bak".into()),
+            ("d/.part".into(), "item".into()),
+            ("d/.bak".into(), "item".into())
+        ]);
+        for token in ["d/.bak", "d/.part", "publish failed", "restore failed"] {
+            assert!(err.contains(token), "{err}");
+        }
+    }
+
+    #[test]
+    fn upload_api_requires_a_success_envelope() {
+        let check = |data: &str, via_api| check_chunk_reply(&mut ureq::Body::builder().data(data), via_api);
+        for data in ["", "<html>error</html>", r#"{"code":"#, "{}"] {
+            assert!(check(data, true).is_err());
+            assert_eq!(check(data, false).is_ok(), data.is_empty());
+        }
+        assert!(check("", false).is_ok());
+        for via_api in [true, false] {
+            assert!(check(r#"{"code":0}"#, via_api).is_ok());
+            assert!(check(r#"{"code":42,"msg":"failed"}"#, via_api).is_err());
+        }
+    }
+
+    #[test]
+    fn agents_are_reused_per_role() {
+        assert!(std::ptr::eq(api_agent(), api_agent()));
+        assert!(std::ptr::eq(transfer_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(api_agent(), transfer_agent()));
     }
 
     #[test]

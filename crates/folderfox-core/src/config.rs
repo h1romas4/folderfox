@@ -98,13 +98,17 @@ where
         }
     };
     if text.trim().is_empty() {
-        backup_corrupt(path);
+        if backup_corrupt(path).is_none() {
+            mark_unreadable(path);
+        }
         return T::default();
     }
     match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(_) => {
-            backup_corrupt(path);
+            if backup_corrupt(path).is_none() {
+                mark_unreadable(path);
+            }
             T::default()
         }
     }

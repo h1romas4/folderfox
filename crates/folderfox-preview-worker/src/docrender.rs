@@ -54,7 +54,7 @@ fn stamp(path: &Path) -> Result<(Option<SystemTime>, u64), String> {
 fn load(path: &Path) -> Result<Loaded, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let kind = kind_of(&ext).ok_or("Неподдерживаемый формат")?;
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = crate::regular::read(path, MAX_BYTES).map_err(|e| e.to_string())?;
     let r = catch_unwind(AssertUnwindSafe(|| -> Result<Loaded, String> {
         match kind {
             Kind::Word => {

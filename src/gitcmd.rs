@@ -164,10 +164,12 @@ pub fn trust(dir: &Path) -> std::io::Result<()> {
     let mut g = trusted_cache().lock().unwrap_or_else(|e| e.into_inner());
     let list = g.get_or_insert_with(load_trusted);
     if !list.contains(&key) {
-        list.push(key);
+        let mut next = list.clone();
+        next.push(key);
         if let Some(p) = trust_file() {
-            crate::util::write_json_atomic(&p, &*list, true)?;
+            crate::util::write_json_atomic(&p, &next, true)?;
         }
+        *list = next;
     }
     Ok(())
 }
@@ -209,7 +211,8 @@ fn runs_programs(name: &str) -> bool {
     match key.as_str() {
         "clean" | "smudge" | "process" | "driver" | "helper" | "command" | "cmd" | "program" | "textconv" | "external"
         | "uploadpack" | "receivepack" | "vcs" | "askpass" | "sshcommand" | "gitproxy" | "defaultkeycommand"
-        | "alternaterefscommand" | "recentobjectshook" | "standalonetransferagent" => true,
+        | "alternaterefscommand" | "recentobjectshook" | "standalonetransferagent" | "packobjectshook"
+        | "attributesfile" => true,
         // Other files with settings; programs of git-lfs.
         "path" => matches!(section.as_str(), "include" | "includeif" | "lfs"),
         "update" => section == "submodule",
@@ -230,7 +233,7 @@ fn settings(file: &Path) -> std::io::Result<Vec<(String, String)>> {
     no_console(&mut cmd);
     let out = cmd.output()?;
     if !out.status.success() {
-        return Err(std::io::ErrorKind::InvalidData.into());
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let list = String::from_utf8_lossy(&out.stdout);
     let pairs = list.split('\0').filter(|r| !r.is_empty());
@@ -316,7 +319,11 @@ fn submodule_risk(root: &Path) -> Vec<String> {
 /// What has no place in a `.gitmodules`. Git reads only `submodule.*` from it,
 /// and a broken one (a merge conflict) stops git, so that is no risk.
 fn gitmodules_risk(dir: &Path) -> Vec<String> {
-    let found = settings_cached(&dir.join(".gitmodules")).unwrap_or_default();
+    let found = match settings_cached(&dir.join(".gitmodules")) {
+        Ok(found) => found,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => return Vec::new(),
+        Err(_) => return vec!["gitmodules.unreadable".to_string()],
+    };
     let odd = |name: &str, value: &str| {
         let name = name.to_ascii_lowercase();
         if name.starts_with("submodule.") && name.ends_with(".update") {
@@ -712,6 +719,7 @@ mod tests {
         assert_eq!(with("[core]\n\tfsmonitor = ./evil.sh\n"), ["core.fsmonitor"]);
         assert_eq!(with("[core]\n\thooksPath = hooks/evil\n"), ["core.hookspath"]);
         assert_eq!(with("[filter \"some\"]\n\tclean = evil\n"), ["filter.some.clean"]);
+        assert_eq!(with(&"x".repeat((1 << 20) + 1)), ["gitmodules.unreadable"]);
         // In the middle of a merge the repository must stay usable.
         assert_eq!(with("<<<<<<< HEAD\n[submodule \"s\"]\n=======\n>>>>>>> x\n"), Vec::<String>::new());
     }

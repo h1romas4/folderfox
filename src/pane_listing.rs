@@ -7,7 +7,7 @@ use super::*;
 pub(super) enum Matcher {
     All,
     Substr(String),
-    Globs(Vec<Vec<char>>),
+    Globs(GlobSet),
     Regex(regex::Regex),
     /// A regex that does not compile matches nothing.
     Nothing,
@@ -31,9 +31,7 @@ impl Matcher {
                 Err(_) => Matcher::Nothing,
             }
         } else if f.contains(['*', '?']) {
-            Matcher::Globs(
-                f.split([';', ',', ' ']).filter(|p| !p.is_empty()).map(|p| p.chars().collect()).collect(),
-            )
+            Matcher::Globs(GlobSet::new(f))
         } else {
             Matcher::Substr(f.to_string())
         }
@@ -45,10 +43,7 @@ impl Matcher {
             Matcher::Substr(s) => {
                 e.name_lower.contains(s.as_str()) || e.label().is_some_and(|l| l.to_lowercase().contains(s.as_str()))
             }
-            Matcher::Globs(globs) => {
-                let name: Vec<char> = e.name_lower.chars().collect();
-                globs.iter().any(|g| glob_match(g, &name))
-            }
+            Matcher::Globs(globs) => globs.matches(&e.name_lower),
             Matcher::Regex(re) => re.is_match(&e.name),
             Matcher::Nothing => false,
             Matcher::Tag { query, tags, base, texts } => {
@@ -71,6 +66,68 @@ impl Matcher {
                     })
                 };
                 query.root.eval(&tag_matches, &text_matches)
+            }
+        }
+    }
+}
+
+pub(super) struct GlobSet(Vec<Glob>);
+
+struct Glob {
+    pattern: Vec<char>,
+    fast: Option<FastGlob>,
+}
+
+enum FastGlob {
+    Prefix(String),
+    Suffix(String),
+}
+
+impl GlobSet {
+    fn new(filter: &str) -> Self {
+        let patterns = filter.split([';', ',', ' ']).filter(|p| !p.is_empty());
+        Self(patterns.map(|p| {
+            let fast = match (p.strip_prefix('*'), p.strip_suffix('*')) {
+                (Some(s), _) if !s.contains(['*', '?']) => Some(FastGlob::Suffix(s.to_owned())),
+                (_, Some(s)) if !s.contains(['*', '?']) => Some(FastGlob::Prefix(s.to_owned())),
+                _ => None,
+            };
+            Glob { pattern: p.chars().collect(), fast }
+        }).collect())
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        // glob_match checks equality before wildcards, so a literal '*' can consume a star.
+        let literal_star = name.contains('*');
+        let mut chars: Option<Vec<char>> = None;
+        self.0.iter().any(|glob| match &glob.fast {
+            Some(FastGlob::Prefix(s)) if !literal_star => name.starts_with(s),
+            Some(FastGlob::Suffix(s)) if !literal_star => name.ends_with(s),
+            _ => glob_match(&glob.pattern, chars.get_or_insert_with(|| name.chars().collect())),
+        })
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use core::prelude::v1::test;
+    use super::*;
+
+    #[test]
+    fn compiled_filters_agree_with_glob_match() {
+        for filter in [
+            "*", "*.jpg", "camera*", "фото*", "*🙂", "*.jpg; *.png, camera*",
+            "readme;*.txt", "??;*🙂", "a*b", "**", "*?*", "*, ;", "*????.jpg",
+        ] {
+            let compiled = GlobSet::new(filter);
+            for name in [
+                "", ".", ".jpg", "a.jpg", "a.JPG", "b.png", "camera", "camera01", "readme",
+                "фото🙂", "🙂", "e\u{301}", "*", "*x.jpg", "camera*01", "a*b", "a**b", "a?b",
+            ] {
+                let text: Vec<_> = name.chars().collect();
+                let expected = filter.split([';', ',', ' ']).filter(|p| !p.is_empty())
+                    .any(|p| glob_match(&p.chars().collect::<Vec<_>>(), &text));
+                assert_eq!(compiled.matches(name), expected, "{filter:?} on {name:?}");
             }
         }
     }
@@ -521,7 +578,11 @@ pub(super) struct RebuildOutput {
 }
 
 pub(super) fn row_index(entries: &[Entry], rows: &[usize]) -> HashMap<String, usize> {
-    rows.iter().enumerate().map(|(r, &i)| (entries[i].key(), r)).collect()
+    let mut map = HashMap::with_capacity(rows.len());
+    for (r, &i) in rows.iter().enumerate() {
+        map.insert(entries[i].key(), r);
+    }
+    map
 }
 
 /// Filters, sorts and groups the entries (no UI state: runs on any thread).
@@ -555,13 +616,26 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
     let secondary = input.sort_secondary;
     let dir_sizes = &input.dir_sizes;
     if !input.freeze {
-        let sort_key = |col: usize, x: &Entry, y: &Entry| -> Ordering {
-            let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
+        // Only directory pairs reaching the size comparison need a lookup.
+        // Bound scratch space even for very large recursive search results.
+        const MAX_CACHED_SIZES: usize = 1 << 17;
+        let mut sizes = HashMap::new();
+        let mut size = |i: usize, e: &Entry| {
+            let lookup = || dir_sizes.get(e.key_ref().as_ref()).copied().unwrap_or(e.size);
+            if sizes.len() < MAX_CACHED_SIZES {
+                *sizes.entry(i).or_insert_with(lookup)
+            } else {
+                sizes.get(&i).copied().unwrap_or_else(lookup)
+            }
+        };
+        let mut sort_key = |col: usize, a: usize, b: usize| -> Ordering {
+            let (x, y) = (&entries[a], &entries[b]);
             match col {
                 COL_MODIFIED => x.modified.cmp(&y.modified),
                 // The folder where the column shows one (search, Recycle Bin).
                 COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
-                COL_SIZE => size(x).cmp(&size(y)),
+                COL_SIZE if !x.is_dir || dir_sizes.is_empty() => x.size.cmp(&y.size),
+                COL_SIZE => size(a, x).cmp(&size(b, y)),
                 COL_LINK_TARGET => x.target().cmp(&y.target()),
                 crate::columns::COL_CLOUD_STATUS => (x.sync_state as u8).cmp(&(y.sync_state as u8)),
                 _ => Ordering::Equal,
@@ -572,15 +646,15 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
             // Folders always come first, as in Explorer.
             y.is_dir.cmp(&x.is_dir).then_with(|| {
                 if let Some((sec_col, sec_desc)) = secondary {
-                    let primary = sort_key(col, x, y);
+                    let primary = sort_key(col, a, b);
                     let primary = if desc { primary.reverse() } else { primary };
                     let ord = primary.then_with(|| {
-                        let sec = sort_key(sec_col, x, y);
+                        let sec = sort_key(sec_col, a, b);
                         if sec_desc { sec.reverse() } else { sec }
                     });
                     ord.then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()))
                 } else {
-                    let ord = sort_key(col, x, y).then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
+                    let ord = sort_key(col, a, b).then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
                     if desc { ord.reverse() } else { ord }
                 }
             })

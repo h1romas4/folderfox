@@ -186,7 +186,6 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
             || name.is_empty()
             || name_chars > 40
             || e.colors.len() != 6
-            || !seen_ids.insert(id.to_string())
         {
             continue;
         }
@@ -202,7 +201,9 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
             }
         }
         let Some(accent) = parse_hex_rgb(&e.accent) else { continue };
-        if !ok || !valid_sha256(&e.sha256) || !item_url_allowed(url, custom_catalog) {
+        if !ok || !valid_sha256(&e.sha256) || !item_url_allowed(url, custom_catalog)
+            || !seen_ids.insert(id.to_string())
+        {
             continue;
         }
         let author = if e.author.trim().is_empty() {
@@ -388,6 +389,18 @@ mod tests {
         assert_eq!(list[0].colors[0], 0x10141c);
         assert_eq!(list[0].accent, 0xe5714a);
         assert_eq!(list[0].design_version, Some(2));
+
+        // A rejected entry must not reserve its ID before the first valid one.
+        let mut index: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entries = index["themes"].as_array_mut().unwrap();
+        let valid = entries[0].clone();
+        entries[0]["accent"] = "invalid".into();
+        entries.push(valid.clone());
+        entries.push(valid);
+        entries.last_mut().unwrap()["name"] = "Later duplicate".into();
+        let list = parse_catalog_with(&index.to_string(), None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Midnight Fox");
     }
 
     #[test]

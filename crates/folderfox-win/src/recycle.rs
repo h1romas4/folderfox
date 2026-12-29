@@ -8,9 +8,9 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     IEnumIDList, IShellFolder, IShellFolder2, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN,
-    SHCONTF_NONFOLDERS, SHEmptyRecycleBinW, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGetDesktopFolder,
-    SHGetKnownFolderIDList, SHQueryRecycleBinW, SHQUERYRBINFO, SHERB_NOCONFIRMATION,
-    SHERB_NOPROGRESSUI, SHERB_NOSOUND, StrRetToStrW, FOLDERID_RecycleBinFolder,
+    SHCONTF_NONFOLDERS, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGetDesktopFolder,
+    SHGetKnownFolderIDList, SHQueryRecycleBinW, SHQUERYRBINFO, StrRetToStrW,
+    FOLDERID_RecycleBinFolder,
 };
 use windows::core::{Interface as _, PCWSTR, PWSTR};
 
@@ -135,6 +135,7 @@ pub fn restore_item(item: &BinItem) -> Result<(), String> {
     std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
     let mut target = dest_dir.join(&item.name);
     if target.exists() {
+        let mut free = None;
         for n in 2..1000u32 {
             let cand = dest_dir.join(folderfox_core::transfer::numbered_name(
                 &item.name,
@@ -142,10 +143,11 @@ pub fn restore_item(item: &BinItem) -> Result<(), String> {
                 n,
             ));
             if !cand.exists() {
-                target = cand;
+                free = Some(cand);
                 break;
             }
         }
+        target = free.ok_or_else(|| "Не удалось подобрать свободное имя для восстановления".to_string())?;
     }
     std::fs::rename(&item.bin_path, &target).map_err(|e| e.to_string())?;
     // Best-effort removal of corresponding `$Ixxxxxx` metadata file.
@@ -155,19 +157,6 @@ pub fn restore_item(item: &BinItem) -> Result<(), String> {
         let _ = std::fs::remove_file(item.bin_path.with_file_name(format!("$I{rest}")));
     }
     Ok(())
-}
-
-/// Empties the Recycle Bin quietly.
-pub fn empty_all() -> Result<(), String> {
-    crate::sta::call(Duration::from_secs(5), Duration::from_secs(30), |owner| unsafe {
-        SHEmptyRecycleBinW(
-            Some(owner),
-            PCWSTR::null(),
-            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-        )
-        .map_err(|e| e.to_string())
-    })
-    .map_err(|e| format!("STA error: {e:?}"))?
 }
 
 unsafe fn display_name(folder: &IShellFolder, child: *const ITEMIDLIST, flags: u32) -> Option<String> {

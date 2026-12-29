@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn resolve_skips_relative_path_entries() {
+    fn resolve_rejects_empty_name_and_returns_absolute_program() {
         assert!(resolve_program(OsStr::new("")).is_none());
         assert!(resolve_program(OsStr::new("sh")).is_some_and(|p| p.is_absolute()));
     }

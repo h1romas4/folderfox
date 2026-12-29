@@ -50,7 +50,7 @@ pub fn has_active_jobs() -> bool {
         .any(|j| !j.finished.load(Ordering::Relaxed))
 }
 
-/// Returns true if any unfinished job is paused or waiting for a conflict
+/// Returns true if any unfinished job is paused or waiting for a user
 /// decision from the user (which requires a visible window to answer).
 pub fn has_waiting_user_job() -> bool {
     JOBS.lock()
@@ -59,6 +59,7 @@ pub fn has_waiting_user_job() -> bool {
         .any(|j| {
             !j.finished.load(Ordering::Relaxed)
                 && (j.paused.load(Ordering::Relaxed)
+                    || j.password_request.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                     || j.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some())
         })
 }
@@ -254,6 +255,12 @@ pub fn format_elapsed(d: Duration) -> String {
     }
 }
 
+struct PasswordRequest {
+    name: String,
+    retry: bool,
+    reply: std::sync::mpsc::Sender<zeroize::Zeroizing<String>>,
+}
+
 pub struct Job {
     /// The window that started it ([`crate::ui::active_window`] then; 0:
     /// unknown), whose taskbar button shows its progress (Windows).
@@ -291,6 +298,7 @@ pub struct Job {
     pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
     pub asking: Mutex<Option<String>>,
+    password_request: Mutex<Option<PasswordRequest>>,
     pub delete_question: AtomicBool,
     /// The two files of the question, when both are on disk, read by the
     /// job's thread (never the window's: a slow share would stop it).
@@ -360,6 +368,32 @@ impl Job {
         self.answered.notify_all();
     }
 
+    pub(crate) fn password_prompt(&self) -> Option<(String, bool)> {
+        self.password_request.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map(|r| (r.name.clone(), r.retry))
+    }
+
+    pub(crate) fn answer_password(&self, password: String) {
+        let mut password = zeroize::Zeroizing::new(password);
+        if let Some(request) = self.password_request.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let sent = std::mem::take(&mut *password);
+            let _ = request.reply.send(zeroize::Zeroizing::new(sent));
+        }
+    }
+
+    // Independent of the batch conflict policy. No password is kept in the job history.
+    fn ask_password(&self, arc: &Path, retry: bool) -> Result<zeroize::Zeroizing<String>, String> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        {
+            let mut pending = self.password_request.lock().unwrap_or_else(|e| e.into_inner());
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            *pending = Some(PasswordRequest { name: crate::fs::display_name(arc), retry, reply });
+        }
+        rx.recv().map_err(|_| folderfox_archive::CANCELLED.to_string())
+    }
+
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
         if !paused {
@@ -369,6 +403,7 @@ impl Job {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.password_request.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.answered.notify_all();
         self.pause_cv.notify_all();
         disk_scheduler().notify_all();
@@ -688,6 +723,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         verify_total: AtomicU64::new(0),
         title: Mutex::new(String::new()),
         asking: Mutex::new(None),
+        password_request: Mutex::new(None),
         delete_question: AtomicBool::new(false),
         asking_versions: Mutex::new(None),
         answer: Mutex::new(None),
@@ -1015,13 +1051,10 @@ pub(super) fn start_relative_copy_job(
     win: u64,
     src_root: PathBuf,
     dest_root: PathBuf,
-    rel_path: String,
+    rel_path: std::ffi::OsString,
     done: futures::channel::oneshot::Sender<Result<(), String>>,
 ) {
-    let display_src = rel_path.split('/').fold(src_root.clone(), |mut p, part| {
-        p.push(part);
-        p
-    });
+    let display_src = src_root.join(&rel_path);
     let sources = vec![display_src];
     let job = Arc::new(with_window(win, || new_job(FileOp::Copy, &sources, dest_root.clone())));
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
@@ -1152,6 +1185,7 @@ pub(super) fn start_extract_job(
     job.source_label = job_source_label(&archives);
     let job = Arc::new(job);
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
+    let password = password.map(zeroize::Zeroizing::new);
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
         let mut outcome = ExtractOutcome { made: Vec::new(), skipped: 0, failed: None };
@@ -1194,7 +1228,7 @@ pub(super) fn start_extract_job(
                 arc,
                 &dest,
                 subfolder,
-                password.as_deref(),
+                password.as_deref().map(String::as_str),
                 &*job,
                 Some(&on_conflict),
             ) {
@@ -1248,11 +1282,26 @@ pub(super) fn start_pack_job(
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
+        struct ZeroizePackPassword(Option<String>);
+        impl Drop for ZeroizePackPassword {
+            fn drop(&mut self) {
+                if let Some(mut pw) = self.0.take() {
+                    zeroize::Zeroize::zeroize(&mut pw);
+                }
+            }
+        }
+        let mut how = how;
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) =
             arc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let result = match disk_scheduler().acquire(involved_disks(&sources, &dest), &job) {
-            Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how, &*job),
-            None => Err(folderfox_archive::CANCELLED.into()),
+        let result = {
+            let mut pw_guard = ZeroizePackPassword(how.password.take());
+            how.password = pw_guard.0.take();
+            let res = match disk_scheduler().acquire(involved_disks(&sources, &dest), &job) {
+                Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how, &*job),
+                None => Err(folderfox_archive::CANCELLED.into()),
+            };
+            pw_guard.0 = how.password.take();
+            res
         };
         if let Ok(ref created) = result {
             job.record_result(created.clone());
@@ -1307,9 +1356,32 @@ fn run_archive_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), St
 
 /// Extracts `inner` of `arc` into `dest`, counting bytes the format did not
 /// report itself (iso) so the totals of several items stay consistent.
-fn extract_counted(job: &Job, arc: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> {
+fn extract_counted(
+    job: &Job,
+    arc: &Path,
+    inner: &str,
+    dest: &Path,
+    password: &mut Option<(PathBuf, zeroize::Zeroizing<String>)>,
+) -> Result<PathBuf, String> {
     let before = job.done_bytes.load(Ordering::Relaxed);
-    let got = crate::fs::archive::extract_observed(arc, inner, dest, job)?;
+    let files_before = job.done_files.load(Ordering::Relaxed);
+    if password.as_ref().is_some_and(|(path, _)| path != arc) {
+        *password = None;
+    }
+    let got = loop {
+        let secret = password.as_ref().map(|(_, pw)| pw.as_str());
+        match crate::fs::archive::extract_observed(arc, inner, dest, secret, job) {
+            Ok(path) => break path,
+            Err(folderfox_archive::ArchiveError::PasswordRequired) => {
+                // Members are copied sequentially. The failed attempt published nothing.
+                job.done_bytes.store(before, Ordering::Relaxed);
+                job.done_files.store(files_before, Ordering::Relaxed);
+                let retry = password.take().is_some();
+                *password = Some((arc.to_owned(), job.ask_password(arc, retry)?));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let expected = crate::fs::archive::inner_totals(arc, inner).map_or(0, |t| t.0);
     let counted = job.done_bytes.load(Ordering::Relaxed).saturating_sub(before);
     job.done_bytes.fetch_add(expected.saturating_sub(counted), Ordering::Relaxed);
@@ -1351,8 +1423,9 @@ fn archive_out(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String
     }
     job.total_bytes.store(bytes, Ordering::Relaxed);
     job.total_files.store(files, Ordering::Relaxed);
+    let mut password = None;
     for (arc, inner) in &parts {
-        extract_counted(job, arc, inner, dest)?;
+        extract_counted(job, arc, inner, dest, &mut password)?;
     }
     Ok(())
 }
@@ -1376,7 +1449,12 @@ fn archive_delete(job: &Job, sources: &[PathBuf]) -> Result<(), String> {
 /// Next free `stem (2).ext`, `stem (3).ext`... not in `taken` (exact archive
 /// member names, which are case-sensitive on every platform). Folders keep dots
 /// intact (`v1.0` → `v1.0 (2)`).
-fn unique_archive_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> String {
+fn unique_archive_name(
+    name: &str,
+    is_dir: bool,
+    taken: &HashSet<String>,
+    suffixes: &mut HashMap<(String, bool), usize>,
+) -> String {
     let (stem, ext) = if is_dir {
         (name, "")
     } else {
@@ -1385,13 +1463,15 @@ fn unique_archive_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> Str
             _ => (name, ""),
         }
     };
-    let mut n = 2usize;
+    // Within one plan, taken only grows. Recheck the first free suffix:
+    // Skip and Replace leave it free, and another source may claim it.
+    let n = suffixes.entry((name.to_owned(), is_dir)).or_insert(2);
     loop {
         let candidate = format!("{stem} ({n}){ext}");
         if !taken.contains(&candidate) {
             return candidate;
         }
-        n = n.saturating_add(1);
+        *n = n.saturating_add(1);
     }
 }
 
@@ -1417,6 +1497,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
     let mut staging: Option<PathBuf> = None;
     let result = (|| {
         let mut paths = Vec::with_capacity(sources.len());
+        let mut password = None;
         for (src, from) in sources.iter().zip(&split_src) {
             match from {
                 Some((from, from_inner)) => {
@@ -1434,7 +1515,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                             d
                         }
                     };
-                    paths.push(extract_counted(job, from, from_inner, &dir)?);
+                    paths.push(extract_counted(job, from, from_inner, &dir, &mut password)?);
                 }
                 None => paths.push(src.clone()),
             }
@@ -1456,6 +1537,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
             existing_meta.entry(entry.name).or_insert((entry.size, entry.modified));
         }
         let mut taken: HashSet<String> = existing_meta.keys().cloned().collect();
+        let mut suffixes = HashMap::new();
         let mut planned: Vec<Option<(PathBuf, String)>> = Vec::new();
         let mut planned_by_name: HashMap<String, usize> = HashMap::new();
         let mut replaces: Vec<String> = Vec::new();
@@ -1481,7 +1563,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
             let is_dir = path.is_dir();
             if !taken.contains(&orig) || is_dir || directories.contains(&orig) {
                 let name = if taken.contains(&orig) {
-                    unique_archive_name(&orig, is_dir, &taken)
+                    unique_archive_name(&orig, is_dir, &taken, &mut suffixes)
                 } else {
                     orig
                 };
@@ -1494,7 +1576,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                 planned_by_name.insert(name, ix);
                 continue;
             }
-            let preview_candidate = unique_archive_name(&orig, is_dir, &taken);
+            let preview_candidate = unique_archive_name(&orig, is_dir, &taken, &mut suffixes);
             let old_meta = existing_meta.get(&orig).copied().or_else(|| {
                 planned_by_name
                     .get(&orig)
@@ -1532,7 +1614,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                     }
                 }
                 Conflict::Rename => {
-                    let candidate = unique_archive_name(&orig, is_dir, &taken);
+                    let candidate = preview_candidate;
                     taken.insert(candidate.clone());
                     let ix = planned.len();
                     planned.push(Some((path.clone(), candidate.clone())));
@@ -1583,6 +1665,15 @@ fn archive_into_totals(sources: &[PathBuf], split_src: &[Option<(PathBuf, String
 
 pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
     if crate::cloud_vfs::involves_cloud(sources, dest) {
+        // A mixed Shelf selection can include local -> local items. Run these
+        // as one native batch first, including Windows access preflight and
+        // window-scoped Undo. Both phases share cancellation and conflict policy.
+        if !crate::cloud_vfs::is_cloud(dest) && sources.iter().any(|s| !crate::cloud_vfs::is_cloud(s)) {
+            let (remote, local): (Vec<_>, Vec<_>) =
+                sources.iter().cloned().partition(|s| crate::cloud_vfs::is_cloud(s));
+            run_job(job, &local, dest)?;
+            return crate::cloud_vfs::run_transfer(job, &remote, dest);
+        }
         return crate::cloud_vfs::run_transfer(job, sources, dest);
     }
     #[cfg(windows)]
@@ -1790,6 +1881,42 @@ fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Validate the original spelling, before Path::components can normalize
+/// repeated separators or dot components. Never decode Unix names as UTF-8.
+pub(super) fn relative_copy_parts(rel: &std::ffi::OsStr) -> Result<Vec<&std::ffi::OsStr>, String> {
+    use std::ffi::OsStr;
+    let invalid = || tr("Недопустимый относительный путь").to_string();
+    #[cfg(unix)]
+    let parts: Vec<_> = {
+        use std::os::unix::ffi::OsStrExt as _;
+        rel.as_bytes().split(|b| *b == b'/').map(OsStr::from_bytes).collect()
+    };
+    #[cfg(windows)]
+    let parts: Vec<_> = rel.to_str().ok_or_else(invalid)?.split('/').map(OsStr::new).collect();
+    for part in &parts {
+        let bytes = part.as_encoded_bytes();
+        if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&0) || bytes.contains(&b'\\') {
+            return Err(invalid());
+        }
+        #[cfg(windows)]
+        if !part.to_str().is_some_and(folderfox_archive::is_safe_component) {
+            return Err(invalid());
+        }
+    }
+    Ok(parts)
+}
+
+#[test]
+fn relative_copy_checks_components_before_joining() {
+    for name in ["", "/a", "a/", "a//b", "a/../b", "a/./b", "a\\b", "a\0b"] {
+        assert!(relative_copy_parts(name.as_ref()).is_err(), "{name:?}");
+    }
+    #[cfg(windows)]
+    for name in ["C:/file", "a/C:evil", "folder/CON", "a/b:stream", "a/.. /b"] {
+        assert!(relative_copy_parts(name.as_ref()).is_err(), "{name:?}");
+    }
+}
+
 /// Copies a single relative path from `src_root` into `dest_root` inside the
 /// worker using descriptor-pinned directory handles (`openat`/`mkdirat`/
 /// `fstatat`/`renameat2` on Unix; non-delete-shared directory handles opened
@@ -1799,7 +1926,7 @@ pub(super) fn run_relative_copy(
     job: &Job,
     src_root: &Path,
     dest_root: &Path,
-    rel_path: &str,
+    rel_path: impl AsRef<std::ffi::OsStr>,
 ) -> Result<(), String> {
     run_relative_copy_impl(job, src_root, dest_root, rel_path, || {}, || {})
 }
@@ -1809,17 +1936,17 @@ fn run_relative_copy_impl(
     job: &Job,
     src_root: &Path,
     dest_root: &Path,
-    rel_path: &str,
+    rel_path: impl AsRef<std::ffi::OsStr>,
     before_open_part: impl FnOnce(),
     before_exchange: impl FnOnce(),
 ) -> Result<(), String> {
-    use std::ffi::CString;
+    use std::ffi::{CString, OsStr, OsString};
     use std::io::ErrorKind;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    fn cstr_from_segment(seg: &str) -> Result<CString, String> {
+    fn cstr_from_segment(seg: &OsStr) -> Result<CString, String> {
         CString::new(seg.as_bytes()).map_err(|_| tr("Недопустимый относительный путь").into())
     }
 
@@ -1868,14 +1995,16 @@ fn run_relative_copy_impl(
         if rc != 0 { Err(std::io::Error::last_os_error()) } else { Ok(st) }
     }
 
-    fn unique_name_in_dir_fd(dir_fd: RawFd, name: &str) -> Result<String, String> {
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-            _ => (name, String::new()),
-        };
+    fn unique_name_in_dir_fd(dir_fd: RawFd, name: &OsStr) -> Result<OsString, String> {
+        let path = Path::new(name);
+        let stem = path.file_stem().unwrap_or(name);
         for n in 1usize.. {
-            let suffix = crate::i18n::copy_suffix(n);
-            let candidate = format!("{stem}{suffix}{ext}");
+            let mut candidate = stem.to_os_string();
+            candidate.push(crate::i18n::copy_suffix(n));
+            if let Some(ext) = path.extension() {
+                candidate.push(".");
+                candidate.push(ext);
+            }
             let c = cstr_from_segment(&candidate)?;
             match fstatat_nofollow(dir_fd, &c) {
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
@@ -1915,13 +2044,7 @@ fn run_relative_copy_impl(
         Ok(())
     }
 
-    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
-        return Err(tr("Недопустимый относительный путь").into());
-    }
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
-        return Err(tr("Недопустимый относительный путь").into());
-    }
+    let parts = relative_copy_parts(rel_path.as_ref())?;
     let src_root_fd = open_dir_nofollow(src_root)
         .map_err(|_| tr("Исходная папка недоступна или является ссылкой").to_string())?;
     let dest_root_fd = open_dir_nofollow(dest_root)
@@ -1960,7 +2083,7 @@ fn run_relative_copy_impl(
     }
     job.total_bytes.store(src_meta.len(), Ordering::Relaxed);
     job.total_files.store(1, Ordering::Relaxed);
-    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string();
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string_lossy().into_owned();
 
     // Walk/create destination parents strictly via `openat`/`mkdirat` anchored at `dest_root_fd`.
     let mut dest_dir_fd = dest_root_fd;
@@ -1993,7 +2116,7 @@ fn run_relative_copy_impl(
         }
     }
 
-    let mut target_name = file_name.to_string();
+    let mut target_name = file_name.to_os_string();
     let mut target_path = dest_dir_path.join(&target_name);
     let mut replace_expected: Option<FileStamp> = None;
     let mut replaced = false;
@@ -2005,7 +2128,7 @@ fn run_relative_copy_impl(
                 return Err(tr("Нельзя копировать поверх символической ссылки").into());
             }
             if ftype == libc::S_IFDIR {
-                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name]));
+                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name.to_string_lossy()]));
             }
             let old_stamp = FileStamp::from_stat(&st);
             let old_ver = Some((old_stamp.len, old_stamp.modified));
@@ -2018,7 +2141,7 @@ fn run_relative_copy_impl(
                 dest_dir_path.join(&rename_candidate),
             ) {
                 Conflict::Skip => {
-                    job.record_skipped(file_name.to_string());
+                    job.record_skipped(file_name.to_string_lossy().into_owned());
                     return Ok(());
                 }
                 Conflict::Rename => {
@@ -2044,7 +2167,7 @@ fn run_relative_copy_impl(
     // AFTER atomic publish so the staged file cannot be swapped.
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let part_name = format!(".folderfox-{}-{seq}.part", std::process::id());
-    let part_c = cstr_from_segment(&part_name)?;
+    let part_c = cstr_from_segment(OsStr::new(&part_name))?;
     let target_c = cstr_from_segment(&target_name)?;
 
     #[cfg(target_os = "linux")]
@@ -2406,7 +2529,7 @@ fn run_relative_copy_impl(
     job: &Job,
     src_root: &Path,
     dest_root: &Path,
-    rel_path: &str,
+    rel_path: impl AsRef<std::ffi::OsStr>,
     before_open_part: impl FnOnce(),
     _before_exchange: impl FnOnce(),
 ) -> Result<(), String> {
@@ -2489,13 +2612,7 @@ fn run_relative_copy_impl(
         }
     }
 
-    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
-        return Err(tr("Недопустимый относительный путь").into());
-    }
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
-        return Err(tr("Недопустимый относительный путь").into());
-    }
+    let parts = relative_copy_parts(rel_path.as_ref())?;
 
     let mut pinned_dirs: Vec<std::fs::File> = Vec::new();
     pinned_dirs.push(
@@ -2531,7 +2648,7 @@ fn run_relative_copy_impl(
     }
     job.total_bytes.store(src_meta.len(), Ordering::Relaxed);
     job.total_files.store(1, Ordering::Relaxed);
-    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string();
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string_lossy().into_owned();
 
     // Walk/create and pin every destination parent directory without delete sharing.
     let mut dest_dir = dest_root.to_path_buf();
@@ -2565,7 +2682,7 @@ fn run_relative_copy_impl(
                 return Err(tr("Нельзя копировать поверх символической ссылки").into());
             }
             if meta.is_dir() {
-                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name]));
+                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name.to_string_lossy()]));
             }
             let old_ver = Some((meta.len(), meta.modified().ok()));
             let rename_candidate = super::imp::unique_name(&target);
@@ -2577,7 +2694,7 @@ fn run_relative_copy_impl(
                 rename_candidate.clone(),
             ) {
                 Conflict::Skip => {
-                    job.record_skipped(file_name.to_string());
+                    job.record_skipped(file_name.to_string_lossy().into_owned());
                     return Ok(());
                 }
                 Conflict::Rename => {
@@ -3430,7 +3547,7 @@ fn step_error(e: std::io::Error, step: &str, path: &Path) -> std::io::Error {
 
 /// Captures file identity and version metadata to detect concurrent changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
@@ -3448,7 +3565,7 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(m: &std::fs::Metadata) -> Self {
+    pub(super) fn of(m: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
         #[cfg(windows)]
@@ -3637,9 +3754,9 @@ fn try_ficlone(input: &std::fs::File, output: &std::fs::File) -> std::io::Result
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-/// Copies in chunks via `std::io::copy` (which uses kernel `copy_file_range` on
-/// Linux with automatic stdlib fallback on EXDEV/ENOSYS/FIFO), checking `proceed`
-/// before each chunk.
+/// Copies in chunks using Linux `copy_file_range` directly (falling back to
+/// buffered `read`/`write_all` on EXDEV/ENOSYS/EINVAL/EOPNOTSUPP/EPERM/FIFO),
+/// checking `proceed` before each chunk.
 #[cfg(target_os = "linux")]
 fn copy_file_chunks(
     input: &std::fs::File,
@@ -3648,17 +3765,164 @@ fn copy_file_chunks(
     proceed: &dyn Fn() -> bool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> std::io::Result<()> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    let mut use_cfr = true;
+    let mut copied_any = false;
+    let mut buf: Vec<u8> = Vec::new();
+    let copy_buffered = |buf: &mut Vec<u8>, max_chunk: u64| -> std::io::Result<u64> {
+        let want = usize::try_from(max_chunk).unwrap_or(256 * 1024).min(256 * 1024);
+        if buf.len() < want {
+            buf.resize(want, 0);
+        }
+        let mut total = 0u64;
+        let mut left = max_chunk;
+        while left > 0 {
+            let n = usize::try_from(left).unwrap_or(want).min(want);
+            match (&*input).read(&mut buf[..n]) {
+                Ok(0) => break,
+                Ok(k) => {
+                    (&*output).write_all(&buf[..k])?;
+                    total += k as u64;
+                    left -= k as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
+    };
     loop {
         if !proceed() {
             return Err(std::io::Error::other(tr("отменено")));
         }
-        let n = std::io::copy(&mut (&*input).take(chunk), &mut &*output)?;
+        let n = if use_cfr {
+            let len = usize::try_from(chunk).unwrap_or(usize::MAX);
+            let r = unsafe {
+                libc::copy_file_range(
+                    input.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    output.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    len,
+                    0,
+                )
+            };
+            if r > 0 {
+                r as u64
+            } else if r == 0 && copied_any {
+                0
+            } else if r == 0 {
+                // Some pseudo-filesystems return 0 on the first copy_file_range call.
+                use_cfr = false;
+                copy_buffered(&mut buf, chunk)?
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(
+                        libc::EXDEV
+                            | libc::ENOSYS
+                            | libc::EINVAL
+                            | libc::EOPNOTSUPP
+                            | libc::EPERM
+                            | libc::EISDIR
+                            | libc::ESPIPE
+                    )
+                ) {
+                    use_cfr = false;
+                    copy_buffered(&mut buf, chunk)?
+                } else if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                } else {
+                    return Err(err);
+                }
+            }
+        } else {
+            copy_buffered(&mut buf, chunk)?
+        };
         if n == 0 {
             return Ok(());
         }
+        copied_any = true;
         on_bytes(n);
     }
+}
+
+/// Verify the file actually displaced, not just the preceding path lookup.
+/// After an exchange the old name of the partial copy can hold user data.
+fn publish_replacement(
+    part: &Path,
+    to: &Path,
+    expected: &FileStamp,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] keep_part: &mut bool,
+) -> std::io::Result<()> {
+    use folderfox_core::fsmove::rename_no_replace;
+    use std::io::{Error, ErrorKind};
+    let matches = |path: &Path| std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && expected.same_published_file(&FileStamp::of(&m)));
+    let changed = || Error::new(ErrorKind::AlreadyExists, tr("целевой файл изменился во время копирования"));
+    let preserved = |path: &Path, e: Error| {
+        Error::other(trf("{}; не удалось восстановить {}: {}", &[&to.display(), &path.display(), &e]))
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let a = std::ffi::CString::new(part.as_os_str().as_bytes())?;
+        let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        let swap = || {
+            // SAFETY: both paths are NUL-terminated and live for the syscall.
+            let rc = unsafe {
+                libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(),
+                    libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE)
+            };
+            if rc == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+        };
+        match swap() {
+            Ok(()) => {
+                *keep_part = true;
+                if matches(part) {
+                    return std::fs::remove_file(part).map_err(|e| step_error(e, tr("Удаление"), part));
+                }
+                swap().map_err(|e| preserved(part, e))?;
+                *keep_part = false;
+                return Err(changed());
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // Filesystems without exchange: never overwrite an arrival during rollback.
+    let parent = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = tempfile::Builder::new().prefix(".folderfox-replace-").tempdir_in(parent)?;
+    let backup = dir.path().join("previous");
+    rename_no_replace(to, &backup)?;
+    let result = if matches(&backup) { rename_no_replace(part, to) } else { Err(changed()) };
+    if result.is_err() && let Err(e) = rename_no_replace(&backup, to) {
+        let _ = dir.keep();
+        return Err(preserved(&backup, e));
+    }
+    result
+}
+
+#[test]
+fn replacement_rechecks_displaced_file_and_restores_a_new_arrival() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("partial");
+    let to = dir.path().join("destination");
+    std::fs::write(&part, b"copy").unwrap();
+    std::fs::write(&to, b"old").unwrap();
+    let stamp = FileStamp::of(&std::fs::metadata(&to).unwrap());
+    std::fs::write(&to, b"late edit").unwrap();
+    let mut keep = false;
+    assert_eq!(publish_replacement(&part, &to, &stamp, &mut keep).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(!keep);
+    assert_eq!(std::fs::read(&to).unwrap(), b"late edit");
+    assert_eq!(std::fs::read(&part).unwrap(), b"copy");
+    let stamp = FileStamp::of(&std::fs::metadata(&to).unwrap());
+    publish_replacement(&part, &to, &stamp, &mut keep).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), b"copy");
+    assert!(!part.exists());
 }
 
 fn copy_file_via_checked(
@@ -3693,6 +3957,7 @@ fn copy_file_via_checked(
     if job.op == FileOp::Copy {
         hasher = None;
     }
+    let mut keep_part = false;
     let mut part_stamp: Option<FileStamp> = None;
     let result = (|| -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
@@ -3779,9 +4044,8 @@ fn copy_file_via_checked(
                             }
                         }
                     }
-                    std::fs::rename(&part, to).map_err(|e| {
-                        step_error(e, tr("замена (прежний файл сохранён)"), to)
-                    })?;
+                    publish_replacement(&part, to, expected, &mut keep_part)
+                        .map_err(|e| step_error(e, tr("замена (прежний файл сохранён)"), to))?;
                     // Invalidate history immediately on replace (before sync_parent_dir can fail).
                     crate::history::invalidate_replaced(std::slice::from_ref(&to.to_path_buf()));
                     Ok(())
@@ -3804,6 +4068,9 @@ fn copy_file_via_checked(
         #[cfg(windows)]
         if let Some(old) = unlocked {
             relock_if_same(to, &old);
+        }
+        if keep_part {
+            return Err(e);
         }
         // The copy took the source's attributes: Windows refuses to delete a
         // read-only file.
@@ -3874,8 +4141,160 @@ fn relock_if_same(path: &Path, old: &std::fs::Metadata) {
 
 
 #[cfg(test)]
+mod mixed_transfer_tests {
+    use super::*;
+
+    impl Job {
+        pub(crate) fn for_cloud_test(op: FileOp, dest: PathBuf) -> Self {
+            let job = new_job(op, &[], dest);
+            *job.policy.lock().unwrap() = Some(Conflict::Skip);
+            job
+        }
+    }
+
+    #[test]
+    fn mixed_batch_uses_native_conflicts_even_if_plugin_planning_fails() {
+        // The plugin root is rejected locally, without starting any plugin.
+        for op in [FileOp::Copy, FileOp::Move] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("photo.jpg");
+            let dest = dir.path().join("out");
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::write(&src, b"local").unwrap();
+            let existing = dest.join("photo.jpg");
+            std::fs::write(&existing, b"old").unwrap();
+            let sources = [crate::cloud_vfs::root_of("plugin:offline"), src.clone()];
+            let job = with_window(90301, || new_job(op, &sources, dest.clone()));
+            *job.policy.lock().unwrap() = Some(Conflict::Rename);
+            assert!(run_job(&job, &sources, &dest).is_err());
+            let published = job.result_path.lock().unwrap().clone().unwrap();
+            assert_eq!(published.parent(), Some(dest.as_path()));
+            assert_ne!(published, existing);
+            assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+            assert_eq!(std::fs::read(&published).unwrap(), b"local");
+            assert_eq!(src.exists(), op == FileOp::Copy);
+            assert_eq!(job.done_files.load(Ordering::Relaxed), 1);
+            crate::history::invalidate_replaced(&[published]);
+        }
+    }
+
+    #[test]
+    fn mixed_batch_stops_before_cloud_on_native_failure() {
+        for account in ["offline", "plugin:offline"] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("missing.txt");
+            let dest = dir.path().join("out");
+            let sources = [crate::cloud_vfs::make(account, "remote.txt"), src.clone()];
+            let job = new_job(FileOp::Copy, &sources, dest.clone());
+            let err = run_job(&job, &sources, &dest).unwrap_err();
+            assert!(err.contains("missing.txt"), "{err}");
+            assert_eq!(job.done_files.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod archive_job_tests {
     use super::*;
+
+    fn copy_with_answers(job: &Job, sources: &[PathBuf], answers: &[&str]) -> (Result<(), String>, Vec<(String, bool)>) {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_archive_job(job, sources, &job.dest));
+            let started = Instant::now();
+            let mut questions = Vec::new();
+            while !worker.is_finished() {
+                if started.elapsed() > Duration::from_secs(10) {
+                    job.request_cancel();
+                    panic!("archive copy did not settle");
+                }
+                if let Some(question) = job.password_prompt() {
+                    let answer = answers.get(questions.len());
+                    questions.push(question);
+                    match answer {
+                        Some(pw) => job.answer_password(pw.to_string()),
+                        None => job.request_cancel(),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (worker.join().unwrap(), questions)
+        })
+    }
+
+    #[test]
+    fn encrypted_members_retry_only_the_current_member_and_reuse_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.txt"), b"keep").unwrap();
+        let files = [dir.path().join("a.txt"), dir.path().join("b.txt")];
+        for file in &files {
+            std::fs::write(file, b"data").unwrap();
+        }
+        let zip = dir.path().join("locked.zip");
+        let how = crate::fs::archive::Packing { password: Some("example".into()), ..Default::default() };
+        crate::fs::archive::create_with(&zip, &files, &how, &folderfox_archive::NoObserver).unwrap();
+        let src = [zip.join("a.txt"), zip.join("b.txt")];
+        let job = new_job(FileOp::Copy, &src, out.clone());
+        *job.policy.lock().unwrap() = Some(Conflict::Skip);
+        let (result, questions) = copy_with_answers(&job, &src, &["wrong", "example"]);
+        result.unwrap();
+        assert_eq!(questions, [("locked.zip".into(), false), ("locked.zip".into(), true)]);
+        assert_eq!(totals(&job), (8, 8, 2, 2));
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(out.join("a.txt (1)")).unwrap(), b"data");
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"data");
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 3);
+        assert!(job.password_prompt().is_none());
+    }
+
+    #[test]
+    fn cancelling_archive_password_preserves_the_original_and_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let zip = dir.path().join("cancel.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&zip, "note", b"data", "example").unwrap();
+        let original = std::fs::read(&zip).unwrap();
+        let src = [zip.join("note")];
+        let job = new_job(FileOp::Copy, &src, out.clone());
+        let (result, questions) = copy_with_answers(&job, &src, &[]);
+        assert_eq!(questions, [("cancel.zip".into(), false)]);
+        assert_eq!(result.unwrap_err(), folderfox_archive::CANCELLED);
+        assert!(job.password_prompt().is_none());
+        assert_eq!(std::fs::read(zip).unwrap(), original);
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn archive_suffixes_match_fresh_search() {
+        let mut taken: HashSet<String> = ["v1 (2).0", "v1 (4).0", "v1.0 (3)", "a (2).tar.gz"]
+            .into_iter().map(String::from).collect();
+        let mut suffixes = HashMap::new();
+        for round in 0..64 {
+            for (name, dir, stem, ext) in [
+                ("v1.0", false, "v1", ".0"),
+                ("v1.0", true, "v1.0", ""),
+                ("V1.0", false, "V1", ".0"),
+                (".env", false, ".env", ""),
+                ("a.tar.gz", false, "a.tar", ".gz"),
+                ("a.", false, "a", "."),
+                ("文", true, "文", ""),
+                ("文", false, "文", ""),
+            ] {
+                let expected = (2usize..)
+                    .map(|n| format!("{stem} ({n}){ext}"))
+                    .find(|candidate| !taken.contains(candidate))
+                    .unwrap();
+                let preview = unique_archive_name(name, dir, &taken, &mut suffixes);
+                assert_eq!(preview, expected);
+                // Uncommitted previews simulate Skip and Replace.
+                if round % 3 == 2 {
+                    assert!(taken.insert(preview));
+                }
+            }
+        }
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("folderfox-arcjob-{tag}-{}", std::process::id()));

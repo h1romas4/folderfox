@@ -225,14 +225,11 @@ pub fn install(dep: &'static Dep, mirror: &str) -> Result<(), String> {
 
 fn install_into(root: &Path, dep: &Dep, url: &str, job: &Arc<Job>) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
-    let (fresh, old) = (root.join(format!(".new-{}", dep.id)), root.join(format!(".old-{}", dep.id)));
-    for dir in [&fresh, &old] {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir).map_err(io)?;
-        }
-    }
-    std::fs::create_dir_all(&fresh).map_err(io)?;
-    let made = (|| {
+    // Keep staging and rollback private to this operation, including concurrent installs.
+    let staging = tempfile::Builder::new().prefix(".install-").tempdir_in(root).map_err(io)?;
+    let fresh = staging.path().join("new");
+    std::fs::create_dir(&fresh).map_err(io)?;
+    (|| {
         let archive = fresh.join("archive");
         let sum = download(url, &archive, dep.size, &Watch { cancel: &job.cancel, paused: &job.paused, done: &job.done_bytes })?;
         if sum != dep.sha256 {
@@ -246,24 +243,30 @@ fn install_into(root: &Path, dep: &Dep, url: &str, job: &Arc<Job>) -> Result<(),
         std::fs::remove_file(&archive).map_err(io)?;
         let stamp = Stamp { version: dep.version.into(), files };
         std::fs::write(fresh.join(STAMP), serde_json::to_vec(&stamp).map_err(|e| e.to_string())?).map_err(io)?;
-        let home = root.join(dep.id);
-        if home.exists() {
-            std::fs::rename(&home, &old).map_err(|e| trf("Программа занята, закройте FolderFox и повторите: {}", &[&e]))?;
+        replace_install(staging, &fresh, &root.join(dep.id))
+    })()
+}
+
+fn replace_install(staging: tempfile::TempDir, fresh: &Path, home: &Path) -> Result<(), String> {
+    let old = staging.path().join("previous");
+    let had_previous = home.try_exists().map_err(|e| e.to_string())?;
+    if had_previous {
+        std::fs::rename(home, &old).map_err(|e| trf("Программа занята, закройте FolderFox и повторите: {}", &[&e]))?;
+    }
+    if let Err(e) = folderfox_core::fsmove::rename_no_replace(fresh, home) {
+        if had_previous && let Err(rollback) = folderfox_core::fsmove::rename_no_replace(&old, home) {
+            let _ = staging.keep();
+            return Err(trf("{}; не удалось восстановить {}: {}", &[&e, &old.display(), &rollback]));
         }
-        std::fs::rename(&fresh, &home).map_err(|e| {
-            let _ = std::fs::rename(&old, &home);
-            e.to_string()
-        })
-    })();
-    let _ = std::fs::remove_dir_all(&fresh);
-    let _ = std::fs::remove_dir_all(&old);
-    made
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub fn remove(dep: &Dep) -> Result<(), String> {
     let dir = root().ok_or("no folder for programs")?.join(dep.id);
     // Renamed first: a program in use stays whole then.
-    let gone = dir.with_file_name(format!(".old-{}", dep.id));
+    let gone = dir.with_file_name(format!(".remove-{}", dep.id));
     let _ = std::fs::remove_dir_all(&gone);
     std::fs::rename(&dir, &gone).map_err(|e| trf("Программа занята, закройте FolderFox и повторите: {}", &[&e]))?;
     let _ = std::fs::remove_dir_all(&gone);
@@ -277,6 +280,8 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_call(None)
         .https_only(!cfg!(test))
         .build()
         .new_agent()
@@ -488,6 +493,17 @@ fn package_command(command: &str, manager: usize, tools: &[&str]) -> Option<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_install_restores_previous_program() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("tool");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("app"), b"previous").unwrap();
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        assert!(super::replace_install(staging, &root.path().join("missing"), &home).is_err());
+        assert_eq!(std::fs::read(home.join("app")).unwrap(), b"previous");
+    }
+
     use super::*;
     use core::prelude::v1::test;
     use std::io::{BufRead as _, BufReader};

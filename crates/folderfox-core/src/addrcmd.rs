@@ -32,7 +32,6 @@ pub fn looks_like_place(text: &str) -> bool {
     let low = t.to_ascii_lowercase();
     if low.starts_with("shell:")
         || low.starts_with("folderfox:")
-        || low.contains("://")
     {
         return true;
     }
@@ -97,6 +96,8 @@ mod tests {
 
     #[test]
     fn distinguishes_places_and_commands() {
+        assert!(!looks_like_place("curl https://example.org"));
+        assert!(looks_like_place("https://example.org"));
         let cwd = Path::new("/tmp/project");
         assert!(parse_if_command("C:\\Users", cwd, |_| false).is_none());
         assert!(parse_if_command("\\\\nas\\share", cwd, |_| false).is_none());

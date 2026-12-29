@@ -3,7 +3,7 @@
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::{ArchiveError, ArchiveItem, Observer};
 
@@ -175,23 +175,30 @@ pub fn unpack(
     if any_encrypted && password.is_none() {
         return Err(ArchiveError::PasswordRequired);
     }
-    let pw_bytes = password.map(|s| s.as_bytes().to_vec());
+    let pw_bytes = password.map(|s| zeroize::Zeroizing::new(s.as_bytes().to_vec()));
     if let (Some(pw), Some(ix)) = (pw_bytes.as_deref(), first_encrypted) {
         // Opening an encrypted entry verifies the password.
-        zip.by_index_decrypt(ix, pw).map(drop).map_err(map_zip_err)?;
+        zip.by_index_decrypt(ix, pw.as_slice()).map(drop).map_err(map_zip_err)?;
     }
     if obs.cancelled() {
         return Err(ArchiveError::Cancelled);
     }
     crate::check_free_space(root, required.min(limit))?;
+    // Validate and create each directory once: archives repeat explicit dir
+    // entries and files sharing a parent would otherwise re-check the same path.
+    let mut made: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     for dir in &dirs {
-        crate::create_dir_all_no_symlink(root, dir)?;
+        if made.insert(dir.as_path()) {
+            crate::create_dir_all_no_symlink(root, dir)?;
+        }
     }
 
     if tasks.len() >= 8 {
         for (_, out) in &tasks {
             if let Some(dir) = out.parent() {
-                crate::create_dir_all_no_symlink(root, dir)?;
+                if made.insert(dir) {
+                    crate::create_dir_all_no_symlink(root, dir)?;
+                }
             }
         }
         let workers = std::thread::available_parallelism()
@@ -285,28 +292,21 @@ pub fn unpack(
     Ok(())
 }
 
-/// Calendar time (UTC) for zip headers; `None` before 1980.
+/// DOS timestamps are local wall time, with two-second precision.
 fn zip_time(t: SystemTime) -> Option<zip::DateTime> {
-    let secs = t.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    use chrono::{Datelike, Timelike};
+    let secs = i64::try_from(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
+    let t = chrono::DateTime::from_timestamp(secs, 0)?.with_timezone(&chrono::Local);
     zip::DateTime::from_date_and_time(
-        u16::try_from(year).ok()?,
-        month as u8,
-        day as u8,
-        (rem / 3600) as u8,
-        (rem % 3600 / 60) as u8,
-        (rem % 60) as u8,
-    )
-    .ok()
+        t.year().try_into().ok()?, t.month() as u8, t.day() as u8,
+        t.hour() as u8, t.minute() as u8, t.second() as u8,
+    ).ok()
+}
+
+#[test]
+fn zip_time_round_trip_local() {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    assert_eq!(zip_entry_time(zip_time(t).unwrap()), Some(t));
 }
 
 /// True when the existing ZIP archive contains at least one encrypted entry.
@@ -491,7 +491,11 @@ pub struct ZipReader(zip::ZipArchive<std::fs::File>);
 
 impl ZipReader {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        Self::from_file(std::fs::File::open(path).map_err(|e| e.to_string())?)
+    }
+
+    /// Keep using the exact handle already checked by the preview loader.
+    pub fn from_file(file: std::fs::File) -> Result<Self, String> {
         let zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         Ok(Self(zip))
     }
@@ -594,6 +598,52 @@ mod tests {
         unpack_all(&arc, &out).unwrap();
         assert_eq!(std::fs::read_to_string(out.join("f3.txt")).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(out.join("f3 (2).txt")).unwrap(), "zip3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shared_parents_and_duplicate_dir_entries_extract_cleanly() {
+        let d = tmp("dup-dirs");
+        let arc = d.join("t.zip");
+        // The zip writer rejects identical entry names, so the duplicate directory
+        // entries reach the same target through an interior `.` component.
+        let mut owned: Vec<(String, Vec<u8>)> = vec![
+            ("tree/dup/".to_string(), Vec::new()),
+            ("tree/./dup/".to_string(), Vec::new()),
+            ("tree/a/".to_string(), Vec::new()),
+            ("tree/./a/".to_string(), Vec::new()),
+        ];
+        for i in 0..10u8 {
+            let sub = if i % 2 == 0 { "a" } else { "b" };
+            owned.push((format!("tree/{sub}/f{i}.txt"), format!("body-{i}").into_bytes()));
+        }
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        write_memory_entries(&arc, &refs).unwrap();
+        let items = list(&arc).unwrap();
+        let dup_dirs = items.iter().filter(|i| i.is_dir && i.path.ends_with("dup/")).count();
+        assert_eq!(dup_dirs, 2, "fixture must contain duplicate directory entries");
+
+        let out = d.join("out");
+        unpack_all(&arc, &out).unwrap();
+        for i in 0..10u8 {
+            let sub = if i % 2 == 0 { "a" } else { "b" };
+            let body = std::fs::read(out.join(format!("tree/{sub}/f{i}.txt"))).unwrap();
+            assert_eq!(body, format!("body-{i}").into_bytes());
+        }
+        let top: Vec<String> =
+            std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(top, ["tree"]);
+        let mut subdirs: Vec<String> =
+            std::fs::read_dir(out.join("tree")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        subdirs.sort();
+        assert_eq!(subdirs, ["a", "b", "dup"]);
+        assert_eq!(std::fs::read_dir(out.join("tree/dup")).unwrap().count(), 0);
+        let mut a_files: Vec<String> = std::fs::read_dir(out.join("tree/a"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        a_files.sort();
+        assert_eq!(a_files, ["f0.txt", "f2.txt", "f4.txt", "f6.txt", "f8.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -914,8 +964,8 @@ mod tests {
     fn zip_entry_time_maps_valid_and_rejects_invalid_dates() {
         let dt = zip::DateTime::from_date_and_time(2024, 6, 15, 12, 30, 0).unwrap();
         assert!(zip_entry_time(dt).is_some());
-        let bad = zip::DateTime::from_date_and_time(2024, 2, 30, 12, 0, 0).unwrap_or_default();
-        let _ = zip_entry_time(bad);
+        let bad = zip::DateTime::from_date_and_time(2024, 2, 30, 12, 0, 0);
+        assert!(bad.ok().and_then(zip_entry_time).is_none());
     }
 
     #[test]

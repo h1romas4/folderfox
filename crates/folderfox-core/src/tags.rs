@@ -213,6 +213,10 @@ impl TagQuery {
         if !uses_tag {
             return None;
         }
+        // Both parsing and evaluation recurse. Bound unary chains and deep expressions.
+        if tokens.len() > 128 {
+            return Some(TagQuery { root: QueryNode::Never });
+        }
         let mut parser = QueryParser { tokens, pos: 0 };
         let root = parser.parse_or().ok().filter(|_| parser.pos == parser.tokens.len()).unwrap_or(QueryNode::Never);
         Some(TagQuery { root })

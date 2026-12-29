@@ -114,6 +114,9 @@ fn build_plan_with(root: &Path, paths: &[PathBuf], free_before: Option<u64>, emp
     };
     for path in paths.iter().take(MAX_PLAN_ITEMS) {
         let Some(meta) = inspect(root, path) else { continue };
+        if empty_dirs_only && !meta.is_dir() {
+            continue;
+        }
         let modified = meta.modified().ok();
         if plan.modified.insert(path.clone(), modified).is_some() {
             continue;
@@ -145,6 +148,23 @@ fn unchanged(plan: &CleanupPlan, item: &CleanupItem) -> bool {
         && plan.modified.get(&item.path) == Some(&modified)
 }
 
+// The scanner offers the topmost directory of each empty subtree. Recheck
+// every component before descending and use rmdir only, even after validation.
+fn remove_empty_tree(root: &Path, path: &Path, depth: usize) -> io::Result<()> {
+    if depth > MAX_SCAN_DEPTH
+        || !inspect(root, path).is_some_and(|meta| meta.is_dir())
+        || crate::ops::is_protected_delete_target(path)
+        || is_protected_system_dir(path)
+        || path.file_name().and_then(|n| n.to_str()).is_some_and(is_vcs_metadata)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    for entry in fs::read_dir(path)? {
+        remove_empty_tree(root, &entry?.path(), depth + 1)?;
+    }
+    fs::remove_dir(path)
+}
+
 pub fn execute_plan(
     plan: &CleanupPlan,
     permanent: bool,
@@ -168,7 +188,10 @@ fn execute(
     let mut removed_dir = false;
     for item in &plan.items {
         let path = &item.path;
-        if crate::ops::is_protected_delete_target(path) || !unchanged(plan, item) {
+        if crate::ops::is_protected_delete_target(path)
+            || !unchanged(plan, item)
+            || (plan.empty_dirs_only && !collect_empty(path, false, 0, &AtomicBool::new(false), &mut Vec::new()))
+        {
             out.skipped += 1;
             out.errors.push(format!(
                 "{}: {}",
@@ -186,7 +209,7 @@ fn execute(
         // scan, the directory is left in place and reported as skipped.
         let result = if item.is_dir {
             if plan.empty_dirs_only {
-                fs::remove_dir(path)
+                remove_empty_tree(&plan.root, path, 0)
             } else {
                 fs::remove_dir_all(path)
             }
@@ -220,7 +243,7 @@ fn execute(
         }
     }
     out.free_after = crate::fs::space_of(&plan.root).map(|s| s.0);
-    if removed_dir {
+    if removed_dir && out.freed_bytes == 0 {
         if let Some((before, after)) = out.free_before.zip(out.free_after) {
             out.freed_bytes = after.saturating_sub(before);
         }
@@ -435,7 +458,8 @@ fn collect_empty(
     let Ok(entries) = fs::read_dir(dir) else { return false };
     let mut all_empty = true;
     let mut empty_children = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
@@ -543,7 +567,7 @@ fn is_cache_dir(path: &Path, lower: &str) -> bool {
     if lower == "__pycache__"
         || matches!(
             lower,
-            "code cache" | "gpucache" | "shadercache" | "dawncache" | "dxcache" | "inetcache" | "grshader cache"
+            "code cache" | "gpucache" | "shadercache" | "dawncache" | "dxcache" | "inetcache" | "grshadercache" | "grshader cache"
         )
     {
         return true;
@@ -960,6 +984,29 @@ mod tests {
         assert_eq!(dir.remove(&plan).deleted, 1);
         assert!(!folder.exists());
         assert!(target.exists());
+    }
+
+    #[test]
+    fn nested_empty_cleanup_rechecks_the_whole_tree() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+        let folder = root.join("chain");
+        fs::create_dir_all(folder.join("inner/sub")).unwrap();
+        let plan = build_empty_plan(root, std::slice::from_ref(&folder), None);
+        let file = folder.join("inner/sub/new");
+        fs::write(&file, b"keep").unwrap();
+        let result = execute(&plan, false, |_| panic!("unexpected trash"), None);
+        assert_eq!((result.deleted, result.skipped), (0, 1));
+        assert_eq!(dir.remove(&plan).skipped, 1);
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        fs::remove_file(file).unwrap();
+        let plan = build_empty_plan(root, std::slice::from_ref(&folder), None);
+        assert_eq!(dir.remove(&plan).deleted, 1);
+        assert!(!folder.exists());
+        fs::write(&folder, b"keep").unwrap();
+        let plan = build_empty_plan(root, std::slice::from_ref(&folder), None);
+        assert_eq!(dir.remove(&plan).skipped, 1);
+        assert!(folder.is_file());
     }
 
     #[test]

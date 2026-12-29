@@ -561,7 +561,7 @@ impl DiskView {
                 }
                 let late = std::mem::take(&mut v.late);
                 if !late.is_empty() {
-                    v.changed(late.into_iter().collect(), cx);
+                    v.changed(late, cx);
                 }
                 cx.notify();
             });
@@ -592,15 +592,19 @@ impl DiskView {
         self.tree = Some(tree);
         match self.hint {
             Some(h) if h != Hint::Duplicates => self.pick_hint(h, cx),
+            _ if self.query.is_empty() => self.clear_found(),
             _ => self.apply_filter(cx),
         }
         cx.notify();
     }
 
     /// Folders changed by an operation of FolderFox.
-    pub fn changed(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn changed<P: AsRef<std::path::Path> + Into<PathBuf>>(&mut self, dirs: impl IntoIterator<Item = P>, cx: &mut Context<Self>) {
         let Some(tree) = self.tree.clone() else { return };
-        let mine: HashSet<PathBuf> = dirs.into_iter().filter(|d| d.starts_with(&tree.root)).collect();
+        let mine: HashSet<PathBuf> = dirs.into_iter()
+            .filter(|d| crate::util::path_starts_with(d.as_ref(), &tree.root))
+            .map(Into::into)
+            .collect();
         if mine.is_empty() {
             return;
         }
@@ -785,6 +789,8 @@ impl DiskView {
     // ------------------------------------------------------------ what is found
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.cursor = None;
         self.filter_gen = self.filter_gen.wrapping_add(1);
         let rev = self.filter_gen;
         let Some(tree) = self.tree.clone() else { return };
@@ -814,6 +820,8 @@ impl DiskView {
     }
 
     fn set_found(&mut self, ids: Vec<usize>) {
+        // A selection from the previous filter must not survive invisibly.
+        self.selected.clear();
         let ids = Arc::new(ids);
         self.lit = Lit::Nodes(ids.clone());
         self.found = Some(ids);
@@ -822,6 +830,8 @@ impl DiskView {
     }
 
     fn pick_hint(&mut self, hint: Hint, cx: &mut Context<Self>) {
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        self._filter_task = None;
         let ids = match (hint, &self.duplicates) {
             (Hint::Duplicates, None) => {
                 self.find_duplicates(cx);
@@ -1043,7 +1053,7 @@ impl DiskView {
             f.update(cx, |f, cx| f.set_value("", window, cx));
         }
         self.query = Filter::default();
-        self.clear_found();
+        self.apply_filter(cx);
         cx.notify();
     }
 

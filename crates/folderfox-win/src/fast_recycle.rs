@@ -135,12 +135,14 @@ fn current_user_sid() -> Option<&'static str> {
             let _ = CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; len as usize];
+        // Align buffer to 8 bytes for TOKEN_USER (which holds a pointer + u32).
+        let words = (len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
         let ok = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr() as *mut _),
-            len,
+            (words * std::mem::size_of::<u64>()) as u32,
             &mut len,
         )
         .is_ok();

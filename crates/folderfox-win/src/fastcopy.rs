@@ -416,7 +416,7 @@ fn run_one(
         return Err(e.message());
     }
 
-    if let Err(e) = verify_copy(&job.src, &target, verify) {
+    if let Err(e) = verify_copy(&job.src, &target, verify, ctrl) {
         let _ = std::fs::remove_file(&target);
         return Err(e);
     }
@@ -450,7 +450,7 @@ fn run_one(
     Ok(())
 }
 
-fn verify_copy(src: &Path, dst: &Path, mode: VerifyMode) -> Result<(), String> {
+fn verify_copy(src: &Path, dst: &Path, mode: VerifyMode, ctrl: &CopyControl) -> Result<(), String> {
     match mode {
         VerifyMode::Off => Ok(()),
         VerifyMode::Quick => {
@@ -467,13 +467,36 @@ fn verify_copy(src: &Path, dst: &Path, mode: VerifyMode) -> Result<(), String> {
             let mut ba = vec![0u8; 256 * 1024];
             let mut bb = vec![0u8; 256 * 1024];
             loop {
-                let na = a.read(&mut ba).map_err(|e| e.to_string())?;
-                let nb = b.read(&mut bb).map_err(|e| e.to_string())?;
-                if na != nb || ba[..na] != bb[..nb] {
-                    return Err("Проверка копии: содержимое не совпадает".into());
+                if ctrl.cancelled.load(Ordering::Relaxed) {
+                    return Err("отменено".into());
                 }
+                while ctrl.paused.load(Ordering::Relaxed) {
+                    if ctrl.cancelled.load(Ordering::Relaxed) {
+                        return Err("отменено".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let na = a.read(&mut ba).map_err(|e| e.to_string())?;
                 if na == 0 {
+                    // Confirm destination has no trailing bytes.
+                    let nb = b.read(&mut bb[..1]).map_err(|e| e.to_string())?;
+                    if nb != 0 {
+                        return Err("Проверка копии: содержимое не совпадает".into());
+                    }
                     return Ok(());
+                }
+                // Read the exact matching byte count from `b` so short reads on
+                // network/SMB shares never cause a false mismatch.
+                let mut got = 0usize;
+                while got < na {
+                    let nb = b.read(&mut bb[got..na]).map_err(|e| e.to_string())?;
+                    if nb == 0 {
+                        return Err("Проверка копии: содержимое не совпадает".into());
+                    }
+                    got += nb;
+                }
+                if ba[..na] != bb[..na] {
+                    return Err("Проверка копии: содержимое не совпадает".into());
                 }
             }
         }

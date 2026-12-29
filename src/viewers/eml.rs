@@ -886,7 +886,9 @@ mod tests {
     fn malformed_and_hostile_input_never_panics() {
         let garbage = [0xff, 0xfe, 0x00, b'<', b'&', b';', b'=', b'?', b'\r', b'\n'];
         let email = parse(&garbage);
-        assert!(email.body.is_empty() || !email.body.is_empty());
+        assert!(email.body.is_empty());
+        assert!(email.subject.is_empty());
+        assert!(email.attachments.is_empty());
 
         let bad_header = b"Subject: \xff\xfe\r\nHeader without colon\r\n\r\nbody";
         let email = parse(bad_header);

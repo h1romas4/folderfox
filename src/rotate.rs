@@ -15,7 +15,7 @@ fn rotate_with(
     to_trash: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let fmt = image::ImageFormat::from_path(path).map_err(|e| crate::i18n::trf("Неизвестный формат: {}", &[&e]))?;
-    if is_multi_frame(path, fmt) {
+    if is_multi_frame(path, fmt).map_err(|e| e.to_string())? {
         return Err(crate::i18n::tr("Поворот анимированных и многокадровых изображений не поддерживается").into());
     }
     // Size/memory limits and the shared decode budget are applied here.
@@ -73,15 +73,46 @@ fn rotate_with(
     }
 }
 
-/// True for animated GIF/WebP and multi-page TIFF: rotating those by
-/// re-encoding the first frame would destroy the animation or extra pages.
-fn is_multi_frame(path: &Path, fmt: image::ImageFormat) -> bool {
-    match fmt {
-        image::ImageFormat::Gif => std::fs::read(path).is_ok_and(|bytes| gif_is_multi_frame(&bytes)),
-        image::ImageFormat::WebP => std::fs::read(path).is_ok_and(|bytes| webp_is_animated(&bytes)),
-        image::ImageFormat::Tiff => std::fs::read(path).is_ok_and(|bytes| tiff_is_multi_page(&bytes)),
+/// Refuse to re-encode just the first frame of an animation or a collection.
+fn is_multi_frame(path: &Path, fmt: image::ImageFormat) -> std::io::Result<bool> {
+    use std::io::{BufReader, Read as _};
+    Ok(match fmt {
+        image::ImageFormat::Png => {
+            let input = BufReader::new(std::fs::File::open(path)?);
+            image::codecs::png::PngDecoder::new(input)
+                .map_err(std::io::Error::other)?.is_apng().map_err(std::io::Error::other)?
+        }
+        image::ImageFormat::Ico => {
+            let mut header = [0; 6];
+            std::fs::File::open(path)?.read_exact(&mut header)?;
+            u16::from_le_bytes([header[4], header[5]]) != 1
+        }
+        image::ImageFormat::Gif => {
+            let mut data = Vec::new();
+            std::fs::File::open(path)?.take(64 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+            if data.len() > 64 * 1024 * 1024 {
+                return Err(std::io::Error::other("image too large to inspect"));
+            }
+            gif_is_multi_frame(&data)
+        }
+        image::ImageFormat::WebP => {
+            let mut data = Vec::new();
+            std::fs::File::open(path)?.take(64 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+            if data.len() > 64 * 1024 * 1024 {
+                return Err(std::io::Error::other("image too large to inspect"));
+            }
+            webp_is_animated(&data)
+        }
+        image::ImageFormat::Tiff => {
+            let mut data = Vec::new();
+            std::fs::File::open(path)?.take(64 * 1024 * 1024 + 1).read_to_end(&mut data)?;
+            if data.len() > 64 * 1024 * 1024 {
+                return Err(std::io::Error::other("image too large to inspect"));
+            }
+            tiff_is_multi_page(&data)
+        }
         _ => false,
-    }
+    })
 }
 
 fn gif_is_multi_frame(data: &[u8]) -> bool {
@@ -325,6 +356,15 @@ mod tests {
         assert_eq!(buf.len(), 238);
         buf.push(2);
         buf
+    }
+
+    #[test]
+    fn refuses_multi_image_ico_before_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiple.ico");
+        std::fs::write(&path, [0, 0, 1, 0, 2, 0]).unwrap();
+        assert!(is_multi_frame(&path, image::ImageFormat::Ico).unwrap());
+        assert!(rotate_with(&path, true, |_| panic!("unexpected delete")).is_err());
     }
 
     #[test]

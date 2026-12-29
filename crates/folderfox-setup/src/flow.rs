@@ -100,6 +100,19 @@ fn remove_dialog_hook() {
 #[cfg(not(windows))]
 fn remove_dialog_hook() {}
 
+// Changing scope would leave a second installation and stale shortcuts. Never
+// implicitly uninstall a machine-wide copy or delete files named by HKCU as admin.
+fn check_install_scope(
+    all_users: bool,
+    detect: impl FnOnce(bool) -> Option<crate::options::Existing>,
+) -> Result<(), String> {
+    // A per-user entry can mask a machine-wide install in detect_existing().
+    if detect(!all_users).is_some() {
+        return Err("uninstall FolderFox before switching between per-user and all-users installation".into());
+    }
+    Ok(())
+}
+
 /// The folder of an install is safe to touch, and in all-users mode lies under Program Files.
 fn check_install(opts: &Options) -> Result<(), String> {
     safety::is_safe_install_dir(&opts.dir)?;
@@ -115,6 +128,7 @@ pub fn install(opts: &Options, lang: Lang, elevated_child: bool, sink: Sink) -> 
     if is_demo() {
         return demo(sink, &DEMO_FILES);
     }
+    check_install_scope(opts.all_users, win::detect_existing_in)?;
     check_install(opts)?;
     let s = lang.s();
     if opts.all_users && !win::is_elevated() {
@@ -264,7 +278,22 @@ pub fn uninstall_target(cli: &crate::options::Cli) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_folderfox_dialog_dll;
+    use super::{check_install_scope, is_folderfox_dialog_dll};
+    use crate::i18n::Lang;
+    use crate::options::Existing;
+
+    #[test]
+    fn fresh_installs_and_updates_are_allowed_but_scope_changes_require_uninstall() {
+        for all_users in [true, false] {
+            let installed = |scope| (scope == all_users).then_some(Existing { all_users, ..Default::default() });
+            assert!(check_install_scope(all_users, |_| None).is_ok());
+            assert!(check_install_scope(all_users, installed).is_ok());
+            let error = check_install_scope(!all_users, installed).unwrap_err();
+            assert!(Lang::Ru.explain(&error).contains("удалите FolderFox"));
+            let both = |scope| Some(Existing { all_users: scope, ..Default::default() });
+            assert!(check_install_scope(all_users, both).is_err());
+        }
+    }
 
     #[test]
     fn identifies_only_folderfox_dialog_dll() {

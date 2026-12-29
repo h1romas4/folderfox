@@ -855,28 +855,33 @@ fn complete_path(text: &str) -> Vec<PathBuf> {
         }
     };
     let Ok(entries) = fs::list_dir(&dir) else { return Vec::new() };
-    let mut starts: Vec<&fs::Entry> = Vec::new();
-    let mut contains: Vec<&fs::Entry> = Vec::new();
-    for e in entries.iter().filter(|e| e.is_dir) {
-        if e.name_lower.starts_with(&prefix) {
-            starts.push(e);
-        } else if !prefix.is_empty() && e.name_lower.contains(&prefix) {
-            contains.push(e);
-        }
-    }
-    // Hidden folders only when asked for with a leading dot.
+    directory_suggestions(&dir, &entries, &prefix)
+}
+
+fn directory_suggestions(dir: &std::path::Path, entries: &[fs::Entry], prefix: &str) -> Vec<PathBuf> {
     let hidden_ok = prefix.starts_with('.');
-    let key = |e: &&fs::Entry| e.name_lower.clone();
-    starts.sort_by_key(key);
-    contains.sort_by_key(key);
-    starts
-        .into_iter()
-        .chain(contains)
-        .filter(|e| hidden_ok || !e.hidden)
-        .filter(|e| !(prefix.is_empty() && ends_with_sep) || !e.hidden)
-        .take(SUGGEST_MAX)
-        .map(|e| dir.join(&e.name))
-        .collect()
+    let mut best: Vec<((bool, &str), &fs::Entry)> = Vec::with_capacity(SUGGEST_MAX);
+    for entry in entries {
+        if !entry.is_dir || (entry.hidden && !hidden_ok) {
+            continue;
+        }
+        let name = entry.name_lower.as_str();
+        let secondary = !name.starts_with(prefix);
+        // Insert after equal keys to preserve directory order for case variants.
+        let key = (secondary, name);
+        if best.len() == SUGGEST_MAX && key >= best[SUGGEST_MAX - 1].0 {
+            continue;
+        }
+        if secondary && !name.contains(prefix) {
+            continue;
+        }
+        let pos = best.partition_point(|candidate| candidate.0 <= key);
+        if best.len() == SUGGEST_MAX {
+            best.pop();
+        }
+        best.insert(pos, (key, entry));
+    }
+    best.into_iter().map(|(_, entry)| dir.join(&entry.name)).collect()
 }
 
 #[cfg(test)]

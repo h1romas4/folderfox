@@ -44,8 +44,6 @@ pub type WorkerBgra = (u32, u32, Vec<u8>, Vec<(String, String)>);
 const LIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Deadline for render / tessellate / open calls.
 const HEAVY_TIMEOUT: Duration = Duration::from_secs(20);
-/// 100 megapixels of 16-bit samples in three planes.
-const MAX_AV1_BYTES: u64 = 600_000_020;
 /// Deadline for spawn + `Hello`/`HelloAck`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -1584,10 +1582,36 @@ pub fn svg_clear_cache() {
     THUMB.try_clear(Request::SvgClearCache);
 }
 
+/// Spawns an arbitrary preview-worker child command on a persistent thread so
+/// Linux `PR_SET_PDEATHSIG` tracks the process lifetime rather than a
+/// short-lived calling thread.
+fn spawn_child_from_persistent_thread(cmd: Command) -> Result<std::process::Child, std::io::Error> {
+    use std::sync::mpsc;
+    static CHILD_SPAWNER_TX: std::sync::OnceLock<
+        mpsc::Sender<(Command, mpsc::SyncSender<std::io::Result<std::process::Child>>)>,
+    > = std::sync::OnceLock::new();
+    let tx = CHILD_SPAWNER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Command, mpsc::SyncSender<std::io::Result<std::process::Child>>)>();
+        let _ = std::thread::Builder::new()
+            .name("folderfox-child-spawner".into())
+            .spawn(move || {
+                while let Ok((mut cmd, reply)) = rx.recv() {
+                    let _ = reply.send(cmd.spawn());
+                }
+            });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send((cmd, reply_tx))
+        .map_err(|_| std::io::Error::other("preview child spawner thread unavailable"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("preview child spawner thread exited"))?
+}
+
 /// The AV1 picture in `obu`, as `av1.rs` of the worker describes it. A
 /// process of its own for each: thumbnails do not wait for the preview pane.
 pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::{Read as _, Write as _};
     #[cfg(not(test))]
     let exe = trusted_worker_path().ok_or_else(|| "folderfox-preview-worker binary not found alongside folderfox".to_string())?;
     #[cfg(test)]
@@ -1600,32 +1624,11 @@ pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn preview worker: {e}"))?;
+    let child = spawn_child_from_persistent_thread(cmd)
+        .map_err(|e| format!("failed to spawn preview worker: {e}"))?;
     #[cfg(windows)]
     let _job = WinJob::attach(&child);
-    let pipes = (child.stdin.take(), child.stdout.take());
-    struct Reap(Arc<Mutex<Child>>);
-    impl Drop for Reap {
-        fn drop(&mut self) {
-            if let Ok(mut c) = self.0.lock() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
-    let child = Arc::new(Mutex::new(child));
-    let _reap = Reap(child.clone());
-    let dog = Watchdog::arm(child.clone(), HEAVY_TIMEOUT)?;
-    let mut out = Vec::new();
-    if let (Some(mut stdin), Some(stdout)) = pipes {
-        // It reads everything before it writes; closing the pipe is the end.
-        if stdin.write_all(obu).is_ok() {
-            drop(stdin);
-            let _ = stdout.take(MAX_AV1_BYTES).read_to_end(&mut out);
-        }
-    }
-    dog.disarm();
-    Ok(out)
+    crate::viewers::av1_pipe::decode(child, obu, HEAVY_TIMEOUT)
 }
 
 pub fn step_tessellate(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {

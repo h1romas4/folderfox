@@ -63,7 +63,13 @@ pub fn parse_trashinfo(text: &str, trash_root: &Path) -> Option<TrashInfo> {
     let original_path = if path.is_absolute() {
         path
     } else {
-        trash_root.parent().unwrap_or(trash_root).join(path)
+        let parent = trash_root.parent().unwrap_or(trash_root);
+        let top = if parent.file_name().is_some_and(|n| n == ".Trash") {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
+        top.join(path)
     };
     Some(TrashInfo { original_path, deletion_date })
 }

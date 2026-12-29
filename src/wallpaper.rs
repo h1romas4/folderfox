@@ -184,6 +184,18 @@ pub fn rgba_to_bgra_straight(img: &mut image::RgbaImage) {
     }
 }
 
+fn decode_wallpaper_limited(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("не удалось декодировать обои: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 << 20);
+    reader.limits(limits);
+    reader.decode().map_err(|e| format!("не удалось декодировать обои: {e}"))
+}
+
 /// Decodes, downscales, extracts the accent, saturates and blurs a wallpaper.
 ///
 /// Must run off the UI thread.
@@ -195,8 +207,7 @@ pub fn prepare_wallpaper(
 ) -> Result<PreparedWallpaper, String> {
     let path = resolve_input_path(custom_path, dark)?;
     let bytes = crate::util::read_limited(&path, MAX_WALLPAPER_FILE_BYTES)?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|e| format!("не удалось декодировать обои: {e}"))?;
+    let decoded = decode_wallpaper_limited(&bytes)?;
     let mut rgba = decoded.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     if width == 0 || height == 0 {
@@ -246,8 +257,7 @@ pub fn extract_accent_from_wallpaper(
 ) -> Result<u32, String> {
     let path = resolve_input_path(custom_path, dark)?;
     let bytes = crate::util::read_limited(&path, MAX_WALLPAPER_FILE_BYTES)?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|e| format!("не удалось декодировать обои: {e}"))?;
+    let decoded = decode_wallpaper_limited(&bytes)?;
     let mut rgba = decoded.to_rgba8();
     let long = rgba.width().max(rgba.height());
     if long > 256 {

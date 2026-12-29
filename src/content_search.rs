@@ -94,7 +94,12 @@ pub fn parse_query(raw: &str) -> (bool, String) {
 }
 
 enum Kind {
-    Plain { needle_lower: String, needle_chars: usize, needle_ascii: bool },
+    Plain {
+        needle_lower: String,
+        needle_chars: usize,
+        needle_ascii: bool,
+        compiled: std::sync::OnceLock<Option<Regex>>,
+    },
     Regex(Regex),
 }
 
@@ -115,14 +120,21 @@ impl Matcher {
             let needle_lower = query.to_lowercase();
             let needle_chars = needle_lower.chars().count();
             let needle_ascii = needle_lower.is_ascii();
-            Ok(Self { kind: Kind::Plain { needle_lower, needle_chars, needle_ascii } })
+            Ok(Self {
+                kind: Kind::Plain {
+                    needle_lower,
+                    needle_chars,
+                    needle_ascii,
+                    compiled: std::sync::OnceLock::new(),
+                },
+            })
         }
     }
 
     /// Finds the first match in `line`, as a char range `(start, end)`.
     fn find_chars(&self, line: &str) -> Option<(usize, usize)> {
         match &self.kind {
-            Kind::Plain { needle_lower, needle_chars, needle_ascii } => {
+            Kind::Plain { needle_lower, needle_chars, needle_ascii, compiled } => {
                 if needle_lower.is_empty() {
                     return None;
                 }
@@ -134,15 +146,59 @@ impl Matcher {
                     if needle.len() > hay.len() {
                         return None;
                     }
-                    let byte_start =
-                        hay.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))?;
+                    // Compile only when a single scan can amortize the setup cost.
+                    // Probe the prefix first so early hits never pay for compilation.
+                    let positions = hay.len() - needle.len() + 1;
+                    let mut windows = hay.windows(needle.len());
+                    let matches = |w: &[u8]| w.eq_ignore_ascii_case(needle);
+                    let byte_start = if positions < 131_072 && needle.len() == 1 {
+                        hay.iter().position(|b| b.eq_ignore_ascii_case(&needle[0]))?
+                    } else if needle.len() > 1024 || positions < 131_072.max(needle.len() * 512) {
+                        windows.position(matches)?
+                    } else if let Some(hit) = windows.by_ref().take(64).position(matches) {
+                        hit
+                    } else {
+                        let re = compiled.get_or_init(|| {
+                            // Unicode folding would also match 'ſ' for ASCII 's'.
+                            RegexBuilder::new(&regex::escape(needle_lower))
+                                .unicode(false)
+                                .case_insensitive(true)
+                                .build()
+                                .ok()
+                        });
+                        match re {
+                            Some(re) => re.find(line)?.start(),
+                            None => 64 + windows.position(matches)?,
+                        }
+                    };
                     let start = line[..byte_start].chars().count();
                     Some((start, start + *needle_chars))
                 } else {
                     let lowered = line.to_lowercase();
                     let byte = lowered.find(needle_lower.as_str())?;
-                    let start = lowered[..byte].chars().count();
-                    Some((start, start + *needle_chars))
+                    if line.chars().count() == lowered.chars().count() {
+                        let start = lowered[..byte].chars().count();
+                        Some((start, start + *needle_chars))
+                    } else {
+                        // Case folding changed char length (e.g. 'İ' -> "i\u{307}").
+                        // Map back to original char indices by folding one char at a time.
+                        let mut acc = 0usize;
+                        let mut start_char = None;
+                        let mut end_char = None;
+                        let match_end = byte + needle_lower.len();
+                        for (ci, ch) in line.chars().enumerate() {
+                            let next = acc + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                            if start_char.is_none() && next > byte {
+                                start_char = Some(ci);
+                            }
+                            if start_char.is_some() && next >= match_end {
+                                end_char = Some(ci + 1);
+                                break;
+                            }
+                            acc = next;
+                        }
+                        Some((start_char?, end_char.unwrap_or_else(|| line.chars().count())))
+                    }
                 }
             }
             Kind::Regex(re) => {
@@ -928,6 +984,125 @@ mod tests {
         let capped_paths: std::collections::HashSet<PathBuf> =
             capped_hits.iter().map(|hit| hit.path.clone()).collect();
         assert_eq!(capped_paths.len(), 10, "per-file cap keeps one hit per file");
+    }
+
+    #[test]
+    fn ascii_literal_matches_byte_scan() {
+        let oversized = "a".repeat(1025);
+        for query in ["", "s", "k", "K", "aAa", "Exception", r".*+[x]?$^(){}|\", "\0\n", &oversized]
+        {
+            let matcher = Matcher::new(query, false).unwrap();
+            let lower = query.to_lowercase();
+            let needle = lower.as_bytes();
+            for line in [
+                "",
+                "ſK",
+                "🦊ſK Sk",
+                "aaaaA",
+                "EXCEPTION exception",
+                "не найдено",
+                &format!("🦊字{}!", lower.to_ascii_uppercase()),
+                &format!("ſK{}🦊字{}!", "x".repeat(128), lower.to_ascii_uppercase()),
+            ] {
+                let expected = if needle.is_empty() {
+                    None
+                } else {
+                    line.as_bytes()
+                        .windows(needle.len())
+                        .position(|w| w.eq_ignore_ascii_case(needle))
+                        .map(|byte| {
+                            let start = line[..byte].chars().count();
+                            (start, start + needle.len())
+                        })
+                };
+                assert_eq!(matcher.find_chars(line), expected, "{query:?} in {line:?}");
+            }
+        }
+        assert_eq!(Matcher::new("мир", false).unwrap().find_chars("🦊МИР"), Some((1, 4)));
+        assert_eq!(Matcher::new("s", true).unwrap().find_chars("ſ"), Some((0, 1)));
+    }
+
+    fn check_scan(matcher: &Matcher, query: &str, line: &str) {
+        let lower = query.to_lowercase();
+        assert!(lower.is_ascii());
+        let expected = line
+            .as_bytes()
+            .windows(lower.len())
+            .position(|w| w.eq_ignore_ascii_case(lower.as_bytes()))
+            .map(|byte| {
+                let start = line[..byte].chars().count();
+                (start, start + lower.len())
+            });
+        assert_eq!(matcher.find_chars(line), expected, "{query:?} in {line:?}");
+    }
+
+    #[test]
+    fn ascii_random_differential() {
+        let mut seed = 0x5eed_f00d_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for len in (1..=64).chain([1023, 1024, 1025]) {
+            let query: String = (0..len).map(|_| (next() % 128) as u8 as char).collect();
+            let matcher = Matcher::new(&query, false).unwrap();
+            for n in [127, 128, 129, 131071, 131072, 131073, 256, 4096] {
+                let mut line = String::new();
+                while line.len() < n {
+                    let c = match next() % 3 {
+                        0 => char::from_u32(next() % 0x110000).unwrap_or('ſ'),
+                        1 => (next() % 128) as u8 as char,
+                        _ => '!',
+                    };
+                    line.push(if line.len() + c.len_utf8() <= n { c } else { '?' });
+                }
+                check_scan(&matcher, &query, &line);
+                line.push_str(&query.to_ascii_uppercase());
+                check_scan(&matcher, &query, &line);
+                line.push_str(&query);
+                check_scan(&matcher, &query, &line);
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_compile_boundaries() {
+        for len in [1, 128, 1023, 1024, 1025] {
+            let query = "s".repeat(len);
+            let matcher = Matcher::new(&query, false).unwrap();
+            let Kind::Plain { compiled, .. } = &matcher.kind else { unreachable!() };
+            let budget = 131072.max(len * 512);
+            let line = "x".repeat(budget + len - 2);
+            check_scan(&matcher, &query, &line);
+            assert!(compiled.get().is_none());
+            check_scan(&matcher, &query, &format!("{line}ſ"));
+            assert_eq!(compiled.get().is_some_and(Option::is_some), len <= 1024);
+            check_scan(&matcher, &query, &format!("{line}ſ{}", query.to_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn ascii_concurrent_first_search() {
+        let query = r"sK.[a]+?\";
+        let matcher = Matcher::new(query, false).unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                let mut line = "ſK🦊".repeat(16384 + id);
+                if id % 2 == 0 {
+                    line.push_str(&query.to_ascii_uppercase());
+                }
+                let (matcher, barrier) = (&matcher, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        check_scan(matcher, query, &line);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

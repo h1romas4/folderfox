@@ -106,19 +106,30 @@ impl ToolbarLayout {
                 out.extend(all_s.iter().cloned());
                 continue;
             }
-            let mut s = arg.clone();
-            if s.contains("{folder}") {
-                s = s.replace("{folder}", &folder_s);
+            let joined_files = arg.contains("{files}").then(|| all_s.join(" "));
+            let mut s = String::with_capacity(arg.len());
+            let mut rest = arg.as_str();
+            while let Some(pos) = rest.find('{') {
+                s.push_str(&rest[..pos]);
+                let after = &rest[pos..];
+                if let Some(tail) = after.strip_prefix("{folder}") {
+                    s.push_str(&folder_s);
+                    rest = tail;
+                } else if let Some(tail) = after.strip_prefix("{file}") {
+                    s.push_str(&first_s);
+                    rest = tail;
+                } else if let Some(tail) = after.strip_prefix("{name}") {
+                    s.push_str(&name_s);
+                    rest = tail;
+                } else if let Some(tail) = after.strip_prefix("{files}") {
+                    s.push_str(joined_files.as_deref().unwrap_or(""));
+                    rest = tail;
+                } else {
+                    s.push('{');
+                    rest = &after[1..];
+                }
             }
-            if s.contains("{file}") {
-                s = s.replace("{file}", &first_s);
-            }
-            if s.contains("{name}") {
-                s = s.replace("{name}", &name_s);
-            }
-            if s.contains("{files}") {
-                s = s.replace("{files}", &all_s.join(" "));
-            }
+            s.push_str(rest);
             out.push(s);
         }
         out
@@ -183,11 +194,11 @@ mod tests {
         assert!(layout.move_item(0, 1));
         assert_eq!(layout.items[0], second);
         assert_eq!(layout.items[1], first);
+        let unchanged = layout.items.clone();
         assert!(!layout.move_item(0, 0));
         assert!(!layout.move_item(0, 999));
         assert!(!layout.move_item(999, 0));
-        let len = layout.items.len();
-        assert_eq!(layout.items.len(), len);
+        assert_eq!(layout.items, unchanged);
 
         // Toggle: remove present, append missing.
         let before = layout.items.len();

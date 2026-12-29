@@ -78,8 +78,21 @@ pub fn menu_actions(g: &General) -> Vec<Offered> {
 fn links_in(text: &str) -> String {
     let known = ["http://", "https://", "ftp://", "magnet:?"];
     let mut out: Vec<&str> = Vec::new();
+    // Keep short lists allocation-free beyond the output vector.
+    let mut seen = std::collections::HashSet::new();
     for word in text.split_whitespace().take(5000) {
-        if known.iter().any(|k| word.get(..k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k))) && !out.contains(&word) {
+        if !known.iter().any(|k| word.get(..k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k))) {
+            continue;
+        }
+        let fresh = if out.len() < 16 {
+            !out.contains(&word)
+        } else {
+            if seen.is_empty() {
+                seen.extend(out.iter().copied());
+            }
+            seen.insert(word)
+        };
+        if fresh {
             out.push(word);
         }
     }

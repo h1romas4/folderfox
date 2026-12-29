@@ -456,6 +456,52 @@ fn install(zip: &[u8], sig: &str, expected: Option<&str>) -> Result<(), String> 
     Ok(())
 }
 
+/// Windows error codes returned when a plugin binary is still locked by a
+/// browser native-messaging host or antivirus scanner right after `stop()`.
+const BUSY_RETRY_DELAYS_MS: &[u64] = &[50, 100, 150, 250, 350, 500, 600];
+
+fn is_busy_raw_error(raw: Option<i32>) -> bool {
+    cfg!(windows) && matches!(raw, Some(5 | 32 | 33))
+}
+
+fn is_busy_error(e: &std::io::Error) -> bool {
+    is_busy_raw_error(e.raw_os_error())
+}
+
+fn busy_plugin_err(e: &std::io::Error) -> String {
+    if is_busy_error(e) {
+        trf("Плагин занят, закройте браузер и повторите: {}", &[e])
+    } else {
+        e.to_string()
+    }
+}
+
+fn retry_on_busy<T>(
+    delays_ms: &[u64],
+    is_busy: impl Fn(&std::io::Error) -> bool,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut delays = delays_ms.iter().copied();
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if is_busy(&e) => {
+                let Some(ms) = delays.next() else { return Err(e) };
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn rename_plugin_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_on_busy(BUSY_RETRY_DELAYS_MS, is_busy_error, || std::fs::rename(from, to))
+}
+
+fn remove_plugin_dir(path: &Path) -> std::io::Result<()> {
+    retry_on_busy(BUSY_RETRY_DELAYS_MS, is_busy_error, || std::fs::remove_dir_all(path))
+}
+
 fn install_into(
     root: &Path,
     package: &Package,
@@ -478,13 +524,13 @@ fn install_into(
     let (fresh, old) = (root.join(format!(".new-{}", manifest.id)), root.join(format!(".old-{}", manifest.id)));
     let home = root.join(&manifest.id);
     if old.exists() && !home.exists() {
-        let _ = std::fs::rename(&old, &home);
+        let _ = rename_plugin_dir(&old, &home);
     }
     if fresh.exists() {
-        std::fs::remove_dir_all(&fresh).map_err(io)?;
+        remove_plugin_dir(&fresh).map_err(|e| busy_plugin_err(&e))?;
     }
     if old.exists() && home.exists() {
-        std::fs::remove_dir_all(&old).map_err(io)?;
+        remove_plugin_dir(&old).map_err(|e| busy_plugin_err(&e))?;
     }
     let mut keep_old_backup = false;
     let made = (|| {
@@ -504,16 +550,17 @@ fn install_into(
         stop(&manifest.id);
         let had_old = home.exists();
         if had_old {
-            std::fs::rename(&home, &old).map_err(io)?;
+            rename_plugin_dir(&home, &old).map_err(|e| busy_plugin_err(&e))?;
         }
-        if let Err(e) = std::fs::rename(&fresh, &home) {
+        if let Err(e) = rename_plugin_dir(&fresh, &home) {
+            let err_msg = busy_plugin_err(&e);
             if had_old
-                && let Err(rb_err) = std::fs::rename(&old, &home)
+                && let Err(rb_err) = rename_plugin_dir(&old, &home)
             {
                 keep_old_backup = true;
-                return Err(format!("{e}; {rb_err}"));
+                return Err(format!("{err_msg}; {rb_err}"));
             }
-            return Err(e.to_string());
+            return Err(err_msg);
         }
         Ok(())
     })();
@@ -615,6 +662,7 @@ fn install_dev_local_files_into(
     manifest: &Manifest,
     files: &[(String, Vec<u8>)],
 ) -> Result<(), String> {
+    #[cfg(unix)]
     let program = manifest.program_file();
     let home = root.join(&manifest.id);
     let signed_plugin = || {
@@ -627,13 +675,13 @@ fn install_dev_local_files_into(
     let io = |e: std::io::Error| e.to_string();
     let (fresh, old) = (root.join(format!(".new-{}", manifest.id)), root.join(format!(".old-{}", manifest.id)));
     if old.exists() && !home.exists() {
-        let _ = std::fs::rename(&old, &home);
+        let _ = rename_plugin_dir(&old, &home);
     }
     if fresh.exists() {
-        std::fs::remove_dir_all(&fresh).map_err(io)?;
+        remove_plugin_dir(&fresh).map_err(|e| busy_plugin_err(&e))?;
     }
     if old.exists() && home.exists() {
-        std::fs::remove_dir_all(&old).map_err(io)?;
+        remove_plugin_dir(&old).map_err(|e| busy_plugin_err(&e))?;
     }
     let mut keep_old_backup = false;
     let made = (|| {
@@ -655,16 +703,17 @@ fn install_dev_local_files_into(
         stop(&manifest.id);
         let had_old = home.exists();
         if had_old {
-            std::fs::rename(&home, &old).map_err(io)?;
+            rename_plugin_dir(&home, &old).map_err(|e| busy_plugin_err(&e))?;
         }
-        if let Err(e) = std::fs::rename(&fresh, &home) {
+        if let Err(e) = rename_plugin_dir(&fresh, &home) {
+            let err_msg = busy_plugin_err(&e);
             if had_old
-                && let Err(rb_err) = std::fs::rename(&old, &home)
+                && let Err(rb_err) = rename_plugin_dir(&old, &home)
             {
                 keep_old_backup = true;
-                return Err(format!("{e}; {rb_err}"));
+                return Err(format!("{err_msg}; {rb_err}"));
             }
-            return Err(e.to_string());
+            return Err(err_msg);
         }
         Ok(())
     })();
@@ -713,9 +762,8 @@ pub fn remove(id: &str) -> Result<(), String> {
     // Renamed first: a plugin a browser still runs stays whole then.
     let gone = plugin.dir.with_file_name(format!(".old-{id}"));
     let _ = std::fs::remove_dir_all(&gone);
-    std::fs::rename(&plugin.dir, &gone)
-        .map_err(|e| trf("Плагин занят, закройте браузер и повторите: {}", &[&e]))?;
-    let _ = std::fs::remove_dir_all(&gone);
+    rename_plugin_dir(&plugin.dir, &gone).map_err(|e| busy_plugin_err(&e))?;
+    let _ = remove_plugin_dir(&gone);
     if let Some(data) = data_dir(id) {
         let _ = std::fs::remove_dir_all(data);
     }
@@ -887,12 +935,19 @@ fn tell(id: &str, msg: ToPlugin) -> bool {
 /// holding `SESSIONS` (before `tx.send`) so waiters are always registered with
 /// the exact session `serial` before the reply can arrive.
 fn tell_with_serial(id: &str, msg: ToPlugin, before_send: impl FnOnce(u64)) -> Option<u64> {
-    let sessions = lock(&SESSIONS);
+    let mut sessions = lock(&SESSIONS);
     let Some(Slot::Live(s)) = sessions.get(id) else { return None };
     let serial = s.serial;
     before_send(serial);
     s.sent.fetch_add(1, Ordering::SeqCst);
-    s.tx.send(msg).ok().map(|()| serial)
+    match s.tx.send(msg) {
+        Ok(()) => Some(serial),
+        Err(_) => {
+            // Broken pipe: clear the dead slot so the next deliver() restarts cleanly.
+            sessions.remove(id);
+            None
+        }
+    }
 }
 
 /// Sends to a plugin, starting it when needed. Not for the UI thread.
@@ -2462,5 +2517,48 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&image, &link).unwrap();
             assert_eq!(from(Some(link), Some(mount)), None);
         }
+    }
+
+    #[test]
+    fn retry_on_busy_retries_only_matching_errors() {
+        let mut tries = 0;
+        let ok = retry_on_busy(
+            &[0, 0, 0],
+            |e| e.raw_os_error() == Some(32),
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err(std::io::Error::from_raw_os_error(32))
+                } else {
+                    Ok("replaced")
+                }
+            },
+        );
+        assert_eq!(ok.unwrap(), "replaced");
+        assert_eq!(tries, 3);
+
+        let mut tries = 0;
+        let err = retry_on_busy(
+            &[0, 0, 0],
+            |e| e.raw_os_error() == Some(32),
+            || {
+                tries += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(2))
+            },
+        );
+        assert_eq!(err.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(tries, 1);
+
+        let mut tries = 0;
+        let exhausted = retry_on_busy(
+            &[0, 0],
+            |e| e.raw_os_error() == Some(32),
+            || {
+                tries += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(32))
+            },
+        );
+        assert_eq!(exhausted.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(tries, 3);
     }
 }

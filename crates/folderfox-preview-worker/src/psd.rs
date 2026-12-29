@@ -48,7 +48,16 @@ fn thumbnail(resources: impl Iterator<Item = (u16, Vec<u8>)>) -> Option<Bgra> {
         if t.format != 1 {
             continue;
         }
-        if let Ok(img) = image::load_from_memory_with_format(t.data, image::ImageFormat::Jpeg) {
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(t.data),
+            image::ImageFormat::Jpeg,
+        );
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(256 << 20);
+        reader.limits(limits);
+        if let Ok(img) = reader.decode() {
             return Some(rgba_to_bgra(img.to_rgba8()));
         }
     }
@@ -78,7 +87,7 @@ fn composite(file: &PsdFile) -> Result<Bgra, String> {
 }
 
 pub fn load(path: &Path) -> Result<(Bgra, Info), String> {
-    let src = FileSource::open(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    let src = crate::regular::open(path).and_then(FileSource::new).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
     let source = Source::new(src);
     let head = Head::from_source(&source)
         .map_err(|e| format!("Это не PSD-файл или он повреждён: {e}"))?;

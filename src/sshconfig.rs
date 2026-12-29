@@ -3,6 +3,7 @@
 
 #![cfg_attr(windows, allow(dead_code))]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -62,6 +63,23 @@ pub fn hosts() -> Vec<SshHost> {
 }
 
 fn load_file(path: &Path, base: &Path, depth: usize, out: &mut Vec<SshHost>, files: &mut Stamp) {
+    let mut state = ParseState::default();
+    load_into(path, base, depth, out, files, &mut state);
+}
+
+struct ParseState {
+    cur: Vec<usize>,
+    seen: [u8; MAX_HOSTS],
+    aliases: HashMap<String, usize>,
+}
+
+impl Default for ParseState {
+    fn default() -> Self {
+        Self { cur: Vec::new(), seen: [0; MAX_HOSTS], aliases: HashMap::new() }
+    }
+}
+
+fn load_into(path: &Path, base: &Path, depth: usize, out: &mut Vec<SshHost>, files: &mut Stamp, state: &mut ParseState) {
     if files.len() >= MAX_FILES {
         return;
     }
@@ -72,48 +90,39 @@ fn load_file(path: &Path, base: &Path, depth: usize, out: &mut Vec<SshHost>, fil
         return;
     }
     let Ok(text) = std::fs::read_to_string(path) else { return };
-    let mut include = |pattern: &str, out: &mut Vec<SshHost>, files: &mut Stamp| {
-        if depth + 1 > MAX_DEPTH {
-            return;
-        }
-        for p in expand_include(pattern, base) {
-            load_file(&p, base, depth + 1, out, files);
-        }
-    };
-    parse(&text, out, files, &mut include);
+    parse(&text, base, depth, out, files, state);
 }
 
-/// Parses config text; `include` is called for every Include argument.
-fn parse(
-    text: &str,
-    out: &mut Vec<SshHost>,
-    files: &mut Stamp,
-    include: &mut dyn FnMut(&str, &mut Vec<SshHost>, &mut Stamp),
-) {
-    // Indexes into `out` of the current Host block; empty in Match blocks.
-    let mut cur: Vec<usize> = Vec::new();
-    let mut seen: Vec<(usize, u8)> = Vec::new(); // (host index, key bit): first value wins
+fn parse(text: &str, base: &Path, depth: usize, out: &mut Vec<SshHost>, files: &mut Stamp, state: &mut ParseState) {
     for line in text.lines() {
         let Some((key, value)) = split_line(line) else { continue };
-        match key.as_str() {
-            "include" => {
+        // Include behaves as textual insertion, including the active Host block.
+        if key == "include" {
+            if depth < MAX_DEPTH {
                 for arg in tokens(&value) {
-                    include(&arg, out, files);
+                    for path in expand_include(&arg, base) {
+                        load_into(&path, base, depth + 1, out, files, state);
+                    }
                 }
             }
+            continue;
+        }
+        let ParseState { cur, seen, aliases } = state;
+        match key.as_str() {
             "host" => {
                 cur.clear();
                 for pat in tokens(&value) {
                     if pat.contains(['*', '?', '!']) {
                         continue;
                     }
-                    if let Some(existing) = out.iter().position(|h| h.alias == pat) {
+                    if let Some(&existing) = aliases.get(&pat) {
                         cur.push(existing);
                         continue;
                     }
                     if out.len() >= MAX_HOSTS {
                         continue;
                     }
+                    aliases.insert(pat.clone(), out.len());
                     out.push(SshHost {
                         alias: pat.clone(),
                         hostname: pat,
@@ -130,7 +139,7 @@ fn parse(
             "match" => cur.clear(),
             "hostname" | "user" | "port" | "identityfile" => {
                 if key == "identityfile" {
-                    for &i in &cur {
+                    for &i in cur.iter() {
                         out[i].has_extra = true;
                     }
                 }
@@ -141,11 +150,11 @@ fn parse(
                     "port" => 4,
                     _ => 8,
                 };
-                for &i in &cur {
-                    if seen.contains(&(i, bit)) {
+                for &i in cur.iter() {
+                    if seen[i] & bit != 0 {
                         continue;
                     }
-                    seen.push((i, bit));
+                    seen[i] |= bit;
                     let h = &mut out[i];
                     match bit {
                         1 => h.hostname = v.replace("%h", &h.alias),
@@ -157,11 +166,11 @@ fn parse(
             }
             _ => {
                 let proxy = matches!(key.as_str(), "proxyjump" | "proxycommand");
-                for &i in &cur {
+                for &i in cur.iter() {
                     out[i].has_extra = true;
                     // The first of the two wins, "none" included.
-                    if proxy && !seen.contains(&(i, 16)) {
-                        seen.push((i, 16));
+                    if proxy && seen[i] & 16 == 0 {
+                        seen[i] |= 16;
                         out[i].needs_proxy = !value.trim().eq_ignore_ascii_case("none");
                         out[i].jump = (out[i].needs_proxy && key == "proxyjump").then(|| value.trim().to_string());
                     }
@@ -229,7 +238,10 @@ fn wild(pat: &[char], text: &[char]) -> bool {
 /// in any path component.
 fn expand_include(pattern: &str, base: &Path) -> Vec<PathBuf> {
     let full = if let Some(rest) = pattern.strip_prefix("~/") {
-        dirs::home_dir().map(|h| h.join(rest)).unwrap_or_default()
+        let Some(home) = dirs::home_dir() else {
+            return Vec::new();
+        };
+        home.join(rest)
     } else if Path::new(pattern).is_absolute() {
         PathBuf::from(pattern)
     } else {
@@ -301,7 +313,7 @@ pub fn rewrite_uri(uri: &str, hosts: &[SshHost]) -> Option<String> {
         Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p.to_string())),
         _ => (hostport, None),
     };
-    let entry = hosts.iter().find(|h| h.alias == host)?;
+    let entry = hosts.iter().find(|h| h.alias.eq_ignore_ascii_case(host))?;
     if entry.has_extra || !valid_hostname(&entry.hostname) {
         return None;
     }
@@ -366,7 +378,7 @@ mod tests {
     fn parse_text(text: &str) -> Vec<SshHost> {
         let mut out = Vec::new();
         let mut files = Vec::new();
-        parse(text, &mut out, &mut files, &mut |_, _, _| {});
+        parse(text, Path::new(""), MAX_DEPTH, &mut out, &mut files, &mut ParseState::default());
         out
     }
 
@@ -399,6 +411,31 @@ mod tests {
     }
 
     #[test]
+    fn existing_aliases_still_accept_options_at_capacity() {
+        let mut text = (0..MAX_HOSTS).map(|i| format!("Host h{i}\n")).collect::<String>();
+        text.push_str("Host overflow h0 h0\n Port 22\nHost h0\n Port 23\n");
+        let hosts = parse_text(&text);
+        assert_eq!(hosts.len(), MAX_HOSTS);
+        assert_eq!(hosts[0].port, Some(22));
+        assert_eq!(hosts.last().unwrap().alias, format!("h{}", MAX_HOSTS - 1));
+    }
+
+    #[test]
+    fn include_shares_host_context_and_preserves_first_values() {
+        let dir = scratch("precedence");
+        std::fs::write(dir.join("part"), " Port 2222\nHost a b\n User child\n User ignored\n").unwrap();
+        std::fs::write(dir.join("config"), "Host a\n User parent\nInclude part\n HostName %h.test\nHost a b\n User last\n").unwrap();
+        let mut out = Vec::new();
+        load_file(&dir.join("config"), &dir, 0, &mut out, &mut Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].port, Some(2222));
+        assert_eq!(out[1].hostname, "b.test");
+        assert_eq!(out[0].user.as_deref(), Some("parent"));
+        assert_eq!(out[1].user.as_deref(), Some("child"));
+    }
+
+    #[test]
     fn includes_relative_with_glob() {
         let dir = scratch("inc");
         std::fs::create_dir_all(dir.join("conf.d")).unwrap();
@@ -422,7 +459,9 @@ mod tests {
         let mut files = Vec::new();
         load_file(&dir.join("config"), &dir, 0, &mut out, &mut files);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(out.len() <= MAX_DEPTH + 1);
+        assert_eq!(files.len(), MAX_DEPTH + 1);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].alias, "x");
     }
 
     #[test]

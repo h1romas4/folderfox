@@ -77,13 +77,32 @@ impl Appearance {
         if dark { self.dark_preset.as_deref() } else { self.light_preset.as_deref() }
     }
 
+    /// Old layout-only edits stored the default radius even when none was
+    /// chosen. The optional appearance radius distinguishes an explicit 6 px
+    /// from inheritance and preserves legacy radii across layout edits.
+    pub(super) fn radius_override(&self) -> Option<f32> {
+        self.design.as_ref()
+            .and_then(|d| d.layout.as_ref())
+            .map(|layout| layout.radius)
+            .filter(|&r| r != crate::design::style::DesignLayout::default().radius)
+            .or(self.radius)
+    }
+
     /// Design spec in effect for `dark`: the active user theme's design,
     /// with any locally saved `Appearance::design` surface/layout overlay.
     pub fn effective_design(&self, dark: bool) -> crate::design::style::DesignSpec {
-        let mut design = self
+        let design = self
             .user_theme(dark)
             .and_then(|theme| theme.design)
             .unwrap_or_default();
+        self.design_over(design)
+    }
+
+    pub(super) fn design_over(
+        &self,
+        mut design: crate::design::style::DesignSpec,
+    ) -> crate::design::style::DesignSpec {
+        let radius = self.radius_override().or_else(|| design.layout.as_ref().map(|l| l.radius));
         if let Some(own) = &self.design {
             if own.surface.is_some() {
                 design.surface = own.surface.clone();
@@ -91,6 +110,9 @@ impl Appearance {
             if own.layout.is_some() {
                 design.layout = own.layout.clone();
             }
+        }
+        if let Some(radius) = radius {
+            design.layout.get_or_insert_default().radius = radius.clamp(0., crate::design::style::MAX_RADIUS);
         }
         design
     }

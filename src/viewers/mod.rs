@@ -4,6 +4,7 @@
 //! files and return `Err` with a short Russian message instead of panicking.
 
 pub mod audio;
+pub(crate) mod av1_pipe;
 pub mod code;
 pub mod docrender;
 pub mod eml;
@@ -17,6 +18,8 @@ pub mod office;
 pub mod pdf;
 pub mod psd;
 pub mod raw;
+pub(crate) mod regular;
+pub(crate) mod spreadsheet;
 pub mod step;
 pub mod textstream;
 pub mod svg;

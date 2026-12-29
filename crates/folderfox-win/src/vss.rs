@@ -239,6 +239,11 @@ pub fn restore_from_snapshot(src: &Path, dest_dir: &Path, name: &str) -> Result<
     Err("Не удалось подобрать свободное имя для восстановления".to_string())
 }
 
+#[cfg(any(windows, test))]
+fn matching_volume(source: Option<u32>, snapshot: Option<u32>) -> bool {
+    source.is_some() && source == snapshot
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -343,14 +348,15 @@ mod platform {
         };
         let drive_root = format!("{drive}:\\");
         let expected_serial = volume_serial(&drive_root);
+        if expected_serial.is_none() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for n in 1..=MAX_SHADOW_COPIES {
             let root = shadow_root_path(n);
             let root_text = root.to_string_lossy().into_owned();
             let root_with_slash = format!("{root_text}\\");
-            if let (Some(want), Some(got)) = (expected_serial, volume_serial(&root_with_slash))
-                && want != got
-            {
+            if !matching_volume(expected_serial, volume_serial(&root_with_slash)) {
                 continue;
             }
             let shadow_dir = if rel.as_os_str().is_empty() { root.clone() } else { root.join(&rel) };
@@ -392,6 +398,15 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn snapshots_require_two_known_matching_serials() {
+        assert!(matching_volume(Some(42), Some(42)));
+        assert!(!matching_volume(Some(42), Some(24)));
+        assert!(!matching_volume(None, Some(42)));
+        assert!(!matching_volume(Some(42), None));
+        assert!(!matching_volume(None, None));
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);

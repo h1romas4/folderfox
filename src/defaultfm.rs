@@ -147,11 +147,13 @@ mod imp {
 
     /// Desktop Entry Exec quoting for executable paths.
     fn quote_exec(exe: &str) -> String {
-        if exe.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '*')) {
-            let escaped = exe.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
+        let cleaned = exe.replace(['\r', '\n'], "");
+        let pct = cleaned.replace('%', "%%");
+        if pct.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '*')) {
+            let escaped = pct.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
             format!("\"{escaped}\"")
         } else {
-            exe.to_string()
+            pct
         }
     }
 

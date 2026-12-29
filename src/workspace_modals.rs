@@ -635,6 +635,7 @@ pub(super) struct QuickJump {
     items: Vec<PathBuf>,
     root: PathBuf,
     file_results: Vec<PathBuf>,
+    file_error: Option<String>,
     has_semantic: bool,
     semantic_mode: bool,
     semantic_loading: bool,
@@ -679,6 +680,7 @@ impl QuickJump {
             items,
             root,
             file_results: Vec::new(),
+            file_error: None,
             has_semantic,
             semantic_mode: false,
             semantic_loading: false,
@@ -721,6 +723,8 @@ impl QuickJump {
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        self.file_results.clear();
+        self.file_error = None;
         let query = self.input.read(cx).value().trim().to_string();
         if query.chars().count() < 2 {
             self._search_task = None;
@@ -768,7 +772,15 @@ impl QuickJump {
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
             let reply = crate::everything::search(query, root, engine);
-            if let Ok(Ok(entries)) = reply.await {
+            let result = reply.await.unwrap_or_else(|e| Err(e.to_string()));
+            match result {
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.file_error = Some(e);
+                        cx.notify();
+                    });
+                }
+                Ok(entries) => {
                 let files: Vec<PathBuf> = entries
                     .into_iter()
                     .filter(|e| !e.is_dir)
@@ -779,6 +791,7 @@ impl QuickJump {
                     this.file_results = files;
                     cx.notify();
                 });
+                }
             }
         }));
     }
@@ -1125,6 +1138,8 @@ impl Render for QuickJump {
                         .into_any_element(),
                 );
             }
+        } else if let Some(e) = self.file_error.as_ref() {
+            list_children.push(div().px_2().py_3().text_xs().text_color(danger).child(e.clone()).into_any_element());
         } else if folder_count > 0 {
             list_children.push(
                 div()

@@ -39,16 +39,22 @@ pub(super) struct Lists {
     pub trees: Vec<Worktree>,
     pub pending: Option<Pending>,
     pub conflicts: Vec<String>,
+    pub conflicts_error: Option<String>,
 }
 
 impl Lists {
     pub fn read(root: &Path) -> Self {
+        let (conflicts, conflicts_error) = match git_data::conflicts(root) {
+            Ok(list) => (list, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         Self {
             stashes: git_data::stashes(root),
             tags: git_data::tags(root),
             trees: git_data::worktrees(root),
             pending: git_data::pending(root),
-            conflicts: git_data::conflicts(root),
+            conflicts,
+            conflicts_error,
         }
     }
 }
@@ -772,7 +778,7 @@ impl GitModal {
     /// An unfinished merge or the like, and the files still in conflict.
     pub(super) fn render_pending(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lists = &self.more.lists;
-        if lists.pending.is_none() && lists.conflicts.is_empty() {
+        if lists.pending.is_none() && lists.conflicts.is_empty() && lists.conflicts_error.is_none() {
             return None;
         }
         let narrow = self.more.layout == LayoutMode::Narrow;
@@ -784,7 +790,7 @@ impl GitModal {
             Some(Pending::Revert) => tr("Отмена коммита не закончена"),
             None => tr("Есть конфликты"),
         };
-        let clear = lists.conflicts.is_empty();
+        let clear = lists.conflicts.is_empty() && lists.conflicts_error.is_none();
         // In a rebase git calls the branch the commits are moved onto current.
         let (ours, theirs) = if lists.pending == Some(Pending::Rebase) {
             (tr("Весь файл из ветки, на которую переносятся коммиты"), tr("Весь файл из переносимого коммита"))
@@ -881,6 +887,9 @@ impl GitModal {
                 .border_color(warning)
                 .child(head)
                 .when(clear, |d| d.child(div().text_xs().text_color(muted).child(tr("Конфликтов не осталось, можно закончить."))))
+                .when_some(lists.conflicts_error.clone(), |d, err| {
+                    d.child(div().text_xs().text_color(warning).child(err))
+                })
                 .child(
                     v_flex()
                         .id("git-conflicts")

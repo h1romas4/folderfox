@@ -150,28 +150,67 @@ pub fn is_safe_destination(dst: &Path) -> bool {
     dst.parent().is_some_and(|p| !is_protected_dir(p))
 }
 
-impl Rule {
-    pub fn matches(&self, f: &FileFact, now: SystemTime) -> bool {
-        if !self.enabled || f.is_dir || is_partial_download(&f.name) {
+struct CompiledRule<'a> {
+    rule: &'a Rule,
+    conditions: Vec<CompiledCondition<'a>>,
+}
+
+enum CompiledCondition<'a> {
+    ExtIn(&'a [String]),
+    NameContainsLower(String),
+    NameRegex(Option<regex::Regex>),
+    MinSize(u64),
+    MaxSize(u64),
+    OlderThanDays(u64),
+}
+
+impl<'a> CompiledRule<'a> {
+    fn compile(rule: &'a Rule) -> Self {
+        let conditions = rule
+            .conditions
+            .iter()
+            .map(|c| match c {
+                Condition::ExtIn(exts) => CompiledCondition::ExtIn(exts),
+                Condition::NameContains(sub) => {
+                    CompiledCondition::NameContainsLower(sub.to_lowercase())
+                }
+                Condition::NameRegex(pat) => {
+                    CompiledCondition::NameRegex(regex::Regex::new(pat).ok())
+                }
+                Condition::MinSize(min) => CompiledCondition::MinSize(*min),
+                Condition::MaxSize(max) => CompiledCondition::MaxSize(*max),
+                Condition::OlderThanDays(days) => CompiledCondition::OlderThanDays(*days),
+            })
+            .collect();
+        Self { rule, conditions }
+    }
+
+    fn matches(&self, f: &FileFact, now: SystemTime) -> bool {
+        if !self.rule.enabled || f.is_dir || is_partial_download(&f.name) {
             return false;
         }
+        let mut name_lower: Option<String> = None;
         self.conditions.iter().all(|c| match c {
-            Condition::ExtIn(exts) => exts
+            CompiledCondition::ExtIn(exts) => exts
                 .iter()
                 .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&f.ext)),
-            Condition::NameContains(sub) => {
-                f.name.to_lowercase().contains(&sub.to_lowercase())
-            }
-            Condition::NameRegex(pat) => regex::Regex::new(pat)
-                .map(|re| re.is_match(&f.name))
-                .unwrap_or(false),
-            Condition::MinSize(min) => f.size >= *min,
-            Condition::MaxSize(max) => f.size <= *max,
-            Condition::OlderThanDays(days) => f
+            CompiledCondition::NameContainsLower(sub) => name_lower
+                .get_or_insert_with(|| f.name.to_lowercase())
+                .contains(sub.as_str()),
+            CompiledCondition::NameRegex(re) => re.as_ref().is_some_and(|r| r.is_match(&f.name)),
+            CompiledCondition::MinSize(min) => f.size >= *min,
+            CompiledCondition::MaxSize(max) => f.size <= *max,
+            CompiledCondition::OlderThanDays(days) => f
                 .modified
                 .and_then(|m| now.duration_since(m).ok())
                 .is_some_and(|age| age >= Duration::from_secs(days.saturating_mul(86_400))),
         })
+    }
+}
+
+impl Rule {
+    pub fn matches(&self, f: &FileFact, now: SystemTime) -> bool {
+        CompiledRule::compile(self).matches(f, now)
     }
 }
 
@@ -180,10 +219,32 @@ fn expand_template(tpl: &str, f: &FileFact) -> String {
         Some(i) if i > 0 => f.name.split_at(i).0,
         _ => &f.name,
     };
-    tpl.replace("{name}", stem)
-        .replace("{ext}", &f.ext)
-        .replace("{year}", &format!("{:04}", f.year))
-        .replace("{month}", &format!("{:02}", f.month))
+    let mut out = String::with_capacity(tpl.len() + stem.len());
+    let mut rest = tpl;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix("{name}") {
+            out.push_str(stem);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{ext}") {
+            out.push_str(&f.ext);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{year}") {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{:04}", f.year);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{month}") {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{:02}", f.month);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Computes a non-overwriting dry-run plan for `rules` over `files`.
@@ -193,11 +254,12 @@ pub fn build_plan(
     now: SystemTime,
     exists_on_disk: impl Fn(&Path) -> bool,
 ) -> Vec<PlannedStep> {
+    let compiled: Vec<_> = rules.iter().map(CompiledRule::compile).collect();
     let mut steps = Vec::new();
     let mut taken: HashSet<String> = HashSet::new();
 
     for f in files {
-        let Some(rule) = rules.iter().find(|r| r.matches(f, now)) else {
+        let Some(rule) = compiled.iter().find(|r| r.matches(f, now)).map(|r| r.rule) else {
             continue;
         };
         let parent = f.path.parent().unwrap_or(Path::new(""));
@@ -219,7 +281,7 @@ pub fn build_plan(
                 } else {
                     parent.join(rel)
                 };
-                if is_protected_dir(&target_dir) {
+                if target_dir.join(&f.name) == f.path || is_protected_dir(&target_dir) {
                     continue;
                 }
                 let Some(dst) = pick_free(&target_dir, &f.name, &exists_on_disk, &mut taken) else {
@@ -235,7 +297,7 @@ pub fn build_plan(
             }
             Action::Rename(tpl) => {
                 let new_name = expand_template(tpl, f);
-                if new_name.is_empty() || new_name.contains(['/', '\\']) || new_name == ".." || new_name == "." {
+                if parent.join(&new_name) == f.path || new_name.is_empty() || new_name.contains(['/', '\\']) || new_name == ".." || new_name == "." {
                     continue;
                 }
                 let Some(dst) = pick_free(parent, &new_name, &exists_on_disk, &mut taken) else {

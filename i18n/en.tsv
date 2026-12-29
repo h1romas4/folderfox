@@ -3132,3 +3132,11 @@ Alt — примерка (без записи)	Alt — preview drop (read-only)
 Владелец изменён	Owner changed
 Только для отдельных объектов на другом локальном диске без ссылок	Only available for individual items on another local drive without links
 Не удалось сменить владельца. Код: {}	Could not change owner. Code: {}
+{}; не удалось восстановить {}: {}	{}; could not restore {}: {}
+некорректный ответ API ({})	invalid API response ({})
+Ошибка FTP TYPE I: {}	FTP TYPE I failed: {}
+Недопустимая длина GLB	invalid GLB length
+{}: {}; вернуть прежний файл из {} не удалось ({}); проверьте {} и {}	{}: {}; could not restore the original from {} ({}); check {} and {}
+{}. Проверьте прежний файл в {} и {}	{}. Check the original file in {} and {}
+{}. Не удалось восстановить прежний файл из {} ({}), проверьте {} и {}	{}. Could not restore the original from {} ({}), check {} and {}
+Immich: добавление фото в альбом не подтверждено	Immich: the photo was not confirmed as added to the album

@@ -86,9 +86,7 @@ pub(crate) fn transfer(op: ops::FileOp, target: PathBuf, cx: &mut App) {
                 let _ = cx.update(|cx| {
                     // Preserve items added while the move was running.
                     let shelf = &mut cx.default_global::<ShelfGlobal>().shelf;
-                    for p in paths.iter() {
-                        shelf.remove(p);
-                    }
+                    shelf.remove_many(&paths);
                     changed(cx);
                 });
             }

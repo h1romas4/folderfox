@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-archive"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -9,6 +9,7 @@ publish = false
 string_slice = "warn"
 
 [dependencies]
+zeroize = "1"
 rarchive = "0.1"
 hadris-iso = { version = "3.0.0-rc.5", default-features = false, features = ["std", "sync"] }
 hadris-udf = { version = "3.0.0-rc.5", default-features = false, features = ["std", "sync"] }
@@ -23,6 +24,9 @@ ruzstd = "0.9.1"
 lzma-rust2 = "0.26"
 bzip2 = "0.6"
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["util", "ppmd", "bzip2", "aes256", "compress"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

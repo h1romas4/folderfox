@@ -157,8 +157,12 @@ pub fn compress_file(plain: &Path, tmp: &Path, comp: Comp, level: u32) -> Result
                 } else {
                     ruzstd::encoding::CompressionLevel::Fastest
                 };
-                ruzstd::encoding::compress(&mut input, &mut out, zl);
-                out
+                // `ruzstd::encoding::compress` unwraps on I/O errors (e.g. ENOSPC).
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ruzstd::encoding::compress(&mut input, &mut out, zl);
+                    out
+                }));
+                res.map_err(|_| "zstd compression failed (I/O error)".to_string())?
             }
             Comp::Plain => out,
         };
@@ -217,7 +221,10 @@ pub fn compress_bytes(mut data: &[u8], comp: Comp, level: u32) -> Result<Vec<u8>
             } else {
                 ruzstd::encoding::CompressionLevel::Fastest
             };
-            ruzstd::encoding::compress(&mut data, &mut out, zl);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ruzstd::encoding::compress(&mut data, &mut out, zl);
+            }))
+            .map_err(|_| "zstd compression failed".to_string())?;
         }
     }
     Ok(out)

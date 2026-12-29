@@ -31,23 +31,17 @@ pub mod memory;
 #[cfg(windows)]
 pub mod mft;
 #[cfg(windows)]
-pub mod nameindex;
-#[cfg(windows)]
 pub mod neighbours;
 #[cfg(windows)]
 pub mod netprobe;
 #[cfg(windows)]
 pub mod ownfolder;
 #[cfg(windows)]
-pub mod pkgverbs;
-#[cfg(windows)]
 pub mod propcols;
 #[cfg(windows)]
 pub mod recycle;
 #[cfg(windows)]
 pub mod removal;
-#[cfg(windows)]
-pub mod shell_window;
 #[cfg(windows)]
 pub mod sta;
 #[cfg(windows)]

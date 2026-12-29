@@ -1560,7 +1560,13 @@ impl Workspace {
             self.preview = Some(cx.new(Preview::new));
         }
         self.pins = saved.pins.clone();
-        self.recent = saved.recent.clone();
+        // Drop legacy virtual pages (e.g. `downloads:///`) saved by older versions.
+        self.recent = saved
+            .recent
+            .iter()
+            .filter(|p| crate::location::Location::parse(p).caps().has(crate::location::LocationCaps::CAN_RECENT))
+            .cloned()
+            .collect();
         let mode = ScaleMode {
             manual: session::manual_scale(saved.ui_scale, saved.ui_scale_auto),
             auto: crate::ui::auto_scale_of(window, cx),
@@ -1723,6 +1729,7 @@ impl Workspace {
         let existing = |p: PathBuf| {
             let loc = crate::location::Location::parse(&p);
             if loc.caps().has(crate::location::LocationCaps::RESTORE_AS_IS)
+                || fs::is_network(&p)
                 || p.is_dir()
                 || fs::archive::split(&p).is_some()
             {
@@ -2386,10 +2393,11 @@ impl Workspace {
         for p in self.all_panes() {
             let path = p.read(cx).path.clone();
             if let Some((account, _)) = crate::cloud_vfs::parse(&path) {
-                let rev = crate::cloud_vfs::dirty_revision_for(&account);
-                let prev = seen_accounts.get(&account).copied().unwrap_or(0);
+                let canon = crate::cloud_vfs::canonical(&account);
+                let rev = crate::cloud_vfs::dirty_revision_for(&canon);
+                let prev = seen_accounts.get(&canon).copied().unwrap_or(0);
                 if rev != prev {
-                    updated.insert(account, rev);
+                    updated.insert(canon, rev);
                     p.update(cx, |pane, cx| pane.reload(cx));
                 }
             } else if crate::cloud_vfs::is_cloud(&path) {
@@ -2451,8 +2459,8 @@ impl Workspace {
     }
 
     /// Reads again every pane that shows something a finished operation changed.
-    fn reload_touched_panes(&self, done: &[ops::Touched], cx: &mut Context<Self>) {
-        self.tell_disk_views(done.iter().flat_map(|t| t.folders()).collect(), cx);
+    fn reload_touched_panes(&self, done: &[std::sync::Arc<ops::Touched>], cx: &mut Context<Self>) {
+        self.tell_disk_views(done.iter().flat_map(|t| t.folders()), cx);
         for p in self.all_panes() {
             let (cur, bin) = {
                 let pr = p.read(cx);
@@ -2467,7 +2475,7 @@ impl Workspace {
     }
 
     /// The open disk analyzers look at these folders again.
-    fn tell_disk_views(&self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn tell_disk_views<'a>(&self, dirs: impl Iterator<Item = &'a PathBuf> + Clone, cx: &mut Context<Self>) {
         for p in self.all_panes() {
             if let Some(view) = p.read(cx).disk_view().cloned() {
                 view.update(cx, |v, cx| v.changed(dirs.clone(), cx));
@@ -2489,7 +2497,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
-                    this.tell_disk_views(done.affected_dirs.to_vec(), cx);
+                    this.tell_disk_views(done.affected_dirs.iter(), cx);
                     window.push_notification(done.message, cx);
                 }
                 Err(e) => window.push_notification(crate::i18n::say(&e), cx),
@@ -2510,7 +2518,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
-                    this.tell_disk_views(done.affected_dirs.to_vec(), cx);
+                    this.tell_disk_views(done.affected_dirs.iter(), cx);
                     window.push_notification(done.message, cx);
                 }
                 Err(e) => window.push_notification(crate::i18n::say(&e), cx),
@@ -4727,13 +4735,28 @@ impl Workspace {
                 *owner = None;
             }
         }
-        let pending = jobs.iter().find(|j| j.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        let pending = jobs.iter().find_map(|job| {
+            let password = job.password_prompt();
+            (password.is_some() || job.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+                .then_some((job, password))
+        });
         let mine = window.window_handle().window_id();
         let claimed = pending.is_some() && {
             let mut owner = ASKING_CONFLICT.lock().unwrap_or_else(|e| e.into_inner());
             owner.is_none() && owner.replace(mine).is_none()
         };
-        if let Some(job) = pending.filter(|_| claimed) {
+        if let Some((job, password)) = pending.filter(|_| claimed) {
+            if let Some((label, retry)) = password {
+                let job = job.clone();
+                pane::archive_password_dialog(label, retry, window, cx, move |answer, _, _| {
+                    match answer {
+                        Some(password) => job.answer_password(password),
+                        None => job.request_cancel(),
+                    }
+                    *ASKING_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                });
+                return;
+            }
             let name = job.asking.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
             let deleting = job.delete_question.load(std::sync::atomic::Ordering::Acquire);
             // Read by the job's thread before it asked.
@@ -7134,18 +7157,28 @@ fn cycle_region_index(current: Option<usize>, len: usize, forward: bool) -> Opti
 fn list_subdirectories(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let read = std::fs::read_dir(dir)
         .map_err(|e| trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]))?;
-    let mut dirs = Vec::new();
-    for entry in read.flatten() {
-        let path = entry.path();
+    let dirs = read.flatten().filter_map(|entry| {
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir())
             || entry.metadata().is_ok_and(|m| m.is_dir());
-        if is_dir {
-            dirs.push(path);
+        is_dir.then(|| entry.path())
+    });
+    Ok(first_sibling_dirs(dirs))
+}
+
+/// Retain only the smallest display names. Enumeration order breaks ties
+/// exactly as in a stable sort, including ties across the menu cutoff.
+fn first_sibling_dirs(dirs: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    const LIMIT: usize = 1000;
+    let mut best = Vec::new();
+    for (order, path) in dirs.enumerate() {
+        best.push((fs::display_name(&path).to_lowercase(), order, path));
+        if best.len() == 2 * LIMIT {
+            best.select_nth_unstable(LIMIT);
+            best.truncate(LIMIT);
         }
     }
-    dirs.sort_by_key(|p| fs::display_name(p).to_lowercase());
-    dirs.truncate(1000);
-    Ok(dirs)
+    best.sort_unstable();
+    best.into_iter().take(LIMIT).map(|(_, _, path)| path).collect()
 }
 
 /// Collapses intermediate ancestor crumbs into `"…"` on narrow windows while

@@ -769,7 +769,7 @@ impl FilePane {
     /// events (inotify IN_OPEN: our own list_dir, previews, thumbnails) are
     /// ignored: they used to trigger a reload that opened the folder again.
     fn watch(&mut self, cx: &mut Context<Self>) {
-        if self.loc.is_trash() {
+        if !self.loc.is_on_disk() {
             // The Recycle Bin has no usable watcher; `watch_trash` polls a
             // lightweight signature instead.
             self._watcher = None;

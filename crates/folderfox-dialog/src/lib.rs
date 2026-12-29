@@ -5,8 +5,8 @@
 //! Each COM instance wraps Windows' real `comdlg32.dll` dialog directly
 //! (bypassing our own HKCU registration) and mirrors every setup call onto it.
 //! On `Show`:
-//! - If the app did NOT add custom controls (`IFileDialogCustomize`) and
-//!   `folderfox.exe` answers over the Named Pipe, FolderFox's picker handles it.
+//! - FolderFox's picker can handle dialogs without custom controls or active
+//!   event subscriptions when `folderfox.exe` answers over the Named Pipe.
 //! - Otherwise, Windows' own pre-configured dialog is shown seamlessly!
 
 #![allow(non_snake_case)]
@@ -46,7 +46,7 @@ mod com {
         BOOL, GUID, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, Result, implement, s, w,
     };
 
-    use crate::proto::{DialogFilter, DialogMode, DialogRequest};
+    use crate::proto::{DialogFilter, DialogMode, DialogRequest, DialogResponse};
 
     type DllGetClassObjectFn =
         unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -151,8 +151,55 @@ mod com {
         default_folder: Option<String>,
         file_name: String,
         customized: bool,
+        event_cookies: std::collections::HashSet<u32>,
         properties: Option<IPropertyStore>,
         result: Option<Vec<String>>,
+    }
+
+    impl State {
+        fn needs_native_dialog(&self) -> bool {
+            // Only the native dialog can deliver callbacks such as OnFileOk vetoes.
+            self.customized || !self.event_cookies.is_empty()
+        }
+
+        fn accept_picker_result(&mut self, response: DialogResponse) -> bool {
+            // The IPC wait pumps host messages. Advise can run during that wait.
+            if self.needs_native_dialog() {
+                return false;
+            }
+            self.type_index = response.filter_index.max(1);
+            self.result = Some(response.paths);
+            true
+        }
+    }
+
+    #[test]
+    fn event_sinks_require_native_dialog_until_last_unadvise() {
+        let mut state = State::default();
+        assert!(!state.needs_native_dialog());
+        state.event_cookies.extend([7, 42]);
+        assert!(state.needs_native_dialog());
+        state.event_cookies.remove(&7);
+        assert!(state.needs_native_dialog());
+        state.event_cookies.remove(&42);
+        assert!(!state.needs_native_dialog());
+        state.customized = true;
+        assert!(state.needs_native_dialog());
+    }
+
+    #[test]
+    fn late_subscription_prevents_accepting_an_unvalidated_picker_result() {
+        let mut state = State { type_index: 1, ..Default::default() };
+        assert!(!state.needs_native_dialog());
+        let response = DialogResponse { cancelled: false, paths: vec!["file.txt".into()], filter_index: 2 };
+        state.event_cookies.insert(7);
+        assert!(!state.accept_picker_result(response.clone()));
+        assert_eq!(state.type_index, 1);
+        assert!(state.result.is_none());
+        state.event_cookies.remove(&7);
+        assert!(state.accept_picker_result(response));
+        assert_eq!(state.type_index, 2);
+        assert_eq!(state.result.unwrap(), ["file.txt"]);
     }
 
     /// What only the thread that made the dialog touches. The class is
@@ -230,8 +277,9 @@ mod com {
 
     impl IModalWindow_Impl for Dialog_Impl {
         fn Show(&self, hwndowner: HWND) -> Result<()> {
-            let customized = self.st.borrow().customized;
-            if !customized {
+            self.st.borrow_mut().result = None;
+            let native = self.st.borrow().needs_native_dialog();
+            if !native {
                 // A panic must never unwind through the COM boundary into the host app.
                 let req = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_request(hwndowner))).ok();
                 if !hwndowner.is_invalid() {
@@ -250,14 +298,12 @@ mod com {
                     if resp.cancelled || resp.paths.is_empty() {
                         return Err(windows::core::Error::from(ERROR_CANCELLED));
                     }
-                    let mut st = self.st.borrow_mut();
-                    st.type_index = resp.filter_index.max(1);
-                    st.result = Some(resp.paths);
-                    return Ok(());
+                    if self.st.borrow_mut().accept_picker_result(resp) {
+                        return Ok(());
+                    }
                 }
             }
             // Fallback: show Windows' real pre-configured dialog.
-            self.st.borrow_mut().result = None;
             unsafe { self.real.Show(Some(hwndowner)) }
         }
     }
@@ -296,10 +342,14 @@ mod com {
             unsafe { self.real.GetFileTypeIndex() }
         }
         fn Advise(&self, pfde: Ref<'_, IFileDialogEvents>) -> Result<u32> {
-            unsafe { self.real.Advise(pfde.as_ref()) }
+            let cookie = unsafe { self.real.Advise(pfde.as_ref()) }?;
+            self.st.borrow_mut().event_cookies.insert(cookie);
+            Ok(cookie)
         }
         fn Unadvise(&self, dwcookie: u32) -> Result<()> {
-            unsafe { self.real.Unadvise(dwcookie) }
+            unsafe { self.real.Unadvise(dwcookie) }?;
+            self.st.borrow_mut().event_cookies.remove(&dwcookie);
+            Ok(())
         }
         fn SetOptions(&self, fos: FILEOPENDIALOGOPTIONS) -> Result<()> {
             self.st.borrow_mut().options = fos;

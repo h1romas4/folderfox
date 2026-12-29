@@ -1904,3 +1904,19 @@ mod embedded_tool_tests {
         });
     }
 }
+
+#[core::prelude::v1::test]
+fn sibling_dirs_match_stable_sort_across_cutoff() {
+    for n in [0, 1, 100, 999, 1000, 1001, 4096] {
+        let paths: Vec<_> = (0..n)
+            .map(|i| {
+                let name = ["Été", "ÉTÉ", "ЛИСА", "лиса", "fox", "FOX"][i % 6];
+                PathBuf::from(format!("parent-{i}/{name}"))
+            })
+            .collect();
+        let mut expected = paths.clone();
+        expected.sort_by_key(|p| fs::display_name(p).to_lowercase());
+        expected.truncate(1000);
+        assert_eq!(first_sibling_dirs(paths.into_iter()), expected);
+    }
+}

@@ -483,8 +483,9 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
                     }
                 }
             }
-            let new_frame = !render.is_null()
-                && shared.redraw.swap(false, Ordering::Relaxed)
+            // Audio-only playback must consume the initial redraw request too.
+            let new_frame = shared.redraw.swap(false, Ordering::Relaxed)
+                && !render.is_null()
                 && (api.render_update)(render) & UPDATE_FRAME != 0;
             let resized = shared.resized.swap(false, Ordering::Relaxed);
             if video && !render.is_null() && (new_frame || resized) {

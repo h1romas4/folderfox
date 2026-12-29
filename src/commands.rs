@@ -391,6 +391,9 @@ pub fn availability(id: &str, ctx: &CommandCtx) -> Availability {
 
         // Dual-pane and split commands.
         "MoveToOther" => {
+            if ctx.in_trash {
+                return Availability::Disabled(REASON_NO_TRASH_CLIPBOARD);
+            }
             if !ctx.has_other_pane {
                 return Availability::Disabled(REASON_NEED_DUAL);
             }

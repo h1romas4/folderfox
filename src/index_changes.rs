@@ -26,8 +26,25 @@ pub const MAX_ENTRIES: usize = 300_000;
 /// Comparison key of a path or name: case-insensitive on Windows, where
 /// `/` and `\` are the same separator.
 pub fn key(s: &str) -> String {
-    let t = s.trim_end_matches(['/', '\\']);
+    let t = trimmed_key(s);
     if cfg!(windows) { t.replace('/', "\\").to_lowercase() } else { t.to_string() }
+}
+
+fn trimmed_key(s: &str) -> &str {
+    if cfg!(windows) {
+        s.trim_end_matches(['/', '\\'])
+    } else {
+        s.trim_end_matches('/')
+    }
+}
+
+#[cfg(windows)]
+use self::key as child_key;
+#[cfg(not(windows))]
+use self::trimmed_key as child_key;
+
+pub(crate) fn sort_children(children: &mut [Child]) {
+    children.sort_by(|a, b| child_key(&a.name).cmp(&child_key(&b.name)));
 }
 
 fn path_key(p: &Path) -> String {
@@ -58,8 +75,8 @@ pub struct DirState {
 impl DirState {
     fn has_child(&self, name: &str) -> bool {
         let Some(list) = &self.children else { return false };
-        let k = key(name);
-        list.binary_search_by(|c| key(&c.name).cmp(&k)).is_ok()
+        let k = child_key(name);
+        list.binary_search_by(|c| child_key(&c.name).cmp(&k)).is_ok()
     }
 }
 
@@ -67,7 +84,7 @@ impl DirState {
 #[cfg(test)]
 pub type Lister<'a> = dyn Fn(&Path) -> Option<(i64, Vec<Child>)> + 'a;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Changes {
     /// Build time (seconds) of the index this layer belongs to.
     pub built: u64,
@@ -155,7 +172,7 @@ impl Changes {
                 Some((m, mut ch)) => {
                     // Excluded and system entries stay out, as in the snapshot.
                     ch.retain(|c| !skip(&d.join(&c.name)));
-                    ch.sort_by_key(|c| key(&c.name));
+                    sort_children(&mut ch);
                     (m, Some(ch))
                 }
                 None => (GONE, None),
@@ -251,6 +268,24 @@ pub fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_order_and_lookup_match_owned_keys() {
+        let names = ["z", "a\\", "A", "a/\\/", "a", "a/b", "İ", "é", "\\/"];
+        let mut children: Vec<_> = names.iter().enumerate()
+            .map(|(i, name)| Child { name: name.to_string(), is_dir: i % 2 == 0 })
+            .collect();
+        let mut expected = children.clone();
+        expected.sort_by_key(|c| key(&c.name));
+        sort_children(&mut children);
+        assert_eq!(children, expected);
+
+        let state = DirState { children: Some(children), ..Default::default() };
+        for query in names.into_iter().chain(["", "a\\b", "A/B/", "É", "z\\", "missing"]) {
+            let found = expected.iter().any(|c| key(&c.name) == key(query));
+            assert_eq!(state.has_child(query), found, "{query:?}");
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("folderfox-changes-{name}-{}", std::process::id()));

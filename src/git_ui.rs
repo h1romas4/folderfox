@@ -3,7 +3,6 @@
 
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::cell::Cell;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,6 +22,7 @@ use gpui_kit::*;
 use crate::git_data;
 use crate::i18n::{tr, trf};
 
+mod branches;
 mod more;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,8 +78,15 @@ pub(crate) fn normalize_remote_url(raw: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix("ssh://").or_else(|| s.strip_prefix("git://")) {
         let (host_auth, path) = rest.split_once('/')?;
         let host_port = host_auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_auth);
-        // Strip non-HTTP SSH port (e.g. `gitlab.com:2222` -> `gitlab.com`).
-        let host = host_port.split(':').next().unwrap_or(host_port);
+        // Strip non-HTTP SSH port (e.g. `gitlab.com:2222` -> `gitlab.com`), keeping IPv6 brackets intact.
+        let host = if let Some(after_open) = host_port.strip_prefix('[') {
+            after_open
+                .split_once(']')
+                .map(|(ip, _)| format!("[{ip}]"))
+                .unwrap_or_else(|| host_port.to_string())
+        } else {
+            host_port.split(':').next().unwrap_or(host_port).to_string()
+        };
         let path = clean_path(path);
         if host.is_empty() || path.is_empty() {
             return None;
@@ -181,6 +188,30 @@ fn git_timeout(args: &[&str]) -> Duration {
     }
 }
 
+type CapturedPipe = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<std::io::Result<()>>);
+
+fn capture_pipe(mut pipe: impl std::io::Read + Send + 'static) -> CapturedPipe {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let data = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::downgrade(&data);
+    std::thread::spawn(move || {
+        let mut buf = [0; 16384];
+        let result = loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let Some(out) = output.upgrade() else { return };
+                    out.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    (data, rx)
+}
+
 /// Runs `cmd` with captured output. When `timeout` is `Some`, kills the child
 /// if it exceeds the limit (used for read-only queries so mutating commands
 /// like `add`/`commit`/`checkout` are never aborted mid-write).
@@ -189,24 +220,8 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Option<Duration>) -> 
     let mut child = cmd
         .spawn()
         .map_err(|e| trf("git не найден: {}", &[&crate::i18n::say(&e)]))?;
-    let stdout_rx = child.stdout.take().map(|mut pipe| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-        rx
-    });
-    let stderr_rx = child.stderr.take().map(|mut pipe| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
-        rx
-    });
+    let stdout_rx = child.stdout.take().map(capture_pipe);
+    let stderr_rx = child.stderr.take().map(capture_pipe);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -229,17 +244,19 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Option<Duration>) -> 
     };
     // Bound pipe drain too: a background hook child may have inherited stdout/stderr.
     // When git itself exited with success, never turn a lingering hook pipe into a timeout error.
-    let recv_pipe = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| -> Result<Vec<u8>, String> {
-        let Some(rx) = rx else { return Ok(Vec::new()) };
+    let recv_pipe = |pipe: Option<CapturedPipe>| -> Result<Vec<u8>, String> {
+        let Some((bytes, done)) = pipe else { return Ok(Vec::new()) };
         let left = match timeout {
             Some(t) => t.saturating_sub(started.elapsed()).max(Duration::from_millis(200)),
             None => Duration::from_secs(2),
         };
-        match rx.recv_timeout(left) {
-            Ok(buf) => Ok(buf),
-            Err(_) if timeout.is_none() && status.success() => Ok(Vec::new()),
-            Err(_) => Err(tr("Команда git превысила время ожидания и была остановлена").to_string()),
+        match done.recv_timeout(left) {
+            Ok(Ok(())) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if status.success() => {}
+            Ok(Err(e)) => return Err(e.to_string()),
+            _ => return Err(tr("Команда git превысила время ожидания и была остановлена").to_string()),
         }
+        Ok(std::mem::take(&mut *bytes.lock().unwrap_or_else(|e| e.into_inner())))
     };
     let stdout = recv_pipe(stdout_rx)?;
     let stderr = recv_pipe(stderr_rx)?;
@@ -293,7 +310,9 @@ fn git_read_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 }
 
 /// Parses `git status --porcelain=v1 -z -uall` output into (staged, unstaged).
-pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChange>) {
+/// Refuse the listing if its paths cannot be represented by the panel's
+/// string-based diff and staging APIs. A lossy path may name a different file.
+pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> Result<(Vec<FileChange>, Vec<FileChange>), String> {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut fields = bytes.split(|b| *b == 0);
@@ -303,7 +322,7 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
         }
         let x = rec[0] as char;
         let y = rec[1] as char;
-        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let path = std::str::from_utf8(&rec[3..]).map_err(|_| tr("путь не в UTF-8").to_string())?.to_owned();
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             fields.next(); // consume original path
         }
@@ -325,15 +344,18 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
             unstaged.push(FileChange { status: y, path, untracked: false });
         }
     }
-    (staged, unstaged)
+    Ok((staged, unstaged))
 }
 
 pub fn inspect_repo(dir: &Path) -> Result<Option<RepoSummary>, String> {
     if !dir.ancestors().any(|a| a.join(".git").exists()) {
         return Ok(None);
     }
-    let root = match git_run(dir, &["rev-parse", "--show-toplevel"], true) {
-        Ok(s) => PathBuf::from(s.trim()),
+    let root = match git_read_bytes(dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(raw) => {
+            let path = std::str::from_utf8(&raw).map_err(|_| tr("путь не в UTF-8").to_string())?;
+            PathBuf::from(path.strip_suffix('\n').unwrap_or(path))
+        }
         Err(e) if crate::gitcmd::auto_query_allowed(dir) && e == tr("Команда git превысила время ожидания и была остановлена") => {
             return Err(e);
         }
@@ -357,7 +379,7 @@ pub fn inspect_repo(dir: &Path) -> Result<Option<RepoSummary>, String> {
     // An untrusted repository is still summarised so the trust banner shows.
     let (staged, unstaged) = if crate::gitcmd::auto_query_allowed(&root) {
         let raw = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", crate::gitcmd::IGNORE_SUBMODULES])?;
-        parse_porcelain_z(&raw)
+        parse_porcelain_z(&raw)?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1239,7 +1261,7 @@ impl GitModal {
             (room - crate::ui::sf(56.)).max(crate::ui::sf(120.))
         });
         let has_staged = !staged.is_empty();
-        let no_conflicts = self.more.lists.conflicts.is_empty();
+        let no_conflicts = self.more.lists.conflicts.is_empty() && self.more.lists.conflicts_error.is_none();
         let has_unstaged = !unstaged.is_empty();
 
         let files_box = v_flex()
@@ -1536,16 +1558,7 @@ impl GitModal {
     fn render_branches_tab(&self, repo: &RepoSummary, room: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, secondary) = (theme.muted_foreground, theme.border, theme.secondary);
-        let local_names: Vec<String> = repo.branches.iter().map(|b| b.name.clone()).collect();
-        let extra_remotes: Vec<String> = repo
-            .remotes
-            .iter()
-            .filter(|r| {
-                let short = r.split_once('/').map(|(_, s)| s).unwrap_or(r);
-                !local_names.iter().any(|l| l == short)
-            })
-            .cloned()
-            .collect();
+        let extra_remotes = branches::extra_remotes(repo.branches.iter().map(|b| b.name.as_str()), &repo.remotes);
 
         v_flex()
             .gap_2()
@@ -2006,18 +2019,21 @@ impl Render for GitModal {
                         .on_click(cx.listener(|this, _, _, cx| {
                             let dir = this.dir.clone();
                             cx.spawn(async move |this, cx| {
-                                let done = cx
+                                let res = cx
                                     .background_spawn(async move {
                                         let _activity = crate::ops::acquire_activity();
-                                        crate::gitcmd::trust(&dir).is_ok()
+                                        crate::gitcmd::trust(&dir)
                                     })
                                     .await;
-                                if done {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.refresh(cx);
-                                        cx.notify();
-                                    });
-                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(()) => this.refresh(cx),
+                                        Err(e) => {
+                                            *this.status_line.lock().unwrap_or_else(|e| e.into_inner()) = (e.to_string(), true);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
                             })
                             .detach();
                         })),
@@ -2199,6 +2215,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn successful_read_preserves_output_when_a_descendant_holds_the_pipe() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf result; sleep 1 &"]);
+        let out = run_git_output(cmd, Some(std::time::Duration::from_millis(300))).unwrap();
+        assert_eq!(out.stdout, b"result");
+        assert!(out.status.success());
+    }
+
+    #[test]
     fn a_hung_git_command_is_killed_after_the_timeout() {
         let cmd = if cfg!(windows) {
             let mut c = std::process::Command::new("ping");
@@ -2269,10 +2295,18 @@ mod tests {
     }
 
     #[test]
+    fn refuses_non_utf8_git_paths_before_exposing_actions() {
+        assert!(parse_porcelain_z(b"?? a-\xff\0?? a-\xef\xbf\xbd\0").is_err());
+        assert!(parse_porcelain_z(b"R  a-\xff\0old\0").is_err());
+        let (_, changes) = parse_porcelain_z(b"?? a-\xef\xbf\xbd\0").unwrap();
+        assert_eq!(changes[0].path, "a-�");
+    }
+
+    #[test]
     fn parses_porcelain_z_changes() {
         let raw = b"M  src/main.rs\0 M src/pane.rs\0MM Cargo.toml\0?? new.txt\0R  new_name.rs\0old_name.rs\0!! target/\0";
-        let (staged, unstaged) = parse_porcelain_z(raw);
-        assert_eq!(parse_porcelain_z(b"UU a\0AA b\0DU c\0UD d\0DD e\0"), (vec![], vec![]));
+        let (staged, unstaged) = parse_porcelain_z(raw).unwrap();
+        assert_eq!(parse_porcelain_z(b"UU a\0AA b\0DU c\0UD d\0DD e\0").unwrap(), (vec![], vec![]));
         assert_eq!(staged.len(), 3);
         assert_eq!(staged[0], FileChange { status: 'M', path: "src/main.rs".into(), untracked: false });
         assert_eq!(staged[1], FileChange { status: 'M', path: "Cargo.toml".into(), untracked: false });
@@ -2287,7 +2321,7 @@ mod tests {
     fn parses_worktree_renames_and_intent_to_add() {
         // ` R new\0old\0` is a worktree rename (the old path must be consumed),
         // ` A` is an intent-to-add file from `git add -N`.
-        let (staged, unstaged) = parse_porcelain_z(b" R new_name.rs\0old_name.rs\0 A intent.txt\0");
+        let (staged, unstaged) = parse_porcelain_z(b" R new_name.rs\0old_name.rs\0 A intent.txt\0").unwrap();
         assert!(staged.is_empty(), "staged: {staged:?}");
         assert_eq!(
             unstaged,
@@ -2297,7 +2331,7 @@ mod tests {
             ]
         );
         // A copy in the worktree consumes its source the same way.
-        let (staged, unstaged) = parse_porcelain_z(b" C copy.rs\0source.rs\0 R moved.rs\0from.rs\0");
+        let (staged, unstaged) = parse_porcelain_z(b" C copy.rs\0source.rs\0 R moved.rs\0from.rs\0").unwrap();
         assert!(staged.is_empty());
         assert_eq!(
             unstaged,

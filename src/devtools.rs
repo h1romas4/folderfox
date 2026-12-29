@@ -319,8 +319,15 @@ fn spawn_in_terminal(program: &str, args: &[std::ffi::OsString]) -> Result<(), S
     ];
     let env_term = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty());
     let mut order: Vec<(String, Vec<&str>)> = Vec::new();
-    if let Some(t) = env_term {
-        order.push((t, vec!["-e"]));
+    let env_parts = env_term.as_deref().map(crate::ops::split_command).unwrap_or_default();
+    if let Some((bin, args)) = env_parts.split_first() {
+        let flags = candidates.iter().find(|(name, _)| std::path::Path::new(bin).ends_with(name))
+            .map_or(&["-e"][..], |(_, args)| *args);
+        let mut options = args.iter().map(String::as_str).collect::<Vec<_>>();
+        if !options.ends_with(flags) {
+            options.extend_from_slice(flags);
+        }
+        order.push((bin.clone(), options));
     }
     for (bin, flag) in candidates {
         if in_path(bin).is_some() {

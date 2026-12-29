@@ -444,8 +444,10 @@ fn remove_copied(
                 break;
             }
             let s = at(src, &rel);
-            if std::fs::symlink_metadata(&s).is_ok_and(|m| m.is_dir()) && std::fs::remove_dir(&s).is_err() {
-                out.left += 1;
+            match std::fs::symlink_metadata(&s) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(m) if m.is_dir() && std::fs::remove_dir(&s).is_ok() => {}
+                _ => out.left += 1,
             }
         }
     }
@@ -470,8 +472,7 @@ fn signal(pid: u32, sig: i32) {
 
 #[cfg(target_os = "linux")]
 pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
 
     if job.cancel.load(Ordering::Relaxed) {
         return Err(tr("отменено").into());
@@ -480,11 +481,11 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         return Ok(Moved::NotDone);
     }
     let Some(dir) = target.parent() else { return Ok(Moved::NotDone) };
-    // Short: the name of the target may already be as long as names can be.
-    let part = dir.join(format!(".folderfox-{}-{}.mv-part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    if std::fs::symlink_metadata(&part).is_ok() {
-        return Ok(Moved::NotDone);
-    }
+    // Keep an absent cp target inside an exclusively created private directory.
+    // The guard owns staging through cancellation, retries and final publication.
+    let staging = tempfile::Builder::new().prefix(".folderfox-move-").tempdir_in(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let part = staging.path().join("data");
     // Pause waits here, cancel stops (`proceed`), also inside a big folder.
     // The stamps tell later what did not change while it was copied.
     let Some((before, stamps)) = survey(src, &|| !job.proceed()) else {
