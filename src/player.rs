@@ -103,7 +103,7 @@ fn candidates() -> Vec<PathBuf> {
                 names.extend(files.iter().map(|f| dir.join(f)));
             }
         }
-    } else {
+    } else if !cfg!(target_os = "macos") {
         names.extend(["libmpv.so.2", "libmpv.so.1", "libmpv.so"].iter().map(PathBuf::from));
     }
     names

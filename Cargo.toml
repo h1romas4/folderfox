@@ -134,6 +134,17 @@ zbus = "6"
 wl-clipboard-rs = "0.9"
 x11rb = "0.14"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Finder Trash, file URLs on the pasteboard and profile secrets in Keychain.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSData", "NSEnumerator", "NSError", "NSFileManager", "NSString", "NSURL",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace",
+] }
+security-framework = "3"
+
 [target.'cfg(windows)'.dependencies]
 folderfox-win = { path = "crates/folderfox-win" }
 folderfox-dialog = { path = "crates/folderfox-dialog" }

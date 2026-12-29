@@ -6684,6 +6684,7 @@ pub(crate) fn present_user_window(window: &mut Window) {
     window.activate_window();
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn show_existing_window(cx: &mut App) {
     present_request_specs(Vec::new(), false, cx);
 }

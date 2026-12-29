@@ -1,7 +1,9 @@
 //! Programs of a developer: code editors and terminals found on this
 //! computer, and starting the editor chosen in the settings.
 
-use std::path::{Path, PathBuf};
+#[cfg(any(test, not(target_os = "macos")))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::i18n::{tr, trf};
 
@@ -18,6 +20,7 @@ fn quoted(p: &Path) -> String {
     if p.contains(char::is_whitespace) { format!("\"{p}\"") } else { p.into_owned() }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(p) else { return false };
     if !meta.is_file() {
@@ -35,6 +38,7 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 /// Full path of an executable program in an explicit `PATH`-style search list.
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn find_in_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_var)
         .filter(|d| d.is_absolute())
@@ -43,6 +47,7 @@ pub(crate) fn find_in_path(name: &str, path_var: &std::ffi::OsStr) -> Option<Pat
 }
 
 /// Full path of an executable program in PATH.
+#[cfg(not(target_os = "macos"))]
 pub fn in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     find_in_path(name, &path)
@@ -51,7 +56,7 @@ pub fn in_path(name: &str) -> Option<PathBuf> {
 /// On Linux, `/sbin/zed` and `/usr/sbin/zed` are the OpenZFS Event Daemon,
 /// NOT the Zed code editor. Reject `sbin` paths and verify the binary belongs
 /// to the real Zed editor.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 fn is_real_zed_editor(path: &Path) -> bool {
     let s = path.to_string_lossy();
     if s.starts_with("/sbin/") || s.starts_with("/usr/sbin/") || s.contains("/sbin/") {
@@ -84,7 +89,7 @@ fn is_real_zed_editor(path: &Path) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn has_flatpak_app(app_id: &str) -> bool {
     if in_path("flatpak").is_none() {
         return false;
@@ -123,7 +128,11 @@ pub fn editors() -> Vec<Tool> {
         }
         out
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        vec![Tool { name: "TextEdit".into(), command: "/usr/bin/open -b com.apple.TextEdit {path}".into() }]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         const KNOWN: [(&str, &str); 27] = [
             ("VS Code", "code"),
@@ -211,7 +220,11 @@ pub fn terminals() -> Vec<Tool> {
         }
         out
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        vec![tool("Terminal", "/usr/bin/open -b com.apple.Terminal {dir}".into())]
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         const KNOWN: [(&str, &str, &str); 18] = [
             ("kitty", "kitty", "--directory"),
@@ -245,6 +258,11 @@ pub fn terminals() -> Vec<Tool> {
 
 /// What a command is called in a menu: the known name, else the program.
 pub fn name_of(command: &str) -> String {
+    match command {
+        "/usr/bin/open -b com.apple.TextEdit {path}" => return "TextEdit".into(),
+        "/usr/bin/open -b com.apple.Terminal {dir}" => return "Terminal".into(),
+        _ => {}
+    }
     let parts = crate::ops::split_command(command);
     if parts.first().map(String::as_str) == Some("flatpak")
         && parts.get(1).map(String::as_str) == Some("run")
@@ -298,7 +316,7 @@ fn is_tui_editor(program: &str) -> bool {
 }
 
 /// Spawns `program` + `args` inside the first available Linux terminal emulator.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn spawn_in_terminal(program: &str, args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let candidates: &[(&str, &[&str])] = &[
@@ -369,9 +387,16 @@ fn editor_args(command: &str, targets: &[PathBuf]) -> Option<(String, Vec<std::f
 }
 
 pub fn open_editor(command: &str, targets: &[PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if command == "/usr/bin/open -b com.apple.TextEdit {path}" {
+        return crate::macos::open(&["-b", "com.apple.TextEdit"], targets);
+    }
     let (program, args) = editor_args(command, targets).ok_or_else(|| tr("Редактор не задан").to_string())?;
     #[cfg(not(windows))]
     if is_tui_editor(&program) {
+        #[cfg(target_os = "macos")]
+        return Err(tr("Выберите графический редактор или укажите команду терминала.").into());
+        #[cfg(not(target_os = "macos"))]
         return spawn_in_terminal(&program, &args);
     }
     let mut c = std::process::Command::new(&program);
@@ -406,6 +431,8 @@ mod tests {
 
     #[test]
     fn editors_are_called_by_name() {
+        assert_eq!(name_of("/usr/bin/open -b com.apple.TextEdit {path}"), "TextEdit");
+        assert_eq!(name_of("/usr/bin/open -b com.apple.Terminal {dir}"), "Terminal");
         assert_eq!(name_of(r#""C:\Program Files\Microsoft VS Code\Code.exe" -n"#), "VS Code");
         assert_eq!(name_of("zeditor"), "Zed");
         assert_eq!(name_of("/usr/bin/nvim-qt"), "nvim-qt");

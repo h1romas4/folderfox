@@ -1,9 +1,9 @@
-//! "Open with" on Linux: MIME lookup and freedesktop desktop entries.
+//! "Open with" via desktop entries, Windows associations or Launch Services.
 //!
 //! Everything here is plain std (no UI). Parsing and Exec expansion are pure
 //! functions so they can be tested; scanning and launching touch the system.
 
-#![cfg_attr(windows, allow(dead_code))]
+#![cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -344,6 +344,9 @@ pub fn mime_of(path: &Path) -> String {
 }
 
 fn xdg_mime(path: &Path) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
     use std::process::{Command, Stdio};
     // An absolute path never looks like an option.
     let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
@@ -553,7 +556,9 @@ fn ranked(db: &Db, mime: &str) -> Vec<DesktopApp> {
 pub fn apps_for(path: &Path) -> Vec<DesktopApp> {
     #[cfg(windows)]
     return registered(&extension(path));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return crate::macos::apps_for(path);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     apps_for_mime(&mime_of(path))
 }
 
@@ -686,7 +691,7 @@ fn extension(path: &Path) -> String {
 /// Every installed application by name, for "Another application" (Linux;
 /// Windows has its own dialog).
 pub fn all_apps() -> Vec<DesktopApp> {
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         return Vec::new();
     }
     let mut apps = db().apps.clone();
@@ -718,6 +723,11 @@ pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
 
 /// Starts `app` with `files`. Terminal apps run inside `$TERMINAL -e`.
 pub fn launch(app: &DesktopApp, files: &[PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if app.exec.is_empty() {
+        let bundle = app.path.to_str().filter(|_| app.path.is_absolute()).ok_or_else(|| crate::i18n::tr("Недопустимый путь"))?;
+        return crate::macos::open(&["-a", bundle], files);
+    }
     #[cfg(windows)]
     if app.exec.is_empty() {
         let ext = files.first().map(|f| extension(f)).unwrap_or_default();

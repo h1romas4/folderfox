@@ -5197,9 +5197,9 @@ impl SettingsView {
             .child(self.settings_card("Файловые операции и очередь дисков", ops_body, cx))
             .child(self.settings_card("Обновления", updates_body, cx))
             .child(self.settings_card("Перенос настроек", self.render_transfer(cx), cx))
-            .child(self.settings_card("Фоновый режим", tray_body, cx))
+            .when(!cfg!(target_os = "macos"), |v| v.child(self.settings_card("Фоновый режим", tray_body, cx)))
             .children(win_card)
-            .child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx))
+            .when(!cfg!(target_os = "macos"), |v| v.child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx)))
             .child(self.settings_card("Диагностика", tools_body, cx))
             .child(self.related(
                 &[(Page::Workspace, "своё или системное меню"), (Page::About, "версия и отчёт о проблеме")],

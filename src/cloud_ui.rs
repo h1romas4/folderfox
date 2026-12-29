@@ -18,6 +18,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
+#[cfg(target_os = "linux")]
+use crate::linux_vault as platform_vault;
+#[cfg(target_os = "macos")]
+use crate::macos_vault as platform_vault;
 use std::collections::{HashMap, HashSet};
 
 fn profiles_file() -> Option<PathBuf> {
@@ -60,11 +64,11 @@ fn protect_for_disk(id: &str, secret: &str) -> Result<String, String> {
         let _ = id;
         folderfox_win::vault::protect_secret(secret)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        crate::linux_vault::protect_secret(id, secret)
+        platform_vault::protect_secret(id, secret)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (id, secret);
         Err("no secret storage on this platform".to_string())
@@ -243,6 +247,33 @@ pub fn load_profiles() -> CloudProfiles {
     unlocked
 }
 
+// A profile copied from macOS can reach a backend that still accepts
+// legacy plaintext. Never use a Keychain reference as the password.
+pub(crate) const MACOS_KEYCHAIN_PREFIX: &str = "folderfox-keychain:";
+
+fn unprotect_from_disk(id: &str, stored: &str) -> Result<String, String> {
+    if stored.is_empty() {
+        return Ok(String::new());
+    }
+    if !cfg!(target_os = "macos") && stored.starts_with(MACOS_KEYCHAIN_PREFIX) {
+        return Err(tr("Неверная ссылка на запись в Связке ключей.").into());
+    }
+    #[cfg(windows)]
+    {
+        let _ = id;
+        folderfox_win::vault::unprotect_secret(stored)
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        platform_vault::unprotect_secret(id, stored)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = id;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).to_string())
+    }
+}
+
 fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (CloudProfiles, bool) {
     let gen_matches = || expected_gen.is_none_or(|g| LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == g);
     let mut had_err = false;
@@ -258,25 +289,7 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (C
             }
             continue;
         }
-        #[cfg(windows)]
-        match folderfox_win::vault::unprotect_secret(&p.secret) {
-            Ok(plain) => {
-                p.secret = plain;
-                if gen_matches() {
-                    set_locked(&p.id, false);
-                }
-            }
-            Err(e) => {
-                had_err = true;
-                crate::debug_log!("cloud secret unlock failed for {}: {e}", p.id);
-                p.secret.clear();
-                if gen_matches() {
-                    set_locked(&p.id, true);
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        match crate::linux_vault::unprotect_secret(&p.id, &p.secret) {
+        match unprotect_from_disk(&p.id, &p.secret) {
             Ok(plain) => {
                 p.secret = plain;
                 if gen_matches() {
@@ -683,8 +696,9 @@ fn evict_profile_credentials(p: &CloudProfile) {
 }
 
 /// Removes a saved cloud/FTP profile and its stored secret. Blocks (keychain +
-/// disk); call from a background worker.
-fn remove_profile_blocking(id: &str) -> Result<(), String> {
+/// disk); call from a background worker. Returns `Ok(Some(warning))` when the
+/// profile was deleted from disk but clearing its Keychain entry failed.
+fn remove_profile_blocking(id: &str) -> Result<Option<String>, String> {
     let mutation = mutate_profiles_blocking(ProfileUpdate::Remove(id.to_string()), &HashSet::new())?;
     if let Some(old) = mutation.removed {
         // The list goes first: the keychain entry is dropped only once the
@@ -694,8 +708,12 @@ fn remove_profile_blocking(id: &str) -> Result<(), String> {
         crate::linux_vault::clear_secret(id);
         set_locked(id, false);
         session_secret_clear(id);
+        #[cfg(target_os = "macos")]
+        if let Err(e) = crate::macos_vault::clear_secret(id, &old.secret) {
+            return Ok(Some(e));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Removes the account after a question; a failure is told in `window`.
@@ -706,8 +724,13 @@ pub fn remove_asking(id: String, name: &str, window: &mut Window, cx: &mut App) 
             .spawn(cx, async move |cx| {
                 let result = cx.background_executor().spawn(async move { remove_profile_blocking(&id) }).await;
                 match result {
-                    Ok(()) => {
-                        let _ = cx.update(|_, cx| cx.refresh_windows());
+                    Ok(warn) => {
+                        let _ = cx.update(|window, cx| {
+                            cx.refresh_windows();
+                            if let Some(msg) = warn {
+                                window.push_notification(crate::i18n::say(&msg), cx);
+                            }
+                        });
                     }
                     Err(e) => {
                         let msg = trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]);
@@ -1199,10 +1222,13 @@ impl CloudModal {
                     this.saving = false;
                     let (res, (fresh_full, fresh_raw, fresh_gens)) = result;
                     match res {
-                        Ok(()) => {
+                        Ok(warn) => {
                             this.profiles = fresh_full;
                             this.disk_profiles = fresh_raw;
                             this.secret_gens = fresh_gens;
+                            if let Some(msg) = warn {
+                                this.error = Some(crate::i18n::say(&msg));
+                            }
                         }
                         Err(e) => {
                             this.profiles = previous;
@@ -1604,6 +1630,14 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
 mod secret_tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn foreign_keychain_token_never_becomes_a_password() {
+        assert!(unprotect_from_disk("b", "folderfox-keychain:a").is_err());
+        #[cfg(not(target_os = "macos"))]
+        assert!(unprotect_from_disk("a", "folderfox-keychain:a").is_err());
+        assert_eq!(unprotect_from_disk("a", "").unwrap(), "");
+    }
 
     #[test]
     fn a_silent_keychain_does_not_wipe_stored_secrets() {

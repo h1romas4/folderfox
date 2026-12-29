@@ -126,7 +126,7 @@ fn manifest(program: &Path, firefox: bool) -> Vec<u8> {
 }
 
 /// Folder of a browser's settings, where it looks for manifests, Firefox or not.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn places() -> Vec<(PathBuf, PathBuf, bool)> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) else { return Vec::new() };
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|c| c.is_absolute());
@@ -146,6 +146,22 @@ fn places() -> Vec<(PathBuf, PathBuf, bool)> {
     .collect();
     out.push((home.join(".mozilla"), home.join(".mozilla/native-messaging-hosts"), true));
     out
+}
+
+#[cfg(target_os = "macos")]
+fn places() -> Vec<(PathBuf, PathBuf, bool)> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) else { return Vec::new() };
+    macos_places(&home)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_places(home: &Path) -> Vec<(PathBuf, PathBuf, bool)> {
+    let base = home.join("Library/Application Support");
+    ["Google/Chrome", "Chromium", "Firefox"].into_iter().map(|name| {
+        let firefox = name == "Firefox";
+        let host = base.join(if firefox { "Mozilla" } else { name }).join("NativeMessagingHosts");
+        (base.join(name), host, firefox)
+    }).collect()
 }
 
 /// Browser families for which we actually registered a native host.
@@ -504,6 +520,16 @@ pub fn inbox(data: &Path, cookies: bool) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_native_hosts_use_application_support() {
+        let home = Path::new("/Users/test");
+        let places = macos_places(home);
+        let base = home.join("Library/Application Support");
+        assert_eq!(places[0].1, base.join("Google/Chrome/NativeMessagingHosts"));
+        assert_eq!(places[1].1, base.join("Chromium/NativeMessagingHosts"));
+        assert_eq!(places[2], (base.join("Firefox"), base.join("Mozilla/NativeMessagingHosts"), true));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("folderfox-browser-{name}-{}", std::process::id()));

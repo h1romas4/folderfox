@@ -727,6 +727,10 @@ pub(crate) fn is_protected_delete_target(path: &Path) -> bool {
             "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
             "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
         ];
+        #[cfg(target_os = "macos")]
+        if is_protected_macos_path(&resolved) {
+            return true;
+        }
         if let Some(s) = resolved.to_str() {
             let trimmed = if s.len() > 1 { s.trim_end_matches('/') } else { s };
             if PROTECTED.contains(&trimmed) {
@@ -735,6 +739,29 @@ pub(crate) fn is_protected_delete_target(path: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_protected_macos_path(path: &Path) -> bool {
+    const SYSTEM: &[&str] = &[
+        "/Applications", "/Library", "/System", "/Users", "/Volumes", "/cores", "/private",
+        "/private/etc", "/private/tmp", "/private/var", "/System/Volumes/Data",
+    ];
+    let mut trimmed = path.as_os_str().as_encoded_bytes();
+    while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    path.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(std::ffi::OsStr::new("/Volumes")))
+        || SYSTEM.iter().any(|dir| trimmed.eq_ignore_ascii_case(dir.as_bytes()))
+}
+
+#[test]
+fn macos_delete_guard_protects_volume_roots_and_firmlinks() {
+    for path in ["/Volumes/Work", "/volumes/work", "/Volumes/Work/", "/System", "/System/", "/private/etc", "/Users", "/Applications", "/Applications/"] {
+        assert!(is_protected_macos_path(Path::new(path)));
+    }
+    assert!(!is_protected_macos_path(Path::new("/Volumes/Work/photos")));
+    assert!(!is_protected_macos_path(Path::new("/Users/test/file")));
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -924,6 +951,10 @@ impl<T> MtpPartialTracker<T> {
 /// "{dir}" is replaced by the folder, otherwise the folder is appended.
 /// Windows: Windows Terminal, else cmd; Linux: $TERMINAL and the usual terminals.
 pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if custom == Some("/usr/bin/open -b com.apple.Terminal {dir}") {
+        return crate::macos::open(&["-b", "com.apple.Terminal"], &[dir.to_owned()]);
+    }
     use std::process::Command;
     #[cfg(not(windows))]
     use std::process::Stdio;
@@ -987,7 +1018,11 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
         cmd.arg("/K").creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
         if spawn(cmd) { Ok(()) } else { Err(tr("не удалось запустить терминал").into()) }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::open(&["-b", "com.apple.Terminal"], &[dir.to_owned()])
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let dir_s = dir.to_string_lossy().into_owned();
         let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
@@ -1057,7 +1092,7 @@ pub(crate) fn split_command(s: &str) -> Vec<String> {
 // ---------------------------------------------------------------------- links
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum LinkKind {
     Symbolic,
     Hard,
@@ -1302,7 +1337,7 @@ pub fn clipboard_set(paths: &[PathBuf], cut: bool) -> Result<(), String> {
 /// `file:///a%20b` URI of a path (used by the Linux clipboard helper).
 #[cfg(target_os = "linux")]
 pub(crate) fn uri_encode(path: &Path) -> String {
-    imp::uri_encode(path)
+    freedesktop::uri_encode(path)
 }
 
 /// Test-only clipboard override so headless tests never depend on the host
@@ -2560,19 +2595,22 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(windows))]
 mod imp {
-    //! Minimal fallbacks so the crate builds and runs on Linux for development.
+    //! Shared Unix operations with desktop-specific clipboard and Trash backends.
     use super::FileOp;
+    #[cfg(not(target_os = "macos"))]
+    pub(super) use super::freedesktop::{clipboard_forget, clipboard_get, clipboard_set, paste_content_as_file, trash};
+    #[cfg(target_os = "macos")]
+    pub(super) use crate::macos::{clipboard_forget, clipboard_get, clipboard_set, paste_content_as_file, trash};
     use crate::i18n::tr;
-    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    use std::sync::Mutex;
-
-    static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
+    use std::process::Command;
 
     pub(super) fn open_wait_or_watch(path: &Path) -> super::OpenOutcome {
-        open_cmd_or_watch("xdg-open", &[path.as_os_str()], std::time::Duration::from_millis(1500))
+        #[cfg(target_os = "macos")]
+        let (program, path) = (crate::macos::OPEN, crate::macos::operand(path));
+        #[cfg(not(target_os = "macos"))]
+        let program = "xdg-open";
+        open_cmd_or_watch(program, &[path.as_os_str()], std::time::Duration::from_millis(1500))
     }
 
     fn open_cmd_or_watch(program: &str, args: &[&std::ffi::OsStr], initial_wait: std::time::Duration) -> super::OpenOutcome {
@@ -2599,7 +2637,7 @@ mod imp {
                 }
                 Ok(None) if Instant::now() >= deadline => {
                     let (tx, rx) = futures::channel::oneshot::channel();
-                    let _ = std::thread::Builder::new().name("xdg-open-reap".into()).spawn(move || {
+                    let _ = std::thread::Builder::new().name("opener-reap".into()).spawn(move || {
                         let res = match child.wait() {
                             Ok(status) => opener_result(status),
                             Err(e) => Err(e.to_string()),
@@ -2618,7 +2656,10 @@ mod imp {
         if status.success() {
             Ok(())
         } else if let Some(code) = status.code() {
-            Err(crate::i18n::trf("xdg-open завершился с кодом {}", &[&code]))
+            #[cfg(target_os = "macos")]
+            return Err(crate::i18n::trf("open завершился с кодом {}", &[&code]));
+            #[cfg(not(target_os = "macos"))]
+            return Err(crate::i18n::trf("xdg-open завершился с кодом {}", &[&code]));
         } else {
             Err(tr("прервано").to_string())
         }
@@ -2652,6 +2693,12 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn open(path: &Path) -> Result<(), String> {
+        crate::macos::open(&[], &[path.to_owned()])
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn open(path: &Path) -> Result<(), String> {
         let mut child = std::process::Command::new("xdg-open")
             .arg(path)
@@ -2737,7 +2784,7 @@ mod imp {
     }
 
     /// `dest/name`, or `name (копия)`, `name (копия 2)`... when taken.
-    fn unique_target(dest: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    pub(super) fn unique_target(dest: &Path, name: &std::ffi::OsStr) -> PathBuf {
         let first = dest.join(name);
         if std::fs::symlink_metadata(&first).is_err() {
             return first;
@@ -2775,6 +2822,51 @@ mod imp {
             std::fs::copy(src, dst).map(|_| ())
         }
     }
+
+    pub fn resolve_shortcut(_: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn shell_verb(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn shell_op(_: FileOp, _: &[PathBuf], _: Option<&Path>) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn shell_transfer_job(
+        _: &std::sync::Arc<super::Job>,
+        _: FileOp,
+        _: &[PathBuf],
+        _: &Path,
+    ) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn unique_name(path: &Path) -> PathBuf {
+        super::unique_sibling(path)
+    }
+
+    pub fn shell_rename(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn shell_new_folder(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+mod freedesktop {
+    use super::imp::unique_target;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
     // ------------------------------------------------------------ clipboard
     // The system clipboard. On Linux, clipboard_set first starts the
@@ -3341,39 +3433,6 @@ mod imp {
     fn local_now() -> String {
         chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
     }
-
-    pub fn resolve_shortcut(_: &Path) -> Option<PathBuf> {
-        None
-    }
-
-    pub fn shell_verb(_: &Path, _: &str) -> Result<(), String> {
-        Err(tr("только в Windows").into())
-    }
-
-    pub fn shell_op(_: FileOp, _: &[PathBuf], _: Option<&Path>) -> Result<(), String> {
-        Err(tr("только в Windows").into())
-    }
-
-    pub fn shell_transfer_job(
-        _: &std::sync::Arc<super::Job>,
-        _: FileOp,
-        _: &[PathBuf],
-        _: &Path,
-    ) -> Result<(), String> {
-        Err(tr("только в Windows").into())
-    }
-
-    pub fn unique_name(path: &Path) -> PathBuf {
-        super::unique_sibling(path)
-    }
-
-    pub fn shell_rename(_: &Path, _: &str) -> Result<(), String> {
-        Err(tr("только в Windows").into())
-    }
-
-    pub fn shell_new_folder(_: &Path, _: &str) -> Result<(), String> {
-        Err(tr("только в Windows").into())
-    }
 }
 
 #[cfg(test)]
@@ -3758,11 +3817,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     mod linux {
         use super::*;
         use core::prelude::v1::test;
-        use super::super::imp;
+        use super::super::freedesktop as imp;
 
         #[test]
         fn uri_encode_matches_reference_for_every_byte() {
@@ -3843,6 +3902,12 @@ mod tests {
             assert!(root.join("files/real/sub/f").exists());
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use core::prelude::v1::test;
 
         #[test]
         fn permanent_delete_does_not_follow_symlinks() {

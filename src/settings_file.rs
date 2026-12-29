@@ -307,15 +307,11 @@ pub enum Portable {
 
 const MARKER: &str = "portable";
 
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
-}
-
 pub fn portable() -> Portable {
-    let Some(dir) = exe_dir() else { return Portable::Unavailable };
     if std::env::var_os("FOLDERFOX_CONFIG_DIR").is_some_and(|v| !v.is_empty()) {
         return Portable::Fixed;
     }
+    let Some(dir) = crate::util::portable_exe_dir() else { return Portable::Unavailable };
     if dir.join(MARKER).is_file() {
         return Portable::On;
     }
@@ -332,7 +328,7 @@ pub fn portable() -> Portable {
 /// Moves over to the settings next to the program, or back. The files are
 /// copied along; the ones left behind stay where they are.
 pub fn set_portable(on: bool) -> Result<(), String> {
-    let dir = exe_dir().ok_or("no program folder")?;
+    let dir = crate::util::portable_exe_dir().ok_or_else(|| tr("Недоступно: в папку программы нельзя записывать."))?;
     let here = crate::util::config_dir().ok_or("no config folder")?;
     let there = if on {
         dir.join("config")
@@ -368,7 +364,8 @@ const AFTER_EXIT: &str = "FOLDERFOX_AFTER_EXIT";
 /// Starts the program anew once this one has ended: the new process waits
 /// for its input to close, which happens when ours is gone.
 pub fn restart(cx: &mut gpui_kit::App) -> Result<(), String> {
-    let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).ok_or("no program")?;
+    let appimage = if cfg!(target_os = "macos") { None } else { std::env::var_os("APPIMAGE") };
+    let exe = appimage.map(PathBuf::from).or_else(|| std::env::current_exe().ok()).ok_or("no program")?;
     let mut child = std::process::Command::new(exe)
         .env(AFTER_EXIT, "1")
         .stdin(std::process::Stdio::piped())

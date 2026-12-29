@@ -1,0 +1,87 @@
+name: macOS Apple Silicon
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Apple Silicon / ${{ matrix.task }}
+    runs-on: macos-15
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, bundle]
+    env:
+      TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_TEST_THREADS: "2"
+      WORKER: crates/folderfox-preview-worker/Cargo.toml
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Verify native toolchain and SDK
+        run: |
+          test "$(uname -m)" = arm64
+          test -z "${DOCS_RS+x}"
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          rustc -vV
+          rustc -vV | grep -Fx "host: $TARGET"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Check both workspaces
+        if: matrix.task == 'tests'
+        run: |
+          cargo check --locked --workspace --all-targets --target "$TARGET"
+          cargo check --locked --manifest-path "$WORKER" --all-targets --target "$TARGET"
+      - name: Build and test the preview worker
+        if: matrix.task == 'tests'
+        run: |
+          cargo build --locked --manifest-path "$WORKER" --target "$TARGET"
+          cargo test --locked --manifest-path "$WORKER" --target "$TARGET" --no-fail-fast
+      - name: Test the host, libraries and plugins
+        if: matrix.task == 'tests'
+        timeout-minutes: 90
+        run: |
+          export FOLDERFOX_PREBUILT_WORKER="$CARGO_TARGET_DIR/$TARGET/debug/folderfox-preview-worker"
+          export FOLDERFOX_CONFIG_DIR="$RUNNER_TEMP/FolderFox-test-config"
+          test -x "$FOLDERFOX_PREBUILT_WORKER"
+          cargo test --locked --workspace --target "$TARGET" --no-fail-fast
+
+      - name: Build release executables and check embedded Metal source
+        if: matrix.task == 'bundle'
+        run: |
+          cargo build --locked --release --target "$TARGET" --package folderfox --bins
+          cargo build --locked --release --target "$TARGET" --manifest-path "$WORKER"
+          # gpui-fast-apple uses runtime_shaders. Empty docs.rs placeholders must never ship.
+          shaders=$(find "$CARGO_TARGET_DIR/$TARGET/release" -type f -name stitched_shaders.metal -size +0c -print)
+          test -n "$shaders"
+          printf '%s\n' "$shaders"
+      - name: Assemble and verify the ad-hoc app, ZIP and DMG
+        id: package
+        if: matrix.task == 'bundle'
+        run: packaging/macos/bundle.sh "$CARGO_TARGET_DIR/$TARGET/release" "$RUNNER_TEMP"
+      - name: Upload test artifacts
+        if: matrix.task == 'bundle'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: FolderFox-macos-arm64-adhoc-${{ github.sha }}
+          path: ${{ steps.package.outputs.artifacts }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

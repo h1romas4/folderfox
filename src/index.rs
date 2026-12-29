@@ -286,9 +286,9 @@ fn initial_layer(built: u64, journals: HashMap<String, (u64, i64)>) -> Changes {
     c
 }
 
-/// Folder names left out of the live watch on Linux: caches and build
+/// Folder names left out of the per-directory watch: caches and build
 /// output change all the time; the periodic sweep still catches them.
-#[cfg(target_os = "linux")]
+#[cfg(not(any(windows, target_os = "macos")))]
 const NO_LIVE_WATCH: &[&str] =
     &["node_modules", ".cache", ".cargo", ".rustup", ".npm", ".gradle", ".m2", ".git", "__pycache__", ".venv", "Trash"];
 
@@ -487,7 +487,7 @@ fn pruned_mounts(wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
 }
 
 /// Starts the live watcher: `ReadDirectoryChangesW` on the fixed drives
-/// (Windows), `inotify` on the home folder without caches (Linux). Changed
+/// (Windows), FSEvents on the home folder (macOS), or `inotify` without caches (Linux). Changed
 /// folders are listed again in batches; the journal (Windows) and a folder
 /// mtime sweep (Linux) catch what changed while FolderFox was closed.
 pub fn start_live_watcher() {
@@ -616,7 +616,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 #[cfg(not(windows))]
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 
-#[cfg(windows)]
+// FSEvents already watches recursively. Registering every directory separately
+// would rebuild the stream on each call and exhaust notify's watch limit.
+#[cfg(any(windows, target_os = "macos"))]
 fn add_watches(watcher: &mut notify::RecommendedWatcher) {
     use notify::{RecursiveMode, Watcher as _};
     let mut n = 0;
@@ -641,7 +643,7 @@ fn add_watches(
     }
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn add_watches(watcher: &mut notify::RecommendedWatcher) {
     WATCHED.store(0, Ordering::Relaxed);
     WATCH_LIMIT.store(false, Ordering::Relaxed);
@@ -651,7 +653,7 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
 }
 
 /// Watches `root` and the folders under it one by one, leaving out caches.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn watch_tree(
     watcher: &mut notify::RecommendedWatcher,
     root: &Path,
@@ -936,19 +938,27 @@ fn pruned_paths() -> Vec<PathBuf> {
         out.extend(pruned_mounts(&|_| true));
         out
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir().into_iter().flat_map(|home| [home.join(".Trash"), home.join("Library/Caches")]).collect()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
 }
 
-/// What is indexed: the root file system on Linux, the fixed drives on Windows.
+/// Index the user's home on macOS, the root filesystem on Linux and fixed drives on Windows.
 pub fn default_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         crate::fs::all_drives().into_iter().filter(|d| d.kind == crate::fs::DriveKind::Fixed).map(|d| d.path).collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir().into_iter().filter(|home| home.is_absolute() && home.parent().is_some()).collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         vec![PathBuf::from("/")]
     }
@@ -1909,6 +1919,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "5\t/abc\n2\t/a\n3\t/a/new\n");
         write_dir_times(&f, Some(Path::new("/a")), &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "5\t/abc\n");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fsevents_never_starts_at_the_system_root() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(default_roots().as_slice(), std::slice::from_ref(&home));
+        assert_ne!(home, Path::new("/"));
+        assert!(skip_dir(&home.join(".Trash/old"), &pruned_paths()));
+        assert!(!skip_dir(&home.join("Documents"), &pruned_paths()));
     }
 
     #[cfg(windows)]

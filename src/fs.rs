@@ -83,12 +83,12 @@ pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 /// A folder of a GVfs mount (under /run/user/<uid>/gvfs), which `gio mount -u`
 /// disconnects.
 pub fn is_gvfs_mount(path: &Path) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let g = imp::gvfs_root();
         path.starts_with(g) && path != g
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         false
@@ -543,11 +543,11 @@ impl DriveInfo {
 
 /// Mounted drives, plus unmounted removable devices on Linux.
 pub fn all_drives() -> Vec<DriveInfo> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         drives().into_iter().map(imp::drive_info).collect()
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         imp::all_drives()
     }
@@ -555,12 +555,17 @@ pub fn all_drives() -> Vec<DriveInfo> {
 
 /// Mounts a block device (udisks) and returns the mount point.
 pub fn mount_device(dev: &str) -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dev;
+        Err(tr("Для управления томами используйте Finder.").into())
+    }
     #[cfg(windows)]
     {
         let _ = dev;
         Err(String::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         imp::mount_device(dev)
     }
@@ -570,12 +575,17 @@ pub fn mount_device(dev: &str) -> Result<PathBuf, String> {
 /// powers the disk off (udisks). Ok(true): powered off; Ok(false): unmounted
 /// but the power could not be removed.
 pub fn eject_device(dev: &str, disk: Option<&str>) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (dev, disk);
+        Err(tr("Для управления томами используйте Finder.").into())
+    }
     #[cfg(windows)]
     {
         let _ = (dev, disk);
         Err(String::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         imp::eject_device(dev, disk)
     }
@@ -1072,7 +1082,9 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use crate::i18n::{tr, trf};
+    use crate::i18n::tr;
+    #[cfg(not(target_os = "macos"))]
+    use crate::i18n::trf;
     use super::Entry;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -1125,6 +1137,10 @@ mod imp {
     /// Network filesystems shown in the "Сеть" section.
     const NET_FS: &[&str] = &[
         "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "fuse.s3fs", "davfs",
+        #[cfg(target_os = "macos")]
+        "webdav",
+        #[cfg(target_os = "macos")]
+        "afpfs",
         "fuse.davfs2", "9p", "afs", "ceph", "glusterfs", "fuse.glusterfs",
     ];
 
@@ -1152,6 +1168,7 @@ mod imp {
     }
 
     /// /proc/mounts escapes space, tab, newline and backslash as \NNN octal.
+    #[cfg(any(test, not(target_os = "macos")))]
     pub(super) fn unescape_mount(s: &str) -> std::ffi::OsString {
         use std::os::unix::ffi::OsStringExt;
         let b = s.as_bytes();
@@ -1170,6 +1187,7 @@ mod imp {
         std::ffi::OsString::from_vec(out)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn mounts() -> Vec<Mount> {
         let Ok(text) = std::fs::read_to_string("/proc/mounts") else { return Vec::new() };
         text.lines()
@@ -1179,6 +1197,66 @@ mod imp {
                 Some(Mount { point: PathBuf::from(unescape_mount(point)), fstype: fstype.to_string() })
             })
             .collect()
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn is_macos_volume(point: &Path) -> bool {
+        point.parent() == Some(Path::new("/Volumes"))
+            && point.file_name().is_some_and(|name| !name.as_encoded_bytes().starts_with(b"."))
+    }
+
+    /// MNT_NOWAIT returns the kernel's cached records even for offline
+    /// shares. Read actual mounts, never directories or symlinks left under
+    /// /Volumes. Hidden mounts still matter for longest-prefix lookup.
+    #[cfg(target_os = "macos")]
+    fn macos_mounts(sidebar: bool) -> Vec<Mount> {
+        use std::os::unix::ffi::OsStrExt as _;
+        // SAFETY: a null buffer with size zero requests the mount count.
+        let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if !(1..=16_384).contains(&n) {
+            return Vec::new();
+        }
+        // SAFETY: Darwin statfs contains only integer fields and arrays.
+        // Leave room for volumes mounted between the two calls.
+        let mut entries = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; n as usize + 8];
+        let Ok(bytes) = i32::try_from(std::mem::size_of_val(entries.as_slice())) else { return Vec::new() };
+        // SAFETY: entries points to a writable array of exactly `bytes` bytes.
+        let filled = unsafe { libc::getfsstat(entries.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+        entries.iter().take(filled.max(0) as usize).filter_map(|m| {
+            let name = m.f_mntonname.map(|c| c as u8);
+            let name = std::ffi::CStr::from_bytes_until_nul(&name).ok()?;
+            let point = PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            if !point.is_absolute() || (sidebar && (m.f_flags & libc::MNT_DONTBROWSE as u32 != 0 || !is_macos_volume(&point))) {
+                return None;
+            }
+            let kind = m.f_fstypename.map(|c| c as u8);
+            let fstype = std::ffi::CStr::from_bytes_until_nul(&kind).ok()?.to_str().ok()?.to_owned();
+            Some(Mount { point, fstype })
+        }).collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mounts() -> Vec<Mount> {
+        macos_mounts(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn drives() -> Vec<PathBuf> {
+        let mut out = vec![PathBuf::from("/")];
+        out.extend(macos_mounts(true).into_iter().map(|m| m.point));
+        out
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn drive_info(path: PathBuf) -> super::DriveInfo {
+        use super::DriveKind;
+        let label = if path == Path::new("/") { tr("Система").to_string() } else { String::new() };
+        let (kind, space) = if is_network(&path) {
+            (DriveKind::Network, None)
+        } else {
+            (DriveKind::Fixed, statvfs(&path))
+        };
+        super::DriveInfo { path, kind, label, space, device: None, disk: None, mounted: true }
     }
 
     fn longest_mount<'a>(table: &'a [Mount], path: &Path) -> Option<&'a Mount> {
@@ -1207,6 +1285,7 @@ mod imp {
     }
 
     /// Expected GVfs mount root path (`/run/user/<uid>/gvfs`), pure and zero-I/O.
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn gvfs_root() -> &'static Path {
         static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         ROOT.get_or_init(|| {
@@ -1218,6 +1297,7 @@ mod imp {
 
     /// GVFS (GNOME/GTK) exposes phones, cameras and network shares opened in
     /// the desktop as folders under /run/user/<uid>/gvfs.
+    #[cfg(not(target_os = "macos"))]
     pub fn gvfs_dir() -> Option<PathBuf> {
         let dir = gvfs_root().to_path_buf();
         dir.is_dir().then_some(dir)
@@ -1225,12 +1305,14 @@ mod imp {
 
     /// Disk filesystems; their mounts outside the system tree are drives
     /// (ZFS datasets like /tank, a second disk at /data...).
+    #[cfg(not(target_os = "macos"))]
     const DISK_FS: &[&str] = &[
         "zfs", "btrfs", "ext4", "ext3", "ext2", "xfs", "f2fs", "bcachefs", "ntfs", "ntfs3", "fuseblk", "exfat",
         "vfat", "jfs", "reiserfs", "nilfs2",
     ];
 
     /// Mount points of the OS itself, not shown as drives.
+    #[cfg(not(target_os = "macos"))]
     fn is_system_mount(p: &str) -> bool {
         const SYSTEM: &[&str] = &[
             "/boot", "/efi", "/usr", "/var", "/etc", "/opt", "/srv", "/tmp", "/proc", "/sys", "/dev", "/run",
@@ -1243,6 +1325,7 @@ mod imp {
 
     /// "/" plus removable mounts, other local disks (ZFS too), network
     /// filesystems and GVFS locations.
+    #[cfg(not(target_os = "macos"))]
     pub fn drives() -> Vec<PathBuf> {
         let mut out = vec![PathBuf::from("/")];
         for m in mounts() {
@@ -1264,6 +1347,7 @@ mod imp {
     }
 
     /// "mtp:host=Xiaomi_Mi_9_ab12" → (Device, "Xiaomi Mi 9 ab12"), and so on.
+    #[cfg(not(target_os = "macos"))]
     fn gvfs_label(name: &str) -> (super::DriveKind, String) {
         use super::DriveKind::{Device, Network};
         let (scheme, rest) = name.split_once(':').unwrap_or((name, ""));
@@ -1287,6 +1371,7 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn drive_info(path: PathBuf) -> super::DriveInfo {
         use super::DriveKind;
         let text = path.to_string_lossy().into_owned();
@@ -1313,6 +1398,7 @@ mod imp {
 
     /// A filesystem block device seen by lsblk.
     #[derive(Clone, Debug, PartialEq)]
+    #[cfg(any(test, not(target_os = "macos")))]
     pub struct BlockDev {
         pub path: String,
         pub label: String,
@@ -1325,6 +1411,7 @@ mod imp {
         pub disk: String,
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     fn json_flag(v: Option<&serde_json::Value>) -> bool {
         match v {
             Some(serde_json::Value::Bool(b)) => *b,
@@ -1334,6 +1421,7 @@ mod imp {
         }
     }
 
+    #[cfg(any(test, not(target_os = "macos")))]
     fn json_str(v: Option<&serde_json::Value>) -> String {
         v.and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
     }
@@ -1342,6 +1430,7 @@ mod imp {
     /// output (new `mountpoints` and old `mountpoint` formats). A removable
     /// flag is inherited from the parent disk. LUKS containers and other
     /// "*_member" or swap signatures are skipped.
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn parse_lsblk(json: &str) -> Vec<BlockDev> {
         fn walk(node: &serde_json::Value, parent_rm: bool, disk: &str, model: &str, depth: u32, out: &mut Vec<BlockDev>) {
             if depth > 8 {
@@ -1409,6 +1498,7 @@ mod imp {
     }
 
     /// Runs a command with a time limit; Err carries a readable message.
+    #[cfg(not(target_os = "macos"))]
     fn run_limited(cmd: &str, args: &[&str], secs: u64) -> Result<(bool, String, String), std::io::Error> {
         use std::io::Read;
         use std::process::{Command, Stdio};
@@ -1457,6 +1547,7 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn lsblk() -> Vec<BlockDev> {
         for cols in [
             "NAME,PATH,LABEL,SIZE,FSTYPE,MOUNTPOINTS,RM,HOTPLUG,TYPE,MODEL,PKNAME",
@@ -1471,6 +1562,7 @@ mod imp {
 
     /// Mounted drives plus unmounted removable partitions (USB sticks that
     /// no automounter picked up), with device names for mount and eject.
+    #[cfg(not(target_os = "macos"))]
     pub fn all_drives() -> Vec<super::DriveInfo> {
         use super::{DriveInfo, DriveKind};
         let blocks = lsblk();
@@ -1507,6 +1599,7 @@ mod imp {
     }
 
     /// "Mounted /dev/sdb1 at /run/media/u/L" or "...already mounted at `/x'.".
+    #[cfg(any(test, not(target_os = "macos")))]
     pub fn parse_mount_output(text: &str) -> Option<PathBuf> {
         let rest = if let Some((_, r)) = text.split_once("already mounted at") {
             // Between the first backtick and the LAST quote (the path may contain either).
@@ -1524,11 +1617,13 @@ mod imp {
         rest.starts_with('/').then(|| PathBuf::from(rest))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn udisks_error(e: std::io::Error) -> String {
         if e.kind() == std::io::ErrorKind::NotFound { tr("нужен пакет udisks2").to_string() } else { e.to_string() }
     }
 
     /// Mounts a block device through udisks and returns its mount point.
+    #[cfg(not(target_os = "macos"))]
     pub fn mount_device(dev: &str) -> Result<PathBuf, String> {
         if !dev.starts_with("/dev/") {
             return Err(tr("Неверное устройство").to_string());
@@ -1550,6 +1645,7 @@ mod imp {
 
     /// Unmounts a partition, then the other mounted partitions of the same
     /// disk, then powers the disk off. Ok(false): unmounted, power stays on.
+    #[cfg(not(target_os = "macos"))]
     pub fn eject_device(dev: &str, disk: Option<&str>) -> Result<bool, String> {
         if !dev.starts_with("/dev/") {
             return Err(tr("Неверное устройство").to_string());
@@ -1922,6 +2018,23 @@ mod tests {
     fn names() {
         assert_eq!(display_name(Path::new("/")), "/");
         assert_eq!(display_name(Path::new("/home/user")), "user");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_sidebar_only_lists_direct_visible_volume_mounts() {
+        use super::imp::is_macos_volume;
+        assert!(is_macos_volume(Path::new("/Volumes/External SSD")));
+        for path in ["/", "/System/Volumes/Data", "/Volumes", "/Volumes/.hidden", "/Volumes/A/private", "/Volumes2/A"] {
+            assert!(!is_macos_volume(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_mount_table_contains_boot_volume() {
+        assert_eq!(super::mount_point_of(Path::new("/")).as_deref(), Some("/"));
+        assert_eq!(super::drives().first().unwrap(), Path::new("/"));
     }
 
     #[cfg(not(windows))]

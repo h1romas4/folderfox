@@ -8,7 +8,9 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, target_os = "linux"))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use folderfox_core::propcols::PropValue;
@@ -27,12 +29,14 @@ pub const PORTABLE_PROPS: &[(&str, &str)] = &[
 
 /// Parsed contents of a FreeDesktop `*.trashinfo` metadata file.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(test, target_os = "linux"))]
 pub struct TrashInfo {
     pub original_path: PathBuf,
     pub deletion_date: String,
 }
 
 /// Parses a FreeDesktop `.trashinfo` file body (`[Trash Info]\nPath=...\nDeletionDate=...`).
+#[cfg(any(test, target_os = "linux"))]
 pub fn parse_trashinfo(text: &str, trash_root: &Path) -> Option<TrashInfo> {
     let mut in_section = false;
     let mut raw_path: Option<&str> = None;
@@ -137,6 +141,7 @@ pub fn probe_uri_reachable(uri: &str, timeout: Duration) -> bool {
 }
 
 /// Discovers common local cloud sync directories under `home` (used on Linux sidebar).
+#[cfg(any(test, target_os = "linux"))]
 pub fn discover_local_cloud_dirs(home: &Path) -> Vec<(String, PathBuf)> {
     const CANDIDATES: &[(&str, &str)] = &[
         ("Nextcloud", "Nextcloud"),

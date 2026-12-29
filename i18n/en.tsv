@@ -2308,6 +2308,18 @@ Git в строке состояния	Git in the status bar
 остались временные имена:	temporary names are left:
 Не открыто {} из {}. {}: {}	Not opened: {} of {}. {}: {}
 xdg-open завершился с кодом {}	xdg-open exited with code {}
+open завершился с кодом {}	open exited with code {}
+Показать в Finder	Show in Finder
+Не удалось записать в буфер обмена	Could not write to the clipboard
+Для управления корзиной используйте Finder.	Use Finder to manage the Trash.
+Для управления томами используйте Finder.	Use Finder to manage volumes.
+Выберите графический редактор или укажите команду терминала.	Choose a graphical editor or specify a terminal command.
+Замена Finder по умолчанию не поддерживается.	Replacing Finder as the default is unsupported.
+Неверная ссылка на запись в Связке ключей.	Invalid Keychain reference.
+Недопустимое значение в Связке ключей.	Invalid Keychain value.
+Ошибка записи в Связку ключей (OSStatus {})	Could not write to Keychain (OSStatus {})
+Ошибка чтения из Связки ключей (OSStatus {})	Could not read from Keychain (OSStatus {})
+Профиль удалён, но запись осталась в Связке ключей (OSStatus {})	Profile removed. The Keychain entry remains (OSStatus {})
 Некорректное имя пользователя	Invalid user name
 Запрещено безвозвратное удаление системного каталога: {}	Permanent deletion of a system directory is forbidden: {}
 Некорректное имя сервера или пользователя	Invalid server or user name

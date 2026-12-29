@@ -214,8 +214,17 @@ pub fn items() -> Result<Vec<Item>, String> {
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
+pub(crate) fn management_error() -> String {
+    if cfg!(target_os = "macos") {
+        tr("Для управления корзиной используйте Finder.").to_string()
+    } else {
+        std::io::Error::from(std::io::ErrorKind::Unsupported).to_string()
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn items() -> Result<Vec<Item>, String> {
-    Ok(Vec::new())
+    Err(management_error())
 }
 
 /// The bin as a listing: names and folders as they were, the date is the date
@@ -393,7 +402,7 @@ fn restore_one(item: &Item) -> Result<(), String> {
     #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         let _ = item;
-        Err(tr("Корзина пуста").to_string())
+        Err(management_error())
     }
 }
 
@@ -430,12 +439,19 @@ fn delete_items(items: &[Item], job: &Job) -> Result<(), String> {
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
 fn delete_items(_: &[Item], _: &Job) -> Result<(), String> {
-    Ok(())
+    Err(management_error())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_management_never_reports_an_empty_listing() {
+        assert!(items().is_err_and(|e| e.contains("Finder")));
+        assert!(list().is_err());
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods)]

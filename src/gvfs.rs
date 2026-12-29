@@ -16,7 +16,7 @@ use crate::i18n::{tr, trf};
 
 /// Login for a mount that asks for one.
 #[derive(Clone, Default)]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct Login {
     pub user: String,
     pub domain: String,
@@ -34,7 +34,7 @@ impl std::fmt::Debug for Login {
 }
 
 #[derive(Debug)]
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum MountError {
     /// The server wants a user name and/or password.
     NeedsLogin,
@@ -105,6 +105,9 @@ pub fn is_browsed(path: &Path) -> bool {
 /// Mounts `uri` (if needed) and returns its FUSE folder. Blocks: call it
 /// off the UI thread. With `login` the prompts of `gio mount` are answered.
 pub fn resolve(uri: &Path, login: Option<&Login>) -> Result<PathBuf, MountError> {
+    if cfg!(target_os = "macos") {
+        return Err(MountError::Failed(tr("GVfs есть только в Linux").into()));
+    }
     // sftp:// through sshfs when installed: it runs in our environment, so
     // the ssh-agent and the whole ~/.ssh/config apply (GVfs' daemon often
     // has neither).
@@ -140,7 +143,7 @@ pub fn resolve(uri: &Path, login: Option<&Login>) -> Result<PathBuf, MountError>
 
 /// Disconnects a GVfs location (URI or a path inside its FUSE folder).
 pub fn unmount(target: &Path) -> Result<(), String> {
-    if crate::sshfs::is_ours(target) {
+    if !cfg!(target_os = "macos") && crate::sshfs::is_ours(target) {
         return crate::sshfs::unmount(target);
     }
     imp::unmount(target)
@@ -165,11 +168,12 @@ pub fn describe(e: &MountError) -> String {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
 type GioListRow = (String, u64, bool, Option<u64>, Option<String>);
 
 /// One line of `gio list -l`: name, size, (type), then `attr=value` fields
 /// separated by tabs. Returns (name, size, is_dir, modified, target uri).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 fn parse_list_line(line: &str) -> Option<GioListRow> {
     let mut fields = line.split('\t');
     let name = fields.next()?.to_string();
@@ -188,7 +192,7 @@ fn parse_list_line(line: &str) -> Option<GioListRow> {
     (!name.is_empty()).then_some((name, size, is_dir, modified, target))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod imp {
     use super::{Login, MountError, parse_list_line};
     use crate::fs::Entry;
@@ -369,7 +373,7 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 mod imp {
     use super::{Login, MountError};
     use crate::fs::Entry;

@@ -55,6 +55,8 @@ pub fn detect() -> Vec<Tool> {
                 .is_some_and(|p| std::path::Path::new(&p).join("Everything").join("Everything.exe").is_file())
         });
         v.push(t("Everything", "мгновенный поиск по диску (должен быть запущен)", everything));
+    } else if cfg!(target_os = "macos") {
+        v.push(t("ffprobe", "сведения о видео", in_path("ffprobe")));
     } else {
         v.extend([
             t("ffprobe", "сведения о видео", in_path("ffprobe")),

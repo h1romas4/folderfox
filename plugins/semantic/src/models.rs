@@ -63,37 +63,34 @@ impl RuntimeAsset {
     }
 }
 
-pub fn runtime_asset(device: Device) -> RuntimeAsset {
-    #[cfg(windows)]
-    match device {
-        Device::Auto => RuntimeAsset {
+fn runtime_asset(os: &str, device: Device) -> Option<RuntimeAsset> {
+    Some(match (os, device) {
+        ("windows", Device::Auto) => RuntimeAsset {
             variant: "win-vulkan",
             file: "llama-b13331-bin-win-vulkan-x64.zip",
             sha256: "b57f05cb6a60f286764aeb308232b0afa639eac00a1d446a2bc3c8c9b5af49d7",
             is_zip: true,
         },
-        Device::Cpu => RuntimeAsset {
+        ("windows", Device::Cpu) => RuntimeAsset {
             variant: "win-cpu",
             file: "llama-b13331-bin-win-cpu-x64.zip",
             sha256: "0bd6766ed70482cdc66a5cf51353df63129fdf85d85e963289ad05fcf413ff2f",
             is_zip: true,
         },
-    }
-    #[cfg(not(windows))]
-    match device {
-        Device::Auto => RuntimeAsset {
+        ("linux", Device::Auto) => RuntimeAsset {
             variant: "linux-vulkan",
             file: "llama-b13331-bin-ubuntu-vulkan-x64.tar.gz",
             sha256: "e57c35533160f5f231a4b4041a66e1f2b9a15c26fd78a3eedff205256502e461",
             is_zip: false,
         },
-        Device::Cpu => RuntimeAsset {
+        ("linux", Device::Cpu) => RuntimeAsset {
             variant: "linux-cpu",
             file: "llama-b13331-bin-ubuntu-x64.tar.gz",
             sha256: "08fc96b1721f3ab3126757ed58be1ffee2761411e1b2e439040fad1b5098e3cf",
             is_zip: false,
         },
-    }
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -126,7 +123,7 @@ pub fn media_model_path(cfg: &Config) -> PathBuf {
 }
 
 pub fn llama_server_path(cfg: &Config, device: Device) -> Option<PathBuf> {
-    let asset = runtime_asset(device);
+    let asset = runtime_asset(std::env::consts::OS, device)?;
     let dir = cfg.runtime_dir().join(format!("{LLAMA_TAG}-{}", asset.variant));
     let exe = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
     find_file_recursive(&dir, &exe)
@@ -242,6 +239,8 @@ pub fn ensure_assets(
     ctl: &JobControl,
     mut on_progress: impl FnMut(u64, u64, &str),
 ) -> Result<(), String> {
+    let asset = runtime_asset(std::env::consts::OS, cfg.device)
+        .ok_or_else(|| format!("No verified llama.cpp runtime for {}", std::env::consts::OS))?;
     let _one = ASSETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(cfg.models_dir()).map_err(|e| e.to_string())?;
     fs::create_dir_all(cfg.runtime_dir()).map_err(|e| e.to_string())?;
@@ -264,7 +263,6 @@ pub fn ensure_assets(
     let mut done_before = 0u64;
 
     // 1. Verify or install the llama.cpp server runtime.
-    let asset = runtime_asset(cfg.device);
     let dest_dir = cfg.runtime_dir().join(format!("{LLAMA_TAG}-{}", asset.variant));
     let server_stamp = dest_dir.join(".server.sha256");
     let runtime_ok = match (llama_server_path(cfg, cfg.device), fs::read_to_string(&server_stamp).ok()) {
@@ -619,6 +617,15 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_linux_runtime_on_macos() {
+        for device in [Device::Auto, Device::Cpu] {
+            assert!(runtime_asset("macos", device).is_none());
+            assert!(runtime_asset("linux", device).unwrap().file.contains("ubuntu"));
+            assert!(runtime_asset("windows", device).unwrap().file.contains("-win-"));
+        }
+    }
 
     #[test]
     fn failed_promotion_keeps_installed_model() {

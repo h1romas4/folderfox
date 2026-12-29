@@ -338,7 +338,7 @@ impl Job {
             list.push(label);
         }
     }
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(super) fn retry_delete(&self, path: &Path, reason: &str) -> bool {
         let detail = format!("{} — {reason}", path.display());
         self.delete_question.store(true, Ordering::Release);
@@ -908,7 +908,7 @@ pub fn empty_trash_job() -> futures::channel::oneshot::Receiver<Result<(), Strin
         #[cfg(all(not(windows), not(target_os = "linux")))]
         {
             let _ = job;
-            Ok(())
+            Err(crate::trash::management_error())
         }
     })
 }
@@ -1914,7 +1914,7 @@ fn relative_copy_checks_components_before_joining() {
 
 /// Copies a single relative path from `src_root` into `dest_root` inside the
 /// worker using descriptor-pinned directory handles (`openat`/`mkdirat`/
-/// `fstatat`/`renameat2` on Unix; non-delete-shared directory handles opened
+/// `fstatat`/atomic rename on Unix; non-delete-shared directory handles opened
 /// with `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) so neither roots nor
 /// intermediate directories can be swapped for symlinks/junctions (no TOCTOU).
 pub(super) fn run_relative_copy(
@@ -1924,6 +1924,20 @@ pub(super) fn run_relative_copy(
     rel_path: impl AsRef<std::ffi::OsStr>,
 ) -> Result<(), String> {
     run_relative_copy_impl(job, src_root, dest_root, rel_path, || {}, || {})
+}
+
+/// Swap two existing names without destroying the displaced file. Both
+/// platforms keep the directory handle pinned throughout the operation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange_at(dir: std::os::fd::RawFd, a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: the borrowed names are NUL-terminated and live for the call.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(libc::SYS_renameat2, dir, a.as_ptr(), dir, b.as_ptr(), libc::RENAME_EXCHANGE)
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renameatx_np(dir, a.as_ptr(), dir, b.as_ptr(), libc::RENAME_SWAP) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 #[cfg(unix)]
@@ -2011,8 +2025,12 @@ fn run_relative_copy_impl(
     }
 
     fn renameat_no_replace(dir_fd: RawFd, from: &CString, to: &CString) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            // SAFETY: the caller holds the directory and both names are C strings.
+            #[cfg(target_os = "macos")]
+            let rc = unsafe { libc::renameatx_np(dir_fd, from.as_ptr(), dir_fd, to.as_ptr(), libc::RENAME_EXCL) };
+            #[cfg(target_os = "linux")]
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
@@ -2027,7 +2045,9 @@ fn run_relative_copy_impl(
                 return Ok(());
             }
             let err = std::io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+            if err.kind() != ErrorKind::Unsupported
+                && !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL))
+            {
                 return Err(err);
             }
         }
@@ -2353,22 +2373,11 @@ fn run_relative_copy_impl(
 
             before_exchange();
 
-            // Atomic `RENAME_EXCHANGE` swaps `part_c` <-> `target_c` without
-            // destroying the displaced target: inspect what was actually
-            // displaced and roll back atomically if it changed or became a link.
-            #[cfg(target_os = "linux")]
+            // Check the actual displaced file and roll back atomically if it changed.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_renameat2,
-                        dest_dir_fd.as_raw_fd(),
-                        part_c.as_ptr(),
-                        dest_dir_fd.as_raw_fd(),
-                        target_c.as_ptr(),
-                        libc::RENAME_EXCHANGE,
-                    )
-                };
-                if rc == 0 {
+                let swap = || exchange_at(dest_dir_fd.as_raw_fd(), &part_c, &target_c);
+                let Err(err) = swap() else {
                     let displaced = fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c);
                     let published = fstatat_nofollow(dest_dir_fd.as_raw_fd(), &target_c);
                     let displaced_ok = displaced.as_ref().is_ok_and(|st| {
@@ -2386,17 +2395,7 @@ fn run_relative_copy_impl(
                     }
                     // Concurrent modification, symlink swap, or `.part` swap:
                     // atomically exchange the displaced file back to `target_c`.
-                    let rollback_rc = unsafe {
-                        libc::syscall(
-                            libc::SYS_renameat2,
-                            dest_dir_fd.as_raw_fd(),
-                            part_c.as_ptr(),
-                            dest_dir_fd.as_raw_fd(),
-                            target_c.as_ptr(),
-                            libc::RENAME_EXCHANGE,
-                        )
-                    };
-                    if rollback_rc != 0 || !published_ok {
+                    if swap().is_err() || !published_ok {
                         // Never unlink `part_c` if rollback failed (it still holds the
                         // displaced target) or if `part_c` was swapped to a foreign file.
                         part_linked = false;
@@ -2407,19 +2406,18 @@ fn run_relative_copy_impl(
                         tr("целевой файл изменился во время копирования")
                     };
                     return Err(std::io::Error::new(ErrorKind::AlreadyExists, msg));
-                }
-                let err = std::io::Error::last_os_error();
+                };
                 if err.kind() == ErrorKind::NotFound {
                     renameat_no_replace(dest_dir_fd.as_raw_fd(), &part_c, &target_c)
                         .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target_path))?;
                     part_linked = false;
                     return Ok(());
                 }
-                // Fail closed when `RENAME_EXCHANGE` is unsupported: never fall
+                // Fail closed when exchange is unsupported: never fall
                 // back to blind `renameat`, which could clobber a concurrent edit.
                 return Err(step_error(err, tr("замена (прежний файл сохранён)"), &target_path));
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = expected;
                 return Err(step_error(
@@ -3886,7 +3884,7 @@ fn publish_replacement(
     part: &Path,
     to: &Path,
     expected: &FileStamp,
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] keep_part: &mut bool,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(unused_variables))] keep_part: &mut bool,
 ) -> std::io::Result<()> {
     use folderfox_core::fsmove::rename_no_replace;
     use std::io::{Error, ErrorKind};
@@ -3896,19 +3894,12 @@ fn publish_replacement(
     let preserved = |path: &Path, e: Error| {
         Error::other(trf("{}; не удалось восстановить {}: {}", &[&to.display(), &path.display(), &e]))
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt as _;
         let a = std::ffi::CString::new(part.as_os_str().as_bytes())?;
         let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        let swap = || {
-            // SAFETY: both paths are NUL-terminated and live for the syscall.
-            let rc = unsafe {
-                libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(),
-                    libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE)
-            };
-            if rc == 0 { Ok(()) } else { Err(Error::last_os_error()) }
-        };
+        let swap = || exchange_at(libc::AT_FDCWD, &a, &b);
         // Capture our staged copy's identity BEFORE the first exchange so a
         // concurrent replacement of `to` can never pass as our own file on rollback.
         let our_part = FileStamp::of(&std::fs::symlink_metadata(part)?);
@@ -5286,8 +5277,8 @@ mod symlink_dest_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod linux_copy_fast_tests {
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod unix_copy_tests {
     use super::*;
     use core::prelude::v1::test;
 
@@ -5298,6 +5289,7 @@ mod linux_copy_fast_tests {
         d
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn copy_file_chunks_copies_in_multiple_chunks() {
         let dir = scratch("chunks");
@@ -5321,6 +5313,7 @@ mod linux_copy_fast_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn copy_file_chunks_stops_between_chunks_on_cancel() {
         let dir = scratch("cancel");
@@ -5344,6 +5337,7 @@ mod linux_copy_fast_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn copy_file_via_checked_falls_back_for_fifo_source() {
         use std::os::unix::ffi::OsStrExt as _;

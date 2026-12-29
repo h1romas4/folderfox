@@ -58,6 +58,7 @@ fn wide_long(path: &Path) -> Vec<u16> {
 ///
 /// - Linux: `renameat2(RENAME_NOREPLACE)` (atomic); falls back to an
 ///   existence check + rename when the kernel or filesystem lacks support.
+/// - macOS: `renamex_np(RENAME_EXCL)` (atomic). Unsupported volumes fail closed.
 /// - Other Unix: existence check + rename (small race window).
 /// - Windows: `MoveFileExW` with flags `0` (strictly same-volume, never
 ///   replaces and never silently falls back to copy+delete).
@@ -82,7 +83,7 @@ pub fn is_cross_device(err: &io::Error) -> bool {
     false
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn check_then_rename(src: &Path, dst: &Path) -> io::Result<()> {
     if dst.symlink_metadata().is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
@@ -124,7 +125,22 @@ mod imp {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+        let src = CString::new(src.as_os_str().as_bytes())?;
+        let dst = CString::new(dst.as_os_str().as_bytes())?;
+        // SAFETY: both paths are NUL-terminated and live for the call.
+        let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 mod imp {
     use super::*;
 

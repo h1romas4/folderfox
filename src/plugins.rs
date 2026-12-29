@@ -282,7 +282,7 @@ pub fn filled(fields: &[Field], saved: Option<&Values>) -> Values {
 /// `folderfox-v0.2.0-plugin-downloader-windows-x64.zip`. Installed ones are
 /// still run.
 fn old_asset(id: &str, version: &str) -> String {
-    let os = if cfg!(windows) { "windows" } else { "linux" };
+    let os = std::env::consts::OS;
     format!("folderfox-v{version}-plugin-{id}-{os}-x64.zip")
 }
 
@@ -348,7 +348,7 @@ fn open_package(zip: &[u8], sig: &str, key: &str) -> Result<Package, String> {
     let (id, version) = (&manifest.id, &manifest.version);
     let signed = match comment.split(' ').collect::<Vec<_>>()[..] {
         ["folderfox-plugin", i, v, name] => i == id && v == version && name == crate::plugin_updates::asset(id, v),
-        ["folderfox", v, name] => v == version && name == old_asset(id, v),
+        ["folderfox", v, name] if cfg!(any(windows, target_os = "linux")) => v == version && name == old_asset(id, v),
         _ => false,
     };
     if !signed {
@@ -2414,7 +2414,8 @@ pub(crate) mod tests {
         // The comment cannot be changed under a good signature.
         assert!(open_package(&zip, &good.replace(" demo 1 ", " demo 2 "), &public).is_err());
         // A plugin from the release of FolderFox 0.3.2 and older still opens.
-        assert!(open_package(&zip, &sign(&ours, &zip, &format!("folderfox 1 {}", old_asset("demo", "1"))), &public).is_ok());
+        let legacy = sign(&ours, &zip, &format!("folderfox 1 {}", old_asset("demo", "1")));
+        assert_eq!(open_package(&zip, &legacy, &public).is_ok(), cfg!(any(windows, target_os = "linux")));
     }
 
     #[test]

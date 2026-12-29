@@ -307,16 +307,22 @@ mod imp {
 
 /// Whether folders open in FolderFox now. Runs a command: call off the UI thread.
 pub fn is_default() -> bool {
-    imp::is_default()
+    !cfg!(target_os = "macos") && imp::is_default()
 }
 
 /// Makes FolderFox the default; the previous handler is remembered.
 pub fn set() -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Err(crate::i18n::tr("Замена Finder по умолчанию не поддерживается.").into());
+    }
     imp::set()
 }
 
 /// Puts the previous default back.
 pub fn restore() -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Err(crate::i18n::tr("Замена Finder по умолчанию не поддерживается.").into());
+    }
     imp::restore()
 }
 
@@ -368,6 +374,14 @@ pub fn set_open_in_menu(enable: bool) -> Result<(), String> {
 mod tests {
     use super::{desktop_installed_in, is_default_desktop_id, nix_wrapper_exe, own_appimage_from};
     use std::path::PathBuf;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finder_replacement_is_unavailable() {
+        assert!(!super::is_default());
+        assert!(super::set().is_err());
+        assert!(super::restore().is_err());
+    }
 
     #[test]
     fn desktop_entry_uses_appimage_only_from_its_own_mount() {

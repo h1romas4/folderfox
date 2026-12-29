@@ -62,6 +62,10 @@ fn is_link(meta: &Metadata) -> bool {
 
 // A link in a parent would redirect even symlink_metadata on the leaf.
 fn inspect(root: &Path, path: &Path) -> Option<Metadata> {
+    #[cfg(target_os = "macos")]
+    if folderfox_core::organize::is_protected_macos_tree(path) {
+        return None;
+    }
     let relative = path.strip_prefix(root).ok()?;
     if relative.as_os_str().is_empty() || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
@@ -297,7 +301,11 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [Category::Big, Category::Empty, Category::Junk, Category::Leftovers];
+    pub fn available() -> impl Iterator<Item = Self> {
+        [Self::Big, Self::Empty, Self::Junk, Self::Leftovers]
+            .into_iter()
+            .filter(|category| !cfg!(target_os = "macos") || *category != Self::Leftovers)
+    }
 }
 
 /// One scan result. Read-only until the user selects it and confirms cleanup.
@@ -348,7 +356,11 @@ fn is_protected_system_dir(path: &Path) -> bool {
                 "windows" | "program files" | "program files (x86)" | "programdata" | "recovery" | "perflogs" | "boot"
             )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        folderfox_core::organize::is_protected_macos_tree(path)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         const PROTECTED: &[&str] = &[
             "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc", "/root",
@@ -662,6 +674,10 @@ fn leftover_bases() -> Vec<PathBuf> {
 
 #[cfg(not(windows))]
 fn leftover_bases() -> Vec<PathBuf> {
+    // The .desktop inventory cannot identify installed Mac apps.
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
     leftover_bases_from(dirs::cache_dir(), dirs::data_dir())
 }
 
@@ -910,6 +926,26 @@ fn scan_leftover_bases(bases: &[PathBuf], installed: &HashSet<String>, cancel: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_has_no_xdg_leftovers() {
+        assert!(leftover_bases().is_empty());
+        assert!(!Category::available().any(|c| c == Category::Leftovers));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cleanup_excludes_app_contents_even_if_selected_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Sample.app");
+        fs::create_dir(&app).unwrap();
+        let log = app.join("debug.tmp");
+        fs::write(&log, b"preserve").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(scan_category(dir.path(), Category::Junk, &cancel).is_empty());
+        assert!(build_plan(dir.path(), &[log], None).items.is_empty());
+    }
 
     struct Sandbox(tempfile::TempDir);
 

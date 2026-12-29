@@ -139,7 +139,7 @@ fn argb_to_rgb(v: u32) -> u32 {
 }
 
 /// `AccentColor=r,g,b` of the `[General]` section of `kdeglobals`.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn parse_kdeglobals(text: &str) -> Option<u32> {
     let mut in_general = false;
     for line in text.lines() {
@@ -157,7 +157,7 @@ fn parse_kdeglobals(text: &str) -> Option<u32> {
 
 /// Output of the portal call, e.g. `(<(0.2, 0.5, 0.9)>,)`. Components outside
 /// 0..=1 mean "no accent set".
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn parse_gdbus_accent(out: &str) -> Option<u32> {
     let start = out.find("((").map(|i| i + 2).or_else(|| out.rfind('(').map(|i| i + 1))?;
     let rest = &out[start..];
@@ -172,7 +172,7 @@ fn parse_gdbus_accent(out: &str) -> Option<u32> {
 }
 
 /// `gsettings get ... accent-color` output, e.g. `'blue'`.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 fn gnome_accent(out: &str) -> Option<u32> {
     Some(match out.trim().trim_matches('\'') {
         "blue" => 0x3584e4,

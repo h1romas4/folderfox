@@ -85,10 +85,42 @@ fn normalize_path_str(p: &Path) -> String {
     s.trim_end_matches('\\').to_string()
 }
 
+/// Trees excluded from both automatic organization and disk cleanup on macOS.
+#[cfg(any(test, target_os = "macos"))]
+pub fn is_protected_macos_tree(path: &Path) -> bool {
+    use std::ffi::OsStr;
+
+    const SYSTEM: &[&str] = &[
+        "/Applications", "/Library", "/System", "/bin", "/cores", "/dev", "/etc", "/opt",
+        "/private/etc", "/sbin", "/usr",
+    ];
+    // Darwin places per-user temporary directories under /var/folders.
+    let temp = path.starts_with("/var/folders") || path.starts_with("/private/var/folders");
+    path.ancestors().any(|dir| {
+        let mut trimmed = dir.as_os_str().as_encoded_bytes();
+        while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+        let is = |s: &str| trimmed.eq_ignore_ascii_case(s.as_bytes());
+        dir.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(OsStr::new("app")))
+            || dir.file_name().is_some_and(|name| {
+                [".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"]
+                    .iter()
+                    .any(|s| name.eq_ignore_ascii_case(OsStr::new(s)))
+            })
+            || (!temp && (is("/var") || is("/private/var")))
+            || SYSTEM.iter().any(|s| is(s))
+    })
+}
+
 /// Refuses system directories where automatic organization would be dangerous:
 /// drive/filesystem roots, the Windows directory, Program Files and ProgramData
 /// on any drive, the usual Unix system trees, and the home directory itself.
 pub fn is_protected_dir(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if is_protected_macos_tree(dir) {
+        return true;
+    }
     let norm = normalize_path_str(dir);
     // Drop a drive prefix so `D:\Windows` is treated like `C:\Windows`.
     let rest = norm
@@ -116,6 +148,7 @@ pub fn is_protected_dir(dir: &Path) -> bool {
         "\\sys",
         "\\proc",
         "\\dev",
+        #[cfg(not(target_os = "macos"))]
         "\\var",
     ];
     let under = |p: &str, base: &str| p == base || p.starts_with(&format!("{base}\\"));
@@ -412,6 +445,26 @@ mod tests {
             conditions: vec![Condition::ExtIn(vec!["jpg".into()])],
             action: Action::MoveTo(tpl.into()),
         }
+    }
+
+    #[test]
+    fn macos_automation_skips_bundles_system_and_trash() {
+        for path in [
+            "/System/Library", "/System/", "/Applications/", "/applications/Foo", "/Users/me/a.APP/Contents/temp",
+            "/Volumes/External/.Trashes/501", "/Users/me/.Trash/old", "/private/var/db", "/var/log",
+        ] {
+            assert!(is_protected_macos_tree(Path::new(path)), "{path}");
+        }
+        for path in ["/private/var/folders/ab/T", "/var/folders/a/T", "/Users/me/Downloads", "/Volumes/External/Photos"] {
+            assert!(!is_protected_macos_tree(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_organization_refuses_destinations_in_a_signed_bundle() {
+        assert!(!is_safe_destination(Path::new("/Users/me/Downloads/Foo.app/Contents/MacOS/a")));
+        assert!(is_safe_destination(Path::new("/var/folders/a/T/images/a.jpg")));
     }
 
     #[test]

@@ -294,6 +294,7 @@ pub fn again(key: &Key, link: &str) -> Result<(), String> {
 }
 
 /// Development aid: rows for screenshots.
+#[cfg(debug_assertions)]
 pub fn show_samples(dest: &std::path::Path) {
     let job = |id: &str, title: &str, phase, done, total| folderfox_plugin::Job {
         id: id.into(),

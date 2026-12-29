@@ -736,6 +736,19 @@ fn selection_menu(
     if spec.pack {
         editor_row(&mut rows, g, files.clone());
     }
+    #[cfg(target_os = "macos")]
+    if single && spec.pack && matches!(crate::location::Location::parse(&files[0]), crate::location::Location::Local(_)) {
+        let file = files[0].clone();
+        rows.pane("reveal-finder", tr("Показать в Finder"), Lucide::FolderOpen, pane, move |_, window, cx| {
+            let path = file.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                if let Err(e) = cx.background_spawn(async move { crate::macos::open(&["-R"], &[path]) }).await {
+                    let message = trf("Ошибка: {}", &[&e]);
+                    let _ = cx.update(|window, cx| gpui_kit::component::WindowExt::push_notification(window, message, cx));
+                }
+            }).detach();
+        });
+    }
     #[cfg(windows)]
     if single && spec.pack && files[0].to_str().is_some_and(crate::change_owner::eligible_name) {
         let path = files[0].clone();

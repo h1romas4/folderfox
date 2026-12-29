@@ -45,6 +45,7 @@ const BUILD_ID: &str = env!("CARGO_PKG_VERSION");
 /// - Closes any accidentally inherited file descriptors above stderr (`3..1024`).
 /// - On Linux: sets `PR_SET_NO_NEW_PRIVS`, binds worker lifetime to parent via
 ///   `PR_SET_PDEATHSIG(SIGTERM)`, and caps virtual address space via `RLIMIT_AS`.
+/// - On macOS: watches the direct parent even while a decoder blocks on a job.
 #[cfg(unix)]
 fn apply_unix_isolation() {
     unsafe {
@@ -69,6 +70,42 @@ fn apply_unix_isolation() {
             let _ = libc::setrlimit(libc::RLIMIT_AS, &rl);
         }
     }
+    #[cfg(target_os = "macos")]
+    watch_parent();
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn parent_gone(original: i32, current: i32) -> bool {
+    // A worker is only ever launched directly by its client. launchd adopts
+    // orphans, including one whose parent died before this process started.
+    original <= 1 || current != original
+}
+
+#[cfg(target_os = "macos")]
+fn watch_parent() {
+    // SAFETY: getppid has no arguments or preconditions.
+    let parent = unsafe { libc::getppid() };
+    std::thread::Builder::new()
+        .name("preview-parent".into())
+        .spawn(move || loop {
+            // SAFETY: the IPC client is gone. Exit without running destructors
+            // or waiting for locks held by an unresponsive decoder.
+            unsafe {
+                if parent_gone(parent, libc::getppid()) {
+                    libc::_exit(1);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })
+        .expect("cannot monitor preview client");
+}
+
+#[test]
+fn detects_reparenting_even_before_monitor_startup() {
+    assert!(!parent_gone(123, 123));
+    assert!(parent_gone(123, 1));
+    assert!(parent_gone(1, 1));
+    assert!(parent_gone(123, 456));
 }
 
 type BgraWithInfo = ((u32, u32, Vec<u8>), Vec<(String, String)>);

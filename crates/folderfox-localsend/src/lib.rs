@@ -19,6 +19,22 @@ use crate::http::{OfferHandler, ProgressHandler};
 use crate::session::Limits;
 use crate::proto::{DEFAULT_PORT, DeviceInfo, PROTOCOL_VERSION, Peer};
 
+fn desktop_model(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    }
+}
+
+#[test]
+fn discovery_reports_the_native_os() {
+    assert_eq!(desktop_model("macos"), "macOS");
+    assert_eq!(desktop_model("linux"), "Linux");
+    assert_eq!(desktop_model("windows"), "Windows");
+}
+
 /// Running LocalSend node (UDP discovery + HTTPS server).
 pub struct LocalSendNode {
     pub me: DeviceInfo,
@@ -40,7 +56,7 @@ impl LocalSendNode {
         limits: Limits,
     ) -> Result<Self, String> {
         let identity = tls::generate_identity()?;
-        let os_model = if cfg!(windows) { "Windows" } else { "Linux" };
+        let os_model = desktop_model(std::env::consts::OS);
         let mut me = DeviceInfo {
             alias,
             version: PROTOCOL_VERSION.into(),

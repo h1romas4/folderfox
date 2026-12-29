@@ -1276,6 +1276,10 @@ impl DiskView {
     fn offer_undo(&mut self, gone: Vec<PathBuf>, since: SystemTime, size: u64, cx: &mut Context<Self>) {
         self.selected.clear();
         self.category_selected.clear();
+        if cfg!(target_os = "macos") {
+            // Only Finder has the information required for Put Back.
+            return;
+        }
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = this.update(cx, |v, cx| {
@@ -1335,7 +1339,7 @@ impl DiskView {
             .border_b_1()
             .border_color(border)
             .child(self.render_tab("du-tab-overview".into(), tr("Обзор"), Tab::Overview, cx))
-            .children(disk_cleanup::Category::ALL.into_iter().map(|category| {
+            .children(disk_cleanup::Category::available().map(|category| {
                 let target = Tab::Cleanup(category);
                 self.render_tab(
                     ("du-tab-cleanup", category as usize).into(),

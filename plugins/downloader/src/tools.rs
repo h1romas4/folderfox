@@ -159,6 +159,12 @@ pub fn ensure(
     ctl: &Ctl,
     report: Report,
 ) -> Result<PathBuf, Stop> {
+    if cfg!(target_os = "macos") {
+        // The pinned download sources below are for Windows and Linux only.
+        return in_path(tool.name()).ok_or_else(|| {
+            Stop::Failed(format!("{} is required on PATH on macOS", tool.name()))
+        });
+    }
     if tool == Tool::Aria2 && !cfg!(windows) {
         // There are no official builds for Linux.
         return in_path("aria2c").ok_or_else(|| {
@@ -332,6 +338,20 @@ pub fn system32(file: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_never_refreshes_from_foreign_downloads() {
+        let client = http::client("").unwrap();
+        let dir = std::env::temp_dir().join(format!("folderfox-path-only-{}", std::process::id()));
+        for tool in [Tool::YtDlp, Tool::GalleryDl, Tool::Deno, Tool::Aria2] {
+            let found = ensure(tool, &dir, &client, true, &Ctl::default(), &|_| panic!("unexpected download"));
+            match in_path(tool.name()) {
+                Some(path) => assert_eq!(found.unwrap(), path),
+                None => assert!(matches!(found, Err(Stop::Failed(message)) if message.contains("PATH"))),
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

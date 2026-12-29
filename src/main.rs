@@ -84,6 +84,10 @@ mod linux_vault;
 mod localsend_ui;
 mod location;
 mod look;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_vault;
 mod menu;
 mod mft_build;
 mod new_file;
@@ -237,7 +241,8 @@ fn main() {
             std::process::exit(api::run_cli(&payload));
         }
     }
-    let start_hidden = std::env::args_os().any(|a| a.to_str() == Some("--no-window"));
+    let start_hidden = cfg!(any(windows, target_os = "linux"))
+        && std::env::args_os().any(|a| a.to_str() == Some("--no-window"));
     // Used by the Windows installer: make / stop being the default file manager.
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--set-default") => std::process::exit(exit_code(defaultfm::set())),
@@ -474,6 +479,7 @@ enum QuitDecision {
     HideToTray,
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn tray_quit_decision(active_jobs: bool) -> QuitDecision {
     if active_jobs { QuitDecision::WaitForJobs } else { QuitDecision::QuitNow }
 }
@@ -489,6 +495,7 @@ fn window_closed_decision(active_jobs: bool, keep_in_tray: bool, tray_started: b
 }
 
 /// The tray icon asks for a window: opens one, or brings the open one forward.
+#[cfg(any(windows, target_os = "linux"))]
 fn open_from_tray(cx: &mut App) {
     cancel_quit_wait();
     if workspace::no_windows(cx) {
@@ -501,6 +508,7 @@ fn open_from_tray(cx: &mut App) {
 
 /// "Quit" of the tray icon. True: the program ends now. False: it waits for
 /// running jobs, and the icon has to keep answering until then.
+#[cfg(any(windows, target_os = "linux"))]
 fn quit_from_tray(stop_tray: fn(), cx: &mut App) -> bool {
     if tray_quit_decision(has_active_jobs()) == QuitDecision::WaitForJobs {
         wait_for_jobs_then_quit(cx, true);

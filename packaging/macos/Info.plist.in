@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>FolderFox</string>
+    <key>CFBundleExecutable</key>
+    <string>folderfox</string>
+    <key>CFBundleIconFile</key>
+    <string>FolderFox.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.kitsuneorg.FolderFox</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>FolderFox</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>@MIN_MACOS@</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>FolderFox uses the local network to discover devices and transfer files with LocalSend.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>FolderFox needs access to browse and manage files on network volumes you open.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>FolderFox needs access to browse and manage files on removable volumes you open.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>FolderFox uses your Desktop folder to browse, search and manage files there.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>FolderFox uses your Documents folder to browse, search and manage files there.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>FolderFox uses your Downloads folder to browse, search and manage downloaded files.</string>
+</dict>
+</plist>

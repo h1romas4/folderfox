@@ -288,7 +288,7 @@ fn version_failed_before(state: &UpdateState, version: &str) -> bool {
 
 fn current_install_key() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let (kind, target) = install_target(&exe);
+    let (kind, target) = install_target(&exe)?;
     Some(install_key(kind, &target))
 }
 
@@ -435,7 +435,7 @@ pub fn startup_guard() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };
-    let (kind, target) = install_target(&exe);
+    let Some((kind, target)) = install_target(&exe) else { return };
     let mine = install_key(kind, &target);
     remove_failed_leftovers(kind, &target);
     let handed_off = with_state(LOCK_ATTEMPTS, |locked| {
@@ -695,6 +695,9 @@ fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateSta
 /// This launch ends on purpose before `confirm_startup_ok()` (a running
 /// FolderFox took over its request): its attempt must not look like a crash.
 pub fn withdraw_startup_attempt() {
+    if !cfg!(any(windows, target_os = "linux")) {
+        return;
+    }
     let mine = current_install_key();
     // Patient: an attempt left behind looks like a crash to the next launch.
     with_state(LOCK_ATTEMPTS_PATIENT, |locked| {
@@ -719,7 +722,7 @@ fn withdraw_attempt(state: &mut UpdateState, owned: bool, me: u32) -> bool {
 /// and the staging folder may be removed.
 pub fn confirm_startup_ok() {
     let Ok(exe) = std::env::current_exe() else { return };
-    let (kind, target) = install_target(&exe);
+    let Some((kind, target)) = install_target(&exe) else { return };
     let mine = install_key(kind, &target);
     let try_confirm = move |attempts| {
         with_state(attempts, |locked| {
@@ -1148,15 +1151,22 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
 /// Which package this install takes and the file it replaces: the exe, or the
 /// AppImage file when running from one (not necessarily updatable, see
 /// `self_update_kind`).
-fn install_target(exe: &Path) -> (PackageKind, PathBuf) {
-    if cfg!(windows) {
-        return (PackageKind::WindowsZip, exe.to_path_buf());
+fn install_target(exe: &Path) -> Option<(PackageKind, PathBuf)> {
+    install_target_for(std::env::consts::OS, exe)
+}
+
+fn install_target_for(os: &str, exe: &Path) -> Option<(PackageKind, PathBuf)> {
+    // Applying a Linux tarball, even an already staged one, would break a signed .app.
+    match os {
+        "windows" => return Some((PackageKind::WindowsZip, exe.to_path_buf())),
+        "linux" => {}
+        _ => return None,
     }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    match validated_appimage_path_for(exe, var("APPIMAGE"), var("APPDIR")) {
+    Some(match validated_appimage_path_for(exe, var("APPIMAGE"), var("APPDIR")) {
         Some(image) => (PackageKind::AppImage, image),
         None => (PackageKind::LinuxTar, exe.to_path_buf()),
-    }
+    })
 }
 
 /// The `APPIMAGE` path when this process really runs from that image's mount
@@ -1211,7 +1221,7 @@ fn updatable(kind: PackageKind, target: &Path, is_file: bool, writable: &dyn Fn(
 /// The package kind and target file when this install can replace itself
 /// (false in Program Files without elevation, read-only or system folders).
 fn self_update_kind(exe: &Path) -> Option<(PackageKind, PathBuf)> {
-    let (kind, target) = install_target(exe);
+    let (kind, target) = install_target(exe)?;
     let is_file = is_replaceable(&target);
     updatable(kind, &target, is_file, &dir_writable).then_some((kind, target))
 }
@@ -1876,16 +1886,27 @@ mod tests {
     }
 
     #[test]
+    fn signed_app_bundles_are_manual_updates_only() {
+        let exe = Path::new("/Applications/FolderFox.app/Contents/MacOS/folderfox");
+        assert_eq!(install_target_for("macos", exe), None);
+        assert_eq!(install_target_for("windows", exe), Some((PackageKind::WindowsZip, exe.to_owned())));
+        #[cfg(target_os = "macos")]
+        assert_eq!(self_update_kind(exe), None);
+    }
+
+    #[test]
     fn package_names_and_comment_bind_version() {
         let win = package_asset(PackageKind::WindowsZip, "0.12.0");
-        assert_eq!(win, "folderfox-v0.12.0-windows-x64.zip");
-        assert_eq!(package_asset(PackageKind::LinuxTar, "0.12.0"), "folderfox-v0.12.0-linux-x64.tar.gz");
-        assert_eq!(package_asset(PackageKind::AppImage, "0.12.0"), "folderfox-v0.12.0-x86_64.AppImage");
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        let image_arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+        assert_eq!(win, format!("folderfox-v0.12.0-windows-{arch}.zip"));
+        assert_eq!(package_asset(PackageKind::LinuxTar, "0.12.0"), format!("folderfox-v0.12.0-linux-{arch}.tar.gz"));
+        assert_eq!(package_asset(PackageKind::AppImage, "0.12.0"), format!("folderfox-v0.12.0-{image_arch}.AppImage"));
         assert_eq!(expected_comment(PackageKind::WindowsZip, "0.12.0"), format!("folderfox 0.12.0 {win}"));
         // The comment differs per kind, so a signature for one asset is not valid for another.
         assert_eq!(
             expected_comment(PackageKind::AppImage, "0.12.0"),
-            "folderfox 0.12.0 folderfox-v0.12.0-x86_64.AppImage"
+            format!("folderfox 0.12.0 folderfox-v0.12.0-{image_arch}.AppImage")
         );
         assert_ne!(
             expected_comment(PackageKind::LinuxTar, "0.12.0"),

@@ -70,7 +70,7 @@ pub const LIST: &[Dep] = &[
 ];
 
 /// The rest comes from the packages of the distribution, see `packages`.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub const LIST: &[Dep] = &[Dep {
     id: "fzf",
     name: "fzf",
@@ -81,6 +81,9 @@ pub const LIST: &[Dep] = &[Dep {
     files: &["fzf"],
     arch: "x86_64",
 }];
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const LIST: &[Dep] = &[];
 
 fn normalized_arch(arch: &str) -> &'static str {
     match arch {
@@ -457,6 +460,9 @@ fn from_tar_gz(archive: &Path, to: &Path, want: &[&str]) -> Result<BTreeMap<Stri
 /// The command that installs the packages behind the missing `tools` (names
 /// of `about::detect`), for the package manager found here.
 pub fn packages(tools: &[&str]) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
     let managers = [
         ("apt-get", "sudo apt install"),
         ("dnf", "sudo dnf install"),
@@ -631,7 +637,7 @@ mod tests {
 
     #[test]
     fn downloads_match_the_running_architecture() {
-        assert!(dep_for_arch("fzf", "x86_64").is_some());
+        assert_eq!(dep_for_arch("fzf", "x86_64").is_some(), cfg!(any(windows, target_os = "linux")));
         assert!(dep_for_arch("fzf", "aarch64").is_none());
         let x64 = dep(b"x", &["tool.exe"]);
         assert!(dep_supports_arch(&x64, "x86_64"));

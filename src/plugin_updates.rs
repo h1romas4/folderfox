@@ -77,8 +77,7 @@ fn below(version: &str, lowest: &str) -> bool {
 
 /// `folderfox-plugin-downloader-v0.4.0-windows-x64.zip`, as CI names it.
 pub fn asset(id: &str, version: &str) -> String {
-    let os = if cfg!(windows) { "windows" } else { "linux" };
-    asset_for_arch(id, version, os, std::env::consts::ARCH)
+    asset_for_arch(id, version, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Release asset name for an explicit OS and target architecture.
@@ -91,10 +90,13 @@ pub fn asset_for_arch(id: &str, version: &str, os: &str, arch: &str) -> String {
     format!("folderfox-plugin-{id}-v{version}-{os}-{arch}.zip")
 }
 
-/// Plugin releases currently contain x64 binaries only. On ARM64 the index is
-/// not downloaded so an incompatible x64 plugin is never installed.
-pub fn arch_supported(arch: &str) -> bool {
-    matches!(arch, "x86_64" | "x64" | "amd64")
+/// Keep in sync with the published targets in plugins.yml.
+fn target_supported(os: &str, arch: &str) -> bool {
+    matches!(os, "windows" | "linux") && matches!(arch, "x86_64" | "x64" | "amd64")
+}
+
+fn published_target() -> bool {
+    target_supported(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 pub fn package_url(id: &str, version: &str) -> String {
@@ -140,7 +142,7 @@ pub fn cached() -> Option<Index> {
 
 /// Fetches the list and keeps it.
 pub fn fetch(mirror: &str) -> Result<Index, String> {
-    if !arch_supported(std::env::consts::ARCH) {
+    if !published_target() {
         return Err(crate::i18n::tr("Плагины для этой архитектуры пока не выпускаются").into());
     }
     let url = format!("{REPO}/plugins/plugins.json");
@@ -167,7 +169,7 @@ fn last_check() -> u64 {
 
 /// A newer version of an installed plugin, from the list fetched last.
 pub fn available(id: &str, installed: &str) -> Option<String> {
-    if !arch_supported(std::env::consts::ARCH) {
+    if !published_target() {
         return None;
     }
     let index = cached()?;
@@ -195,6 +197,9 @@ fn update_idle(mirror: &str, lang: &str) -> Vec<String> {
 /// Looks for new versions once a day and installs them when the plugin is
 /// idle, if the settings say so.
 pub fn start_background(cx: &mut App) {
+    if !published_target() {
+        return;
+    }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs(60)).await;
         loop {
@@ -282,7 +287,8 @@ mod tests {
     #[test]
     fn names_of_packages() {
         let name = asset("downloader", "0.4.0");
-        assert!(name.starts_with("folderfox-plugin-downloader-v0.4.0-") && name.ends_with("-x64.zip"));
+        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+        assert_eq!(name, format!("folderfox-plugin-downloader-v0.4.0-{}-{arch}.zip", std::env::consts::OS));
         assert!(package_url("downloader", "0.4.0").ends_with(&format!("/plugin-downloader-v0.4.0/{name}")));
     }
 
@@ -291,7 +297,9 @@ mod tests {
         assert_eq!(asset_for_arch("downloader", "0.4.0", "windows", "x86_64"), "folderfox-plugin-downloader-v0.4.0-windows-x64.zip");
         assert_eq!(asset_for_arch("downloader", "0.4.0", "windows", "aarch64"), "folderfox-plugin-downloader-v0.4.0-windows-arm64.zip");
         assert_eq!(asset_for_arch("downloader", "0.4.0", "linux", "aarch64"), "folderfox-plugin-downloader-v0.4.0-linux-arm64.zip");
-        assert!(arch_supported("x86_64"));
-        assert!(!arch_supported("aarch64"));
+        assert_eq!(asset_for_arch("downloader", "0.4.0", "macos", "aarch64"), "folderfox-plugin-downloader-v0.4.0-macos-arm64.zip");
+        assert!(target_supported("windows", "x86_64") && target_supported("linux", "x86_64"));
+        assert!(!target_supported("linux", "aarch64"));
+        assert!(!target_supported("macos", "aarch64") && !target_supported("macos", "x86_64"));
     }
 }

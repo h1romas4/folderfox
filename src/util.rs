@@ -18,10 +18,26 @@ pub fn ensure_tls_provider() {
     });
 }
 
+/// Never probe or create portable settings inside a signed application bundle.
+pub(crate) fn portable_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    portable_dir_for(&exe, cfg!(target_os = "macos")).map(Path::to_owned)
+}
+
+fn portable_dir_for(exe: &Path, macos: bool) -> Option<&Path> {
+    let dir = exe.parent()?;
+    if macos && dir.ends_with("Contents/MacOS")
+        && dir.ancestors().nth(2)?.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("app")))
+    {
+        return None;
+    }
+    Some(dir)
+}
+
 /// `<config>/FolderFox` (or portable folder / `FOLDERFOX_CONFIG_DIR` override).
 pub fn config_dir() -> Option<PathBuf> {
     let env_dir = std::env::var_os("FOLDERFOX_CONFIG_DIR").map(PathBuf::from);
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+    let exe_dir = portable_exe_dir();
     let default_dir = dirs::config_dir().map(|d| d.join("FolderFox"));
     folderfox_core::config::resolve_config_dir(env_dir.as_deref(), exe_dir.as_deref(), default_dir)
 }
@@ -285,6 +301,15 @@ pub fn name_key(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_settings_skip_only_macos_app_bundles() {
+        let bundled = Path::new("/Applications/FolderFox.app/Contents/MacOS/folderfox");
+        assert_eq!(portable_dir_for(bundled, true), None);
+        assert_eq!(portable_dir_for(bundled, false), bundled.parent());
+        let standalone = Path::new("/tmp/FolderFox/Contents/MacOS/folderfox");
+        assert_eq!(portable_dir_for(standalone, true), standalone.parent());
+    }
 
     #[test]
     fn glob_linear_and_unicode() {

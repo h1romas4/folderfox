@@ -2309,6 +2309,18 @@ Git в строке состояния	Git in der Statusleiste
 остались временные имена:	Es bleiben temporäre Namen übrig:
 Не открыто {} из {}. {}: {}	Nicht geöffnet: {} von {}. {}: {}
 xdg-open завершился с кодом {}	xdg-open wurde mit Code {} beendet
+open завершился с кодом {}	open wurde mit Code {} beendet
+Показать в Finder	Im Finder anzeigen
+Не удалось записать в буфер обмена	Schreiben in die Zwischenablage fehlgeschlagen
+Для управления корзиной используйте Finder.	Verwalten Sie den Papierkorb im Finder.
+Для управления томами используйте Finder.	Verwalten Sie Volumes im Finder.
+Выберите графический редактор или укажите команду терминала.	Wählen Sie einen grafischen Editor oder geben Sie einen Terminalbefehl an.
+Замена Finder по умолчанию не поддерживается.	Der Finder kann nicht als Standarddateimanager ersetzt werden.
+Неверная ссылка на запись в Связке ключей.	Ungültiger Verweis auf einen Schlüsselbundeintrag.
+Недопустимое значение в Связке ключей.	Ungültiger Wert im Schlüsselbund.
+Ошибка записи в Связку ключей (OSStatus {})	Schreiben in den Schlüsselbund fehlgeschlagen (OSStatus {})
+Ошибка чтения из Связки ключей (OSStatus {})	Lesen aus dem Schlüsselbund fehlgeschlagen (OSStatus {})
+Профиль удалён, но запись осталась в Связке ключей (OSStatus {})	Profil gelöscht. Der Eintrag bleibt im Schlüsselbund (OSStatus {})
 Некорректное имя пользователя	Ungültiger Benutzername
 Запрещено безвозвратное удаление системного каталога: {}	Das dauerhafte Löschen eines Systemverzeichnisses ist verboten: {}
 Некорректное имя сервера или пользователя	Ungültiger Server- oder Benutzername
