@@ -184,21 +184,6 @@ fn set_locked(id: &str, locked: bool) {
     }
 }
 
-/// Applies in-memory session secrets over loaded profiles. Session secrets are
-/// only populated when the system keychain rejected a save (and cleared once a
-/// later save succeeds or the account is removed), so they always win over a
-/// stale or locked keychain entry for the rest of this session.
-fn apply_session_secrets(profiles: &mut CloudProfiles, expected_gen: Option<u64>) {
-    for p in &mut profiles.profiles {
-        if let Some(s) = session_secret_get(&p.id) {
-            p.secret = s;
-            if expected_gen.is_none_or(|g| LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == g) {
-                set_locked(&p.id, false);
-            }
-        }
-    }
-}
-
 /// Loads both decrypted profiles and the exact raw on-disk snapshot (plus
 /// in-process secret generations) for optimistic conflict detection in `CloudModal`.
 fn load_profiles_snapshot() -> (CloudProfiles, CloudProfiles, std::collections::HashMap<String, u64>) {
@@ -1652,7 +1637,7 @@ mod secret_tests {
         let id = "test-session-override-p1-4";
         session_secret_set(id, "new-pw");
         set_locked(id, true);
-        let mut profiles = CloudProfiles {
+        let profiles = CloudProfiles {
             profiles: vec![CloudProfile {
                 id: id.into(),
                 name: "Cloud".into(),
@@ -1666,7 +1651,8 @@ mod secret_tests {
                 jumps: Vec::new(),
             }],
         };
-        apply_session_secrets(&mut profiles, None);
+        let (profiles, had_err) = unlock_profiles(profiles, None);
+        assert!(!had_err);
         assert_eq!(profiles.find(id).unwrap().secret, "new-pw");
         assert!(!is_locked(id));
         session_secret_clear(id);
@@ -1714,12 +1700,13 @@ mod secret_tests {
 
         // A later reload finds the keychain locked and returns empty secrets for
         // both sibling accounts; the session copies win and keep them unlocked.
-        let mut reloaded = CloudProfiles {
+        let reloaded = CloudProfiles {
             profiles: vec![profile(id, ""), profile(sibling, "")],
         };
         set_locked(id, true);
         set_locked(sibling, true);
-        apply_session_secrets(&mut reloaded, None);
+        let (reloaded, had_err) = unlock_profiles(reloaded, None);
+        assert!(!had_err);
         assert_eq!(reloaded.find(id).unwrap().secret, "pw-a");
         assert_eq!(reloaded.find(sibling).unwrap().secret, "pw-b");
         assert!(!is_locked(id));

@@ -1965,11 +1965,6 @@ fn folder_kind_for(names: &HashMap<String, bool>, name: &str, case_insensitive: 
     })
 }
 
-/// Whether an exact remote name is present in a folder listing.
-fn folder_kind(names: &HashMap<String, bool>, name: &str) -> Option<bool> {
-    folder_kind_for(names, name, false)
-}
-
 enum Src {
     Local(PathBuf),
     Remote { acc: String, entry: RemoteEntry },
@@ -3698,10 +3693,10 @@ mod tests {
             media: None,
         };
         let names = folder_names([entry("Docs", true), entry("readme.txt", false)]);
-        assert_eq!(folder_kind(&names, "Docs"), Some(true));
-        assert_eq!(folder_kind(&names, "readme.txt"), Some(false));
-        assert_eq!(folder_kind(&names, "docs"), None, "case-sensitive server names");
-        assert_eq!(folder_kind(&names, "README.txt"), None);
+        assert_eq!(folder_kind_for(&names, "Docs", false), Some(true));
+        assert_eq!(folder_kind_for(&names, "readme.txt", false), Some(false));
+        assert_eq!(folder_kind_for(&names, "docs", false), None, "case-sensitive server names");
+        assert_eq!(folder_kind_for(&names, "README.txt", false), None);
         // Free-name lookup must not think `docs` collides with `Docs`.
         let taken = folder_names([entry("Docs", true)]);
         assert_eq!(unique_name(|n| taken.contains_key(n), "docs"), "docs");

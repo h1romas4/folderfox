@@ -73,9 +73,9 @@ pub fn is_scheme_uri(path: &Path) -> bool {
 }
 
 /// A GVfs URI rather than a file system path.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-pub fn is_uri(path: &Path) -> bool {
+fn is_uri(path: &Path) -> bool {
     // The Recycle Bin is a virtual folder on every system.
     crate::trash::is_trash(path)
         || crate::disk_usage::is_page(path)
