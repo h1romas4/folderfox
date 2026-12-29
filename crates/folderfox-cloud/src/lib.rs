@@ -348,11 +348,42 @@ pub fn list(profile: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, 
     }
 }
 
+/// Maximum body size for directory listing / API metadata responses (128 MiB).
+pub(crate) const MAX_API_BODY_BYTES: u64 = 128 << 20;
+
+/// Matches an HTTP/FTP numeric status code as a standalone token so host ports
+/// (`host:4040`) and filenames (`report_5501.txt`) never look like errors.
+fn has_status_code(low: &str, code: &str) -> bool {
+    let bytes = low.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = low[start..].find(code).map(|i| start + i) {
+        let before_ok = pos == 0 || {
+            let b = bytes[pos - 1];
+            !(b.is_ascii_alphanumeric() || b == b':' || b == b'.' || b == b'/' || b == b'-' || b == b'_')
+        };
+        let end = pos + needle.len();
+        let after_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + needle.len();
+    }
+    false
+}
+
 /// True when an error text means "no such folder" (and not a network or
 /// permission failure).
 pub fn looks_missing(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    low.contains("404") || low.contains("550") || low.contains("not found") || low.contains("not exist") || low.contains("no such")
+    has_status_code(&low, "404")
+        || has_status_code(&low, "550")
+        || low.contains("not found")
+        || low.contains("not exist")
+        || low.contains("no such")
 }
 
 /// Like [`list`], but `Ok(None)` for a folder that does not exist; every
@@ -1009,6 +1040,10 @@ mod tests {
         assert_eq!(split_rel("/a/b/"), ("a", "b"));
         assert_eq!(split_rel("a//b"), ("a/", "b"));
         assert!(looks_missing("404 NOT FOUND") && looks_missing("no such file"));
+        assert!(!looks_missing("WebDAV connect http://host:4040/dav failed"));
+        assert!(!looks_missing("WebDAV connect http://host:404/dav failed"));
+        assert!(!looks_missing("cannot open report_550.txt"));
+        assert!(!looks_missing("status 5501"));
         assert!(!looks_missing(""));
         assert!(is_unsupported(UNSUPPORTED) && !is_unsupported("other"));
         assert!(can_prune_empty_dir(CloudKind::Ftp) && can_prune_empty_dir(CloudKind::Sftp) && can_prune_empty_dir(CloudKind::S3));

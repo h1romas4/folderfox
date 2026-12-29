@@ -54,6 +54,28 @@ pub fn for_each_entry<F>(
 where
     F: FnMut(&str, bool, &mut dyn io::Read) -> Result<(), ArchiveError>,
 {
+    for_each_entry_with_meta(arc, password, |name, is_dir, data, _, _| {
+        on_entry(name, is_dir, data)
+    })
+}
+
+/// Like [`for_each_entry`], additionally passing each entry's modification
+/// time and Unix permission mode (when stored in the upper 16 bits of
+/// `windows_attributes` with the `0x8000` marker).
+pub fn for_each_entry_with_meta<F>(
+    arc: &Path,
+    password: Option<&str>,
+    mut on_entry: F,
+) -> Result<(), ArchiveError>
+where
+    F: FnMut(
+        &str,
+        bool,
+        &mut dyn io::Read,
+        Option<SystemTime>,
+        Option<u32>,
+    ) -> Result<(), ArchiveError>,
+{
     let pw = password
         .map(sevenz_rust2::Password::from)
         .unwrap_or_else(sevenz_rust2::Password::empty);
@@ -63,7 +85,13 @@ where
     let (mut failure, mut garbled) = (None, false);
     let walked = reader.for_each_entries(|entry, data| {
         let mut data = Watched { inner: data, failed: false };
-        let res = on_entry(&entry.name, entry.is_directory, &mut data);
+        let mtime = entry
+            .has_last_modified_date
+            .then(|| filetime_to_system(u64::from(entry.last_modified_date)))
+            .flatten();
+        let unix_mode = (entry.has_windows_attributes && (entry.windows_attributes & 0x8000) != 0)
+            .then_some(entry.windows_attributes >> 16);
+        let res = on_entry(&entry.name, entry.is_directory, &mut data, mtime, unix_mode);
         garbled |= data.failed;
         if let Err(e) = res {
             failure = Some(e);

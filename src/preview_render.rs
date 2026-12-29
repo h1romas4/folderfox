@@ -284,7 +284,7 @@ impl Render for Preview {
             Content::Archive(view) => {
                 let o = &view.overview;
                 let packed = self.entry.as_ref().map(|e| e.size).unwrap_or(0);
-                const ROWS: usize = 2000;
+                const ROWS: usize = 300;
                 let accent = cx.theme().accent;
                 v_flex()
                     .gap_2()
@@ -478,7 +478,7 @@ impl Render for Preview {
                     .into_any_element()
             }
             Content::Torrent(info) => {
-                const ROWS: usize = 2000;
+                const ROWS: usize = 300;
                 let mut rows: Vec<(&'static str, String)> = vec![
                     (tr("Общий размер"), fs::format_size(info.total_size)),
                     (tr("Файлов"), info.files.len().to_string()),

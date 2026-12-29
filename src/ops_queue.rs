@@ -1083,6 +1083,12 @@ pub(super) fn start_job(
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
+        if crate::util::path_inside_any(&dest, &sources) {
+            let msg = tr("нельзя копировать или перемещать папку в саму себя").to_string();
+            *job.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+            let _ = done.send(Err(msg));
+            return;
+        }
         let disks = involved_disks(&sources, &dest);
         let result = match disk_scheduler().acquire(disks, &job) {
             Some(_slot) => {

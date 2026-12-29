@@ -374,6 +374,8 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
     })?;
     let xml = resp
         .body_mut()
+        .with_config()
+        .limit(crate::MAX_API_BODY_BYTES)
         .read_to_string()
         .map_err(|e| dav_error("WebDAV read error", e))?;
     parse_multistatus(&xml, rel_path, &url_path(&url))

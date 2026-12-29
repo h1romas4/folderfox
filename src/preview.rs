@@ -4214,7 +4214,15 @@ impl Preview {
                 let sel_bg = theme.selection;
                 let (picked, all) = (self.sheet_cell, self.sheet_all);
                 let visible = visible_sheet_rows(&current.rows, &self.find_query);
-                let body = visible.iter().map(|&r| {
+                let row_h = f32::from(crate::ui::s(22.)).max(1.0);
+                let scroll_y = (-f32::from(self.sheet_scroll.offset().y)).max(0.0);
+                let view_h = f32::from(self.sheet_scroll.bounds().size.height).max(800.0);
+                let total_rows = visible.len();
+                let start = ((scroll_y / row_h).floor() as usize).saturating_sub(25).min(total_rows);
+                let end = (((scroll_y + view_h) / row_h).ceil() as usize).saturating_add(25).min(total_rows);
+                let top_pad = start as f32 * row_h;
+                let bot_pad = total_rows.saturating_sub(end) as f32 * row_h;
+                let body = visible[start..end].iter().map(|&r| {
                     let row = &current.rows[r];
                     h_flex().w(crate::ui::s(total_w)).flex_shrink_0().child(head(ROW_NUM_W, (r + 1).to_string(), true)).children(
                         (0..cols).filter(|&c| widths[c] > 0.0).map(|c| {
@@ -4330,6 +4338,9 @@ impl Preview {
                                     this.sheet_scroll.set_offset(point(next_x, off.y));
                                     cx.stop_propagation();
                                     cx.notify();
+                                } else {
+                                    // Refresh the windowed row slice on vertical wheel scroll.
+                                    cx.notify();
                                 }
                             }))
                             .child(
@@ -4340,7 +4351,9 @@ impl Preview {
                                     .border_l_1()
                                     .border_color(border)
                                     .child(header)
-                                    .children(body),
+                                    .when(top_pad > 0.0, |d| d.child(div().h(px(top_pad)).flex_shrink_0()))
+                                    .children(body)
+                                    .when(bot_pad > 0.0, |d| d.child(div().h(px(bot_pad)).flex_shrink_0())),
                             ),
                     )
                     .into_any_element()

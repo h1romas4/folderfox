@@ -308,6 +308,8 @@ fn raw_call(
     };
     let mut resp = result.map_err(|e| format!("Cloudreve {path}: {e}"))?;
     resp.body_mut()
+        .with_config()
+        .limit(crate::MAX_API_BODY_BYTES)
         .read_json()
         .map_err(|e| format!("Cloudreve {path}: ответ не JSON ({e}); это точно Cloudreve v4?"))
 }
@@ -458,6 +460,7 @@ fn list_with_policy(p: &CloudProfile, rel_path: &str) -> Result<(Vec<RemoteEntry
     let mut policy = String::new();
     let mut page = 0usize;
     let mut next_token = String::new();
+    let mut exhausted = true;
     for _ in 0..400 {
         let mut q = vec![("uri", uri.clone()), ("page_size", PAGE_SIZE.to_string())];
         if next_token.is_empty() {
@@ -475,8 +478,14 @@ fn list_with_policy(p: &CloudProfile, rel_path: &str) -> Result<(Vec<RemoteEntry
         match pg.next_token.filter(|t| !t.is_empty()) {
             Some(t) if pg.is_cursor => next_token = t,
             _ if !pg.is_cursor && n >= PAGE_SIZE => page += 1,
-            _ => break,
+            _ => {
+                exhausted = false;
+                break;
+            }
         }
+    }
+    if exhausted {
+        return Err("Cloudreve: слишком много страниц в ответе (>200 000 файлов)".into());
     }
     Ok((all, policy))
 }
@@ -618,36 +627,62 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
     let chunk = if sess.chunk_size == 0 { size.max(1) } else { sess.chunk_size };
     let mut file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let total = if size == 0 { 1 } else { size.div_ceil(chunk) };
-    let token = if via_api { Some(bearer(&api_agent(), p, false)?) } else { None };
+    let mut token = if via_api { Some(bearer(&api_agent(), p, false)?) } else { None };
+    let can_relogin = via_api && !p.username.trim().is_empty();
     for idx in 0..total {
         let want = chunk.min(size - idx * chunk);
-        let req = if via_api {
-            agent
-                .post(&api_url(p, &format!("/file/upload/{}/{idx}", sess.id)))
-                .header("Authorization", &format!("Bearer {}", token.as_deref().unwrap_or("")))
-        } else {
-            let base = sess.remote_urls.first().ok_or("Cloudreve: нет URL удалённого узла")?;
-            agent
-                .post(base)
-                .query("chunk", idx.to_string())
-                .header("Authorization", &format!("Bearer {}", sess.credential))
-        };
-        // The part streams from the file; the explicit length keeps it from
-        // being sent chunked.
-        let mut part = ProgressReader::new((&mut file).take(want), progress);
-        let sent = req
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", want.to_string())
-            .send(ureq::SendBody::from_reader(&mut part));
-        let mut resp = match sent {
-            Ok(r) => r,
-            Err(_) if progress.cancelled() => return Err(CANCELLED.into()),
-            Err(e) => return Err(format!("Cloudreve загрузка части {idx}: {e}")),
-        };
-        if !resp.status().is_success() {
-            return Err(format!("Cloudreve загрузка части {idx}: {}", resp.status()));
+        let chunk_offset = idx * chunk;
+        let mut attempt = 0u8;
+        loop {
+            if attempt > 0 {
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(chunk_offset)).map_err(|e| e.to_string())?;
+            }
+            let req = if via_api {
+                agent
+                    .post(&api_url(p, &format!("/file/upload/{}/{idx}", sess.id)))
+                    .header("Authorization", &format!("Bearer {}", token.as_deref().unwrap_or("")))
+            } else {
+                let base = sess.remote_urls.first().ok_or("Cloudreve: нет URL удалённого узла")?;
+                agent
+                    .post(base)
+                    .query("chunk", idx.to_string())
+                    .header("Authorization", &format!("Bearer {}", sess.credential))
+            };
+            // The part streams from the file; the explicit length keeps it from
+            // being sent chunked.
+            let mut part = ProgressReader::new((&mut file).take(want), progress);
+            let sent = req
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", want.to_string())
+                .send(ureq::SendBody::from_reader(&mut part));
+            let mut resp = match sent {
+                Ok(r) => r,
+                Err(_) if progress.cancelled() => return Err(CANCELLED.into()),
+                Err(ureq::Error::StatusCode(401)) if attempt == 0 && can_relogin => {
+                    token = Some(bearer(&api_agent(), p, true)?);
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(format!("Cloudreve загрузка части {idx}: {e}")),
+            };
+            if resp.status().as_u16() == 401 && attempt == 0 && can_relogin {
+                token = Some(bearer(&api_agent(), p, true)?);
+                attempt += 1;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return Err(format!("Cloudreve загрузка части {idx}: {}", resp.status()));
+            }
+            match check_chunk_reply(resp.body_mut(), via_api) {
+                Ok(()) => break,
+                Err(e) if attempt == 0 && can_relogin && e.contains("401") => {
+                    token = Some(bearer(&api_agent(), p, true)?);
+                    attempt += 1;
+                }
+                Err(e) => return Err(format!("Cloudreve загрузка части {idx}: {e}")),
+            }
         }
-        check_chunk_reply(resp.body_mut(), via_api).map_err(|e| format!("Cloudreve загрузка части {idx}: {e}"))?;
     }
     Ok(())
 }

@@ -280,57 +280,68 @@ pub fn path_starts_with(path: &Path, base: &Path) -> bool {
     }
 }
 
+/// Checks whether `path` is the same entry as any path in `bases` or lives
+/// inside one of them, collecting `path`'s ancestor `(dev, ino)` IDs at most
+/// once on Unix instead of repeating `stat` calls for every base.
+pub fn path_inside_any(path: &Path, bases: &[PathBuf]) -> bool {
+    if bases.is_empty() {
+        return false;
+    }
+    if bases.iter().any(|base| path_starts_with(path, base)) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut ancestor_ids: Vec<(u64, u64)> = Vec::new();
+        for (depth, ancestor) in path.ancestors().enumerate() {
+            let meta = if depth == 0 {
+                std::fs::symlink_metadata(ancestor)
+            } else {
+                std::fs::metadata(ancestor)
+            };
+            if let Ok(meta) = meta {
+                ancestor_ids.push((meta.dev(), meta.ino()));
+            }
+        }
+        for base in bases {
+            if let Ok(base_meta) = std::fs::symlink_metadata(base) {
+                let target = (base_meta.dev(), base_meta.ino());
+                if ancestor_ids.contains(&target) {
+                    return true;
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                if macos_case_insensitive_starts_with(path, base) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_case_insensitive_starts_with(path: &Path, base: &Path) -> bool {
+    let mut pc = path.components();
+    for bc in base.components() {
+        let Some(c) = pc.next() else {
+            return false;
+        };
+        if c.as_os_str().to_string_lossy().to_lowercase() != bc.as_os_str().to_string_lossy().to_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks whether `path` is the same entry as `base` or lives inside it.
 /// Uses the fast lexical check first, then compares `(dev, ino)` across real
 /// ancestors on Unix (catching APFS case-insensitivity and firmlinks/aliases
 /// when paths exist) and case-insensitive components on macOS.
+#[cfg(test)]
 pub fn is_same_or_inside(path: &Path, base: &Path) -> bool {
-    if path_starts_with(path, base) {
-        return true;
-    }
-    #[cfg(unix)]
-    let base_exists = {
-        use std::os::unix::fs::MetadataExt as _;
-        if let Ok(base_meta) = std::fs::symlink_metadata(base) {
-            let target = (base_meta.dev(), base_meta.ino());
-            for (depth, ancestor) in path.ancestors().enumerate() {
-                let meta = if depth == 0 {
-                    std::fs::symlink_metadata(ancestor)
-                } else {
-                    std::fs::metadata(ancestor)
-                };
-                if let Ok(meta) = meta
-                    && (meta.dev(), meta.ino()) == target
-                {
-                    return true;
-                }
-            }
-            true
-        } else {
-            false
-        }
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = base_exists;
-    #[cfg(target_os = "macos")]
-    if !base_exists {
-        let mut pc = path.components();
-        let mut matched = true;
-        for bc in base.components() {
-            let Some(c) = pc.next() else {
-                matched = false;
-                break;
-            };
-            if c.as_os_str().to_string_lossy().to_lowercase() != bc.as_os_str().to_string_lossy().to_lowercase() {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            return true;
-        }
-    }
-    false
+    path_inside_any(path, &[base.to_path_buf()])
 }
 
 /// Canonical lookup key for a path or filename (lowercased on Windows).

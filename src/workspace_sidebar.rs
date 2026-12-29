@@ -39,7 +39,10 @@ fn ensure_trash_refresh_loop(cx: &mut Context<Workspace>) {
         let _guard = TrashRefreshGuard;
         let mut last = crate::trash::cached_non_empty();
         loop {
-            crate::trash::refresh_non_empty_async();
+            let active = cx.update(|cx| cx.active_window().is_some());
+            if active {
+                crate::trash::refresh_non_empty_async();
+            }
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(5))
                 .await;

@@ -289,6 +289,8 @@ fn get_json<T: for<'de> Deserialize<'de>>(p: &CloudProfile, base: &str, path: &s
         Err(e) => return Err(format_immich_err(path, base, &e)),
     };
     resp.body_mut()
+        .with_config()
+        .limit(crate::MAX_API_BODY_BYTES)
         .read_json()
         .map_err(|e| format!("Immich JSON ({path}): {e}"))
 }
@@ -314,6 +316,8 @@ fn post_json<T: for<'de> Deserialize<'de>>(
         Err(e) => return Err(format_immich_err(path, base, &e)),
     };
     resp.body_mut()
+        .with_config()
+        .limit(crate::MAX_API_BODY_BYTES)
         .read_json()
         .map_err(|e| format!("Immich JSON ({path}): {e}"))
 }

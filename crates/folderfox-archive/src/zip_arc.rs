@@ -101,6 +101,12 @@ fn write_entry<R: io::Read + ?Sized>(
         if let Some(data) = motw {
             crate::write_motw(&actual, data);
         }
+        // Apply mtime after MOTW because writing an NTFS ADS updates LastWriteTime.
+        crate::apply_entry_metadata(
+            &file,
+            entry.last_modified().and_then(zip_entry_time),
+            entry.unix_mode(),
+        );
         Ok(n)
     })();
     match res {

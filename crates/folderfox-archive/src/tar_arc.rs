@@ -5,7 +5,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::streams::{Comp, compress_file, open_stream};
+use crate::streams::{Comp, compress_file_observed, open_stream};
 use crate::{ArchiveError, ArchiveItem, Observer};
 
 /// Copies an entry's header while preserving the logical size from PAX / GNU
@@ -166,6 +166,30 @@ pub fn extract_entries<F>(
 where
     F: FnMut(&str, bool, &mut dyn std::io::Read) -> Result<Option<PathBuf>, ArchiveError>,
 {
+    extract_entries_with_meta(arc, comp, dest, wanted, obs, |path, is_dir, data, _, _| {
+        write(path, is_dir, data)
+    })
+}
+
+/// Like [`extract_entries`], additionally passing each entry's modification
+/// time and Unix permission mode (when stored in the TAR header).
+pub fn extract_entries_with_meta<F>(
+    arc: &Path,
+    comp: Comp,
+    dest: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    obs: &dyn Observer,
+    mut write: F,
+) -> Result<ExtractReport, ArchiveError>
+where
+    F: FnMut(
+        &str,
+        bool,
+        &mut dyn std::io::Read,
+        Option<std::time::SystemTime>,
+        Option<u32>,
+    ) -> Result<Option<PathBuf>, ArchiveError>,
+{
     let mut ar = tar::Archive::new(open_stream(arc, comp)?);
     let mut report = ExtractReport::default();
     let mut extracted_files: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
@@ -174,7 +198,14 @@ where
             return Err(ArchiveError::Cancelled);
         }
         let mut e = e.map_err(|e| ArchiveError::Other(e.to_string()))?;
-        let et = e.header().entry_type();
+        let header = e.header();
+        let et = header.entry_type();
+        let mtime = header
+            .mtime()
+            .ok()
+            .filter(|&s| s > 0)
+            .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let mode = header.mode().ok();
         let path = e.path().map_err(|e| ArchiveError::Other(e.to_string()))?.to_string_lossy().into_owned();
         if et.is_gnu_longname()
             || et.is_gnu_longlink()
@@ -187,7 +218,7 @@ where
             continue;
         }
         if et.is_file() || et.is_dir() {
-            let written_path = write(&path, et.is_dir(), &mut e)?;
+            let written_path = write(&path, et.is_dir(), &mut e, mtime, mode)?;
             if et.is_dir() {
                 report.extracted += 1;
             } else if let Some(actual) = written_path {
@@ -207,7 +238,7 @@ where
             let opened = target.as_deref().and_then(|p| open_existing_within(dest, p));
             match opened {
                 Some(mut file) => {
-                    if let Some(actual) = write(&path, false, &mut file)? {
+                    if let Some(actual) = write(&path, false, &mut file, mtime, mode)? {
                         report.extracted += 1;
                         if let Some(clean) = clean_link_path(&path) {
                             extracted_files.insert(clean, actual);
@@ -421,7 +452,11 @@ pub fn write_plan_observed(
     if comp == Comp::Plain {
         return Ok(actual_plain);
     }
-    let packed = compress_file(&actual_plain, tmp, comp, level);
+    let packed = if obs.cancelled() {
+        Err(crate::CANCELLED.to_string())
+    } else {
+        compress_file_observed(&actual_plain, tmp, comp, level, obs)
+    };
     let _ = std::fs::remove_file(&actual_plain);
     packed
 }
@@ -590,7 +625,7 @@ pub fn rewrite_observed(
     let packed = if obs.cancelled() {
         Err(crate::CANCELLED.to_string())
     } else {
-        compress_file(&actual_plain, tmp, comp, level)
+        compress_file_observed(&actual_plain, tmp, comp, level, obs)
     };
     let _ = std::fs::remove_file(&actual_plain);
     packed

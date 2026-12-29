@@ -157,6 +157,26 @@ pub fn write_motw(file: &Path, data: &[u8]) {
 #[cfg(not(windows))]
 pub fn write_motw(_file: &Path, _data: &[u8]) {}
 
+/// Restores an archive entry's modification time and (on Unix) safe permission
+/// bits (`mode & 0o777`, never setuid/setgid/sticky). Best-effort: errors are
+/// ignored so filesystems without full metadata still extract cleanly.
+pub fn apply_entry_metadata(
+    file: &std::fs::File,
+    mtime: Option<std::time::SystemTime>,
+    unix_mode: Option<u32>,
+) {
+    if let Some(t) = mtime {
+        let _ = file.set_modified(t);
+    }
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+}
+
 /// Error text of an operation stopped by the user (see [`Observer`]).
 pub const CANCELLED: &str = "CANCELLED";
 

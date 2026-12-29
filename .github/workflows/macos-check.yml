@@ -13,8 +13,9 @@ jobs:
     timeout-minutes: 210
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
-        task: [tests, bundle]
+        task: [bundle, tests]
     env:
       TARGET: aarch64-apple-darwin
       MACOSX_DEPLOYMENT_TARGET: "12.0"

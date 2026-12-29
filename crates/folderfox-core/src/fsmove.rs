@@ -181,12 +181,20 @@ fn link_then_unlink_no_replace(
 }
 
 /// Safe no-replace fallback for filesystems that lack both `RENAME_EXCL` and
-/// hard links (notably exFAT on macOS). Only handles regular files; refuses
-/// symlinks and directories so existing destinations are never overwritten.
+/// hard links (notably exFAT on macOS). Regular files use exclusive
+/// `create_new` copy + unlink; directories and symlinks fall back to plain
+/// `rename(2)` after checking `dst` does not exist (narrow TOCTOU window).
 #[cfg(any(target_os = "macos", all(unix, test)))]
 fn copy_then_unlink_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = src.symlink_metadata()?;
-    if !meta.file_type().is_file() {
+    let ft = meta.file_type();
+    if ft.is_dir() || ft.is_symlink() {
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        return std::fs::rename(src, dst);
+    }
+    if !ft.is_file() {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
     let mut input = std::fs::File::open(src)?;

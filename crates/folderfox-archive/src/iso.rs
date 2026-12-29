@@ -240,7 +240,7 @@ fn write_node<F: FileSystem>(
                 .read(n.id, off, buf)
                 .map_err(|e| ArchiveError::Other(format!("Ошибка чтения ISO: {e}")))?;
             if k == 0 {
-                break;
+                return Err(ArchiveError::Other("Неожиданный конец файла ISO".into()));
             }
             total = total.saturating_add(k as u64);
             if total > limit {

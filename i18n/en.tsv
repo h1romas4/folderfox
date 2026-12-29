@@ -3169,3 +3169,6 @@ Homebrew	Homebrew
 Не удалось открыть вывод процесса	Could not open process output
 Не удалось открыть поток ошибок процесса	Could not open process error stream
 Immich: копия уже находится в корзине сервера, исходник сохранён	Immich: a duplicate is already in the server trash, original kept
+Неверный пароль	Invalid password
+Cloudreve: слишком много страниц в ответе (>200 000 файлов)	Cloudreve: too many pages in response (>200,000 files)
+Неожиданный конец файла ISO	Unexpected end of ISO file

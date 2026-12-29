@@ -609,7 +609,7 @@ fn run_inner(
             let _ = tx.send(Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into()));
             return rx;
         }
-        if sources.iter().any(|s| crate::util::is_same_or_inside(&arc, s)) {
+        if crate::util::path_inside_any(&arc, &sources) {
             let _ = tx.send(Err(tr("нельзя добавить архив в самого себя").into()));
             return rx;
         }
@@ -642,8 +642,10 @@ fn run_inner(
         .chain(dest.as_ref())
         .any(|p| matches!(crate::location::Location::parse(p), crate::location::Location::Shell(_)));
     if let (FileOp::Copy | FileOp::Move, Some(d)) = (op, &dest) {
-        // A folder into itself or one of its subfolders would scramble it.
-        if sources.iter().any(|s| crate::util::is_same_or_inside(d, s)) {
+        // Fast lexical check on the UI thread; the full `(dev, ino)` ancestor
+        // check runs off the UI thread in `ops_queue::start_job` so large
+        // selections on network shares never stall the window.
+        if sources.iter().any(|s| crate::util::path_starts_with(d, s)) {
             let _ = tx.send(Err(tr("нельзя копировать или перемещать папку в саму себя").into()));
             return rx;
         }

@@ -196,8 +196,8 @@ pub fn uninstall(
         sink(0.05, "");
         let platform = win::platform();
         engine::Platform::close_running(&platform, Path::new(dir));
-        engine::Platform::remove(&platform, all_users, dir)?;
         engine::remove_files(Path::new(dir), &mut |f, t| sink(0.1 + 0.85 * f, t))?;
+        engine::Platform::remove(&platform, all_users, dir)?;
     }
     if remove_settings
         && !elevated_child

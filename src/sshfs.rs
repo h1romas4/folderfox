@@ -190,7 +190,7 @@ pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs:
         return Err(MountError::Failed(tr("Некорректное имя сервера или пользователя").into()));
     }
     if password.is_some_and(|pw| !valid_password(pw)) {
-        return Err(MountError::Failed("invalid password".into()));
+        return Err(MountError::Failed(tr("Неверный пароль").into()));
     }
     let base = base().ok_or_else(|| MountError::Failed(tr("нет XDG_RUNTIME_DIR").into()))?;
     let lbl = label(t);
@@ -350,7 +350,7 @@ mod tests {
         let t = parse("sftp://alice@example.com/srv").unwrap();
         for bad in ["", "line1\nline2", "line1\rline2", "null\0byte"] {
             match mount(&t, Some(bad)) {
-                Err(crate::gvfs::MountError::Failed(msg)) => assert_eq!(msg, "invalid password"),
+                Err(crate::gvfs::MountError::Failed(msg)) => assert_eq!(msg, crate::i18n::tr("Неверный пароль")),
                 other => panic!("expected invalid password error for {bad:?}, got {other:?}"),
             }
         }

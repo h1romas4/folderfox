@@ -126,8 +126,25 @@ pub fn xz_uncompressed_size(file: std::fs::File) -> u64 {
 /// Compresses `plain` into `tmp` using `comp` and `level` (`0` = store, `1..=9`).
 /// Returns the temp file actually created (it may carry a suffix when `tmp`
 /// was already taken).
+#[allow(dead_code)]
 pub fn compress_file(plain: &Path, tmp: &Path, comp: Comp, level: u32) -> Result<std::path::PathBuf, String> {
-    let mut input = io::BufReader::new(std::fs::File::open(plain).map_err(|e| e.to_string())?);
+    compress_file_observed(plain, tmp, comp, level, &crate::NoObserver)
+}
+
+/// Compresses `plain` into `tmp` while polling `obs` for cancellation/pause.
+/// Byte counts are NOT added to `obs` (the caller already counted tar bytes).
+pub fn compress_file_observed(
+    plain: &Path,
+    tmp: &Path,
+    comp: Comp,
+    level: u32,
+    obs: &dyn crate::Observer,
+) -> Result<std::path::PathBuf, String> {
+    if obs.cancelled() {
+        return Err(crate::CANCELLED.to_string());
+    }
+    let file_in = io::BufReader::new(std::fs::File::open(plain).map_err(|e| e.to_string())?);
+    let mut input = crate::ObservedReader::new(file_in, obs, false);
     let (file, actual) = crate::create_new_unique(tmp).map_err(|e| e.to_string())?;
     let out = io::BufWriter::new(file);
     let built = (move || -> Result<(), String> {
@@ -162,7 +179,13 @@ pub fn compress_file(plain: &Path, tmp: &Path, comp: Comp, level: u32) -> Result
                     ruzstd::encoding::compress(&mut input, &mut out, zl);
                     out
                 }));
-                res.map_err(|_| "zstd compression failed (I/O error)".to_string())?
+                res.map_err(|_| {
+                    if obs.cancelled() {
+                        crate::CANCELLED.to_string()
+                    } else {
+                        "zstd compression failed (I/O error)".to_string()
+                    }
+                })?
             }
             Comp::Plain => out,
         };

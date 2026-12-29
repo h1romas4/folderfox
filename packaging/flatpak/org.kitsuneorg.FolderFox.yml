@@ -50,7 +50,7 @@ modules:
       - install -Dm755 target/release/folderfox /app/bin/folderfox
       - install -Dm755 target/release/folderfox-look /app/bin/folderfox-look
       - install -Dm644 packaging/folderfox.desktop /app/share/applications/io.github.kitsuneorg.FolderFox.desktop
-      - install -Dm644 packaging/folderfox.png /app/share/icons/hicolor/256x256/apps/folderfox.png
+      - sed -i 's/^Icon=folderfox$/Icon=io.github.kitsuneorg.FolderFox/' /app/share/applications/io.github.kitsuneorg.FolderFox.desktop
       - install -Dm644 packaging/folderfox.png /app/share/icons/hicolor/256x256/apps/io.github.kitsuneorg.FolderFox.png
       - install -Dm644 packaging/folderfox.appdata.xml /app/share/metainfo/io.github.kitsuneorg.FolderFox.appdata.xml
     sources:

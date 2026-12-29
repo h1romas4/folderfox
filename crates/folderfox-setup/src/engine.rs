@@ -120,7 +120,10 @@ pub fn install_files(
         Err(e)
     };
 
-    let sizes = payload::list(payload_bytes)?;
+    let sizes = match payload::list(payload_bytes) {
+        Ok(s) => s,
+        Err(e) => return fail(&stage, e),
+    };
     let total: u64 = sizes.iter().filter(|(n, _)| plan.files.contains(n)).map(|(_, s)| *s).sum::<u64>().max(1);
     let mut finished = 0u64;
     let mut last_name = String::new();

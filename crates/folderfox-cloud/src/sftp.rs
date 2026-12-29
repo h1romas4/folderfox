@@ -386,10 +386,35 @@ async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<
                 russh::keys::load_secret_key(to.key_file, pass).map_err(|e| format!("SFTP: ключ {}: {e}", to.key_file))?;
             return auth_key(&mut h, &user, key).await;
         }
-        if let Some(pw) = pass
-            && h.authenticate_password(user.as_str(), pw).await.map_err(|e| e.to_string())?.success()
-        {
-            return Ok(true);
+        if let Some(pw) = pass {
+            if h.authenticate_password(user.as_str(), pw).await.map_err(|e| e.to_string())?.success() {
+                return Ok(true);
+            }
+            // Some SSH servers disable `password` and expose password login via
+            // `keyboard-interactive` with a single hidden prompt.
+            let mut reply = h
+                .authenticate_keyboard_interactive_start(user.as_str(), None::<String>)
+                .await
+                .map_err(|e| e.to_string())?;
+            for _ in 0..3 {
+                match reply {
+                    client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                    client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let answers = if prompts.is_empty() {
+                            Vec::new()
+                        } else if prompts.len() == 1 && !prompts[0].echo {
+                            vec![pw.to_string()]
+                        } else {
+                            break;
+                        };
+                        reply = h
+                            .authenticate_keyboard_interactive_respond(answers)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                }
+            }
         }
         if auth_agent(&mut h, &user).await {
             return Ok(true);

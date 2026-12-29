@@ -1366,7 +1366,12 @@ fn unpack_with_password(
 ) -> Result<(), ArchiveError> {
     use std::io::{Read as _, Write as _};
     let written = std::cell::Cell::new(0u64);
-    let write = |path: &str, is_dir: bool, reader: &mut dyn io::Read| -> Result<Option<PathBuf>, ArchiveError> {
+    let write_meta = |path: &str,
+                      is_dir: bool,
+                      reader: &mut dyn io::Read,
+                      mtime: Option<SystemTime>,
+                      unix_mode: Option<u32>|
+     -> Result<Option<PathBuf>, ArchiveError> {
         let Some(out) = place(path) else { return Ok(None) };
         if obs.cancelled() {
             return Err(ArchiveError::Cancelled);
@@ -1399,6 +1404,7 @@ fn unpack_with_password(
             if let Some(data) = motw {
                 folderfox_archive::write_motw(&actual, data);
             }
+            folderfox_archive::apply_entry_metadata(&file, mtime, unix_mode);
             obs.file_done();
             Ok(())
         })();
@@ -1409,6 +1415,7 @@ fn unpack_with_password(
         }
         Ok(Some(actual))
     };
+    let write = |path: &str, is_dir: bool, reader: &mut dyn io::Read| write_meta(path, is_dir, reader, None, None);
     let kind = kind_of(arc);
     if kind == Kind::Zip {
         let dir_entries: std::collections::HashSet<String> = if conflicts.is_some() {
@@ -1444,12 +1451,16 @@ fn unpack_with_password(
         }
         zip_res?;
     } else if kind == Kind::SevenZ {
-        folderfox_archive::sevenz::for_each_entry(arc, password, |name, is_dir, data| {
-            if let Some(p) = wanted(name) {
-                write(&p, is_dir, data)?;
-            }
-            Ok(())
-        })?;
+        folderfox_archive::sevenz::for_each_entry_with_meta(
+            arc,
+            password,
+            |name, is_dir, data, mtime, unix_mode| {
+                if let Some(p) = wanted(name) {
+                    write_meta(&p, is_dir, data, mtime, unix_mode)?;
+                }
+                Ok(())
+            },
+        )?;
     } else if let Kind::Single(comp) = kind {
         let mut reader = open_stream(arc, comp)?;
         let p = single_name(arc);
@@ -1460,14 +1471,14 @@ fn unpack_with_password(
         let Kind::Tar(comp) = kind else {
             return Err(ArchiveError::Other(tr("не архив").into()));
         };
-        folderfox_archive::tar_arc::extract_entries(
+        folderfox_archive::tar_arc::extract_entries_with_meta(
             arc,
             comp,
             root,
             &|path| wanted(path).is_some(),
             obs,
-            |path, is_dir, data| match wanted(path) {
-                Some(p) => write(&p, is_dir, data),
+            |path, is_dir, data, mtime, unix_mode| match wanted(path) {
+                Some(p) => write_meta(&p, is_dir, data, mtime, unix_mode),
                 None => Ok(None),
             },
         )?;

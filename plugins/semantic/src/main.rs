@@ -392,7 +392,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
             let mut store = write_or_recover(&st.store);
             let mut pruned = false;
             for root in &targets {
-                if store.prune_missing_under(root) {
+                if root.is_dir() && store.prune_missing_under(root) {
                     pruned = true;
                 }
             }
@@ -405,6 +405,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
 
         let total = files.len() as u64;
         let mut indexed = 0u64;
+        let mut failed = 0u64;
 
         for (i, (path, size, mtime)) in files.iter().enumerate() {
             if save_res.is_err() {
@@ -458,7 +459,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                 mtime_secs: *mtime,
                 kind: extracted.kind.to_string(),
             };
-            save_res = index_file(&st.store, &index_path, file, extracted.items, |item| {
+            match index_file(&st.store, &index_path, file, extracted.items, |item| {
                 ctl.wait_if_paused()?;
                 let mut rt = lock_or_recover(&st.runtime);
                 match item {
@@ -467,20 +468,40 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                         .embed_image(&cfg, jpeg)
                         .or_else(|_| rt.embed_document(&cfg, name, fallback_text)),
                 }
-            });
-            if save_res.is_err() {
-                break;
+            }) {
+                Ok(()) => indexed += 1,
+                Err(_) if ctl.cancelled.load(Ordering::Relaxed) => {
+                    finish_job(&st, &job_id, &title, &dest, &ctl, Err("cancelled".into()));
+                    return;
+                }
+                Err(IndexError::Store(e)) => {
+                    save_res = Err(e);
+                    break;
+                }
+                Err(IndexError::Embed(e)) => {
+                    eprintln!("semantic: skip {}: {e}", path.display());
+                    failed += 1;
+                }
             }
-            indexed += 1;
         }
 
         if let Ok(()) = &save_res {
             let total_files = read_or_recover(&st.store).file_count();
             send(&FromPlugin::Say {
                 text: if cfg.is_ru() {
-                    format!("Индексация завершена: обновлено {indexed}, всего в индексе {total_files}.")
-                } else {
+                    if failed == 0 {
+                        format!("Индексация завершена: обновлено {indexed}, всего в индексе {total_files}.")
+                    } else {
+                        format!(
+                            "Индексация завершена: обновлено {indexed}, пропущено с ошибками {failed}, всего в индексе {total_files}."
+                        )
+                    }
+                } else if failed == 0 {
                     format!("Indexing finished: updated {indexed}, total indexed {total_files}.")
+                } else {
+                    format!(
+                        "Indexing finished: updated {indexed}, skipped due to errors {failed}, total indexed {total_files}."
+                    )
                 },
             });
         }
@@ -490,22 +511,30 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
 
 /// Publish a file's new fingerprint only with a complete set of embeddings.
 /// An error leaves any previous version searchable and the new one retryable.
+#[derive(Debug)]
+enum IndexError {
+    Embed(String),
+    Store(String),
+}
+
 fn index_file(
     store: &RwLock<VectorStore>,
     index_path: &Path,
     file: IndexedFile,
     items: Vec<ExtractedItem>,
     mut embed: impl FnMut(&ExtractedItem) -> Result<Vec<f32>, String>,
-) -> Result<(), String> {
+) -> Result<(), IndexError> {
     let mut chunks = Vec::with_capacity(items.len());
     for item in items {
-        let vector = embed(&item).map_err(|e| format!("{}: {e}", file.path.display()))?;
+        let vector = embed(&item).map_err(|e| IndexError::Embed(format!("{}: {e}", file.path.display())))?;
         let (snippet, location) = match item {
             ExtractedItem::Text { snippet, location, .. } | ExtractedItem::Image { snippet, location, .. } => (snippet, location),
         };
         chunks.push((snippet, location, vector));
     }
-    write_or_recover(store).upsert_file_wal(index_path, file, chunks)?;
+    write_or_recover(store)
+        .upsert_file_wal(index_path, file, chunks)
+        .map_err(IndexError::Store)?;
     Ok(())
 }
 
@@ -613,7 +642,7 @@ mod tests {
                 calls += 1;
                 if calls > fail_at { Err("embedding failed".into()) } else { Ok(vec![1.0]) }
             }).unwrap_err();
-            assert!(error.contains("embedding failed"));
+            assert!(matches!(error, IndexError::Embed(ref msg) if msg.contains("embedding failed")));
             let current = read_or_recover(&store);
             assert_eq!(current.chunk_count(), items.len());
             assert!(current.needs_index(&file.path, file.size, file.mtime_secs));
