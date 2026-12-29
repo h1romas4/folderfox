@@ -275,10 +275,11 @@ impl Player {
         Ok(Player { shared })
     }
 
-    /// Frame size wanted, in device pixels (kept within 1920 × 1080).
+    /// Frame size wanted, in device pixels. Capped to keep CPU software
+    /// rendering responsive (1280×720 on macOS Retina, 1920×1080 elsewhere).
     pub fn set_size(&self, w: u32, h: u32) {
-        let k = (1920. / w.max(1) as f32).min(1080. / h.max(1) as f32).min(1.);
-        let size = (((w as f32 * k) as u32).max(16), ((h as f32 * k) as u32).max(16));
+        let (max_w, max_h) = if cfg!(target_os = "macos") { (1280, 720) } else { (1920, 1080) };
+        let size = cap_frame_size(w, h, max_w, max_h);
         let mut cur = self.shared.size.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != size {
             *cur = size;
@@ -326,6 +327,11 @@ impl Player {
     pub fn toggle_mute(&self) {
         self.send(Cmd::ToggleMute);
     }
+}
+
+fn cap_frame_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let k = (max_w as f32 / w.max(1) as f32).min(max_h as f32 / h.max(1) as f32).min(1.);
+    (((w as f32 * k) as u32).max(16), ((h as f32 * k) as u32).max(16))
 }
 
 unsafe extern "C" fn on_update(ctx: *mut c_void) {
@@ -384,6 +390,8 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
             ("terminal", "no"),
             ("vo", if video { "libmpv" } else { "null" }),
             ("hwdec", "auto-copy-safe"),
+            ("sws-scaler", "bilinear"),
+            ("vd-lavc-threads", "0"),
             ("keep-open", "yes"),
             ("pause", "yes"),
             ("audio-display", "no"),
@@ -519,13 +527,32 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
                     RenderParam { kind: PARAM_INVALID, data: std::ptr::null_mut() },
                 ];
                 if (api.render_render)(render, params.as_mut_ptr()) >= 0 {
-                    let mut px = Vec::with_capacity(w as usize * h as usize * 4);
+                    let row_bytes = w as usize * 4;
+                    let total = row_bytes * h as usize;
+                    // Reuse any unconsumed frame buffer to avoid allocating on dropped frames.
+                    let mut px = shared
+                        .frame
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .map(|(_, _, old)| old)
+                        .unwrap_or_default();
+                    px.clear();
+                    px.reserve(total.saturating_sub(px.capacity()));
                     for row in 0..h as usize {
                         let start = offset + row * stride;
-                        px.extend_from_slice(&buf[start..start + w as usize * 4]);
+                        px.extend_from_slice(&buf[start..start + row_bytes]);
                     }
-                    for p in px.as_chunks_mut::<4>().0 {
-                        p[3] = 255;
+                    // Force opaque alpha (`bgr0` leaves byte 3 undefined).
+                    if cfg!(target_endian = "little") {
+                        for p in px.as_chunks_mut::<4>().0 {
+                            let v = u32::from_ne_bytes(*p) | 0xFF00_0000;
+                            *p = v.to_ne_bytes();
+                        }
+                    } else {
+                        for p in px.as_chunks_mut::<4>().0 {
+                            p[3] = 255;
+                        }
                     }
                     *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some((w, h, px));
                     shared.frames.fetch_add(1, Ordering::Relaxed);
@@ -558,6 +585,14 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_frame_size_to_bounds() {
+        assert_eq!(cap_frame_size(2560, 1440, 1280, 720), (1280, 720));
+        assert_eq!(cap_frame_size(640, 360, 1280, 720), (640, 360));
+        assert_eq!(cap_frame_size(1080, 1920, 1280, 720), (405, 720));
+        assert_eq!(cap_frame_size(0, 0, 1280, 720), (16, 16));
+    }
 
     /// Plays a generated clip when both libmpv and ffmpeg are installed.
     #[test]

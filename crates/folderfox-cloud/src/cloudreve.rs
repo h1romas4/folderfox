@@ -634,6 +634,9 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
         let chunk_offset = idx * chunk;
         let mut attempt = 0u8;
         loop {
+            if progress.cancelled() {
+                return Err(CANCELLED.into());
+            }
             if attempt > 0 {
                 use std::io::Seek as _;
                 file.seek(std::io::SeekFrom::Start(chunk_offset)).map_err(|e| e.to_string())?;
@@ -667,6 +670,9 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
                 Ok(r) => r,
                 Err(_) if progress.cancelled() => return Err(CANCELLED.into()),
                 Err(ureq::Error::StatusCode(401)) if attempt == 0 && can_relogin => {
+                    if progress.cancelled() {
+                        return Err(CANCELLED.into());
+                    }
                     token = Some(bearer(&api_agent(), p, true)?);
                     attempt += 1;
                     continue;
@@ -674,6 +680,9 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
                 Err(e) => return Err(format!("Cloudreve загрузка части {idx}: {e}")),
             };
             if resp.status().as_u16() == 401 && attempt == 0 && can_relogin {
+                if progress.cancelled() {
+                    return Err(CANCELLED.into());
+                }
                 token = Some(bearer(&api_agent(), p, true)?);
                 attempt += 1;
                 continue;
@@ -684,6 +693,9 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
             match check_chunk_reply(resp.body_mut(), via_api) {
                 Ok(()) => break,
                 Err(e) if attempt == 0 && can_relogin && e.contains("401") => {
+                    if progress.cancelled() {
+                        return Err(CANCELLED.into());
+                    }
                     token = Some(bearer(&api_agent(), p, true)?);
                     attempt += 1;
                 }

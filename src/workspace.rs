@@ -3709,7 +3709,17 @@ impl Workspace {
         self.close_overlays(cx);
         if self.per_pane {
             let side = self.active_side();
+            #[cfg(target_os = "macos")]
+            if self.side_tabs[side].len() <= 1 && self.side_tabs[1 - side].len() <= 1 {
+                window.remove_window();
+                return;
+            }
             self.close_side_tab(side, self.side_active[side], window, cx);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if self.tabs.len() <= 1 && !self.tabs.first().is_some_and(|t| t.pinned) {
+            window.remove_window();
             return;
         }
         self.close_tab(self.active, window, cx);

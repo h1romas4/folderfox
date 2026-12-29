@@ -1432,17 +1432,19 @@ impl Preview {
         }));
         let generation = self.generation;
         self._task = Some(cx.spawn(async move |this, cx| {
+            let mut poll_ms = 16u64;
             loop {
-                cx.background_executor().timer(Duration::from_millis(15)).await;
+                cx.background_executor().timer(Duration::from_millis(poll_ms)).await;
                 let alive = this.update(cx, |this, cx| {
                     if this.generation != generation {
                         return false;
                     }
                     let Content::Video(v) = &mut this.content else { return false };
+                    let s = v.player.state();
+                    poll_ms = if s.paused { 80 } else { 16 };
                     let frames = v.player.frames();
                     if frames == v.seen {
                         // The controls follow time, pause, mute and volume.
-                        let s = v.player.state();
                         let now = (s.pos as i64, s.paused, s.muted, s.volume.round() as i64);
                         if now != v.shown_state {
                             v.shown_state = now;

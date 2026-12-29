@@ -514,9 +514,28 @@ impl Touched {
 
     /// Whether a pane showing `dir` has to be read again.
     pub fn affects(&self, dir: &Path) -> bool {
-        self.dirs.iter().any(|d| crate::util::path_eq(d, dir))
-            || ((!self.has_common_dest || crate::util::path_starts_with(dir, self.dirs.last().unwrap()))
-                && self.trees.iter().any(|t| crate::util::path_starts_with(dir, t)))
+        self.dirs.iter().any(|d| path_eq_aware(d, dir))
+            || ((!self.has_common_dest || path_starts_with_aware(dir, self.dirs.last().unwrap()))
+                && self.trees.iter().any(|t| path_starts_with_aware(dir, t)))
+    }
+}
+
+/// Compares two paths case-sensitively when either is a cloud VFS URI, and
+/// uses platform semantics (`path_eq`) for local paths.
+pub(crate) fn path_eq_aware(a: &Path, b: &Path) -> bool {
+    if crate::cloud_vfs::is_cloud(a) || crate::cloud_vfs::is_cloud(b) {
+        a == b
+    } else {
+        crate::util::path_eq(a, b)
+    }
+}
+
+/// Checks whether `path` is inside `base`, case-sensitively for cloud VFS URIs.
+pub(crate) fn path_starts_with_aware(path: &Path, base: &Path) -> bool {
+    if crate::cloud_vfs::is_cloud(path) || crate::cloud_vfs::is_cloud(base) {
+        path.starts_with(base)
+    } else {
+        crate::util::path_starts_with(path, base)
     }
 }
 
@@ -645,20 +664,13 @@ fn run_inner(
         // Fast lexical check on the UI thread; the full `(dev, ino)` ancestor
         // check runs off the UI thread in `ops_queue::start_job` so large
         // selections on network shares never stall the window.
-        let is_cloud = crate::cloud_vfs::is_cloud(d) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s));
-        let lexical_self = if is_cloud {
-            sources.iter().any(|s| d.starts_with(s))
-        } else {
-            sources.iter().any(|s| crate::util::path_starts_with(d, s))
-        };
+        let lexical_self = sources.iter().any(|s| path_starts_with_aware(d, s));
         if lexical_self {
             let _ = tx.send(Err(tr("нельзя копировать или перемещать папку в саму себя").into()));
             return rx;
         }
         // Moving into the folder the items are already in does nothing.
-        if op == FileOp::Move
-            && sources.iter().all(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, d)))
-        {
+        if op == FileOp::Move && sources.iter().all(|s| s.parent().is_some_and(|p| path_eq_aware(p, d))) {
             let _ = tx.send(Ok(()));
             return rx;
         }
@@ -4582,5 +4594,16 @@ mod tests {
         tracker.on_pre_item("clean.txt", false);
         tracker.on_post_item(true, Some("clean.txt"));
         assert!(tracker.finish(false).is_empty());
+    }
+
+    #[test]
+    fn cloud_paths_compare_case_sensitively() {
+        let a = std::path::Path::new("sftp://host/Docs");
+        let b = std::path::Path::new("sftp://host/docs");
+        let c = std::path::Path::new("sftp://host/Docs/sub");
+        assert!(super::path_eq_aware(a, a));
+        assert!(!super::path_eq_aware(a, b));
+        assert!(super::path_starts_with_aware(c, a));
+        assert!(!super::path_starts_with_aware(c, b));
     }
 }

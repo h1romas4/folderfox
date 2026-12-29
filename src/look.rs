@@ -62,6 +62,18 @@ impl LookWindow {
         let weak = cx.entity().downgrade();
         let key_sub = cx.intercept_keystrokes(move |ev, window, cx| {
             let ks = &ev.keystroke;
+            // On macOS, Cmd+W closes the DirectLook window like any document window.
+            #[cfg(target_os = "macos")]
+            if ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && ks.key.eq_ignore_ascii_case("w")
+            {
+                cx.stop_propagation();
+                cx.quit();
+                return;
+            }
             if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
                 return;
             }
@@ -475,9 +487,17 @@ pub fn run(target: PathBuf, hint_at: Option<(f32, f32)>) -> i32 {
             cx.new(|cx| LookWindow::new(target, window, cx))
         });
         cx.spawn(async move |cx| {
-            if let Err(e) = opened.await {
-                eprintln!("folderfox --look: cannot open the window: {e}");
-                cx.update(|cx| cx.quit());
+            match opened.await {
+                Ok((handle, _)) => {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
+                Err(e) => {
+                    eprintln!("folderfox --look: cannot open the window: {e}");
+                    let _ = cx.update(|cx| cx.quit());
+                }
             }
         })
         .detach();
@@ -487,7 +507,6 @@ pub fn run(target: PathBuf, hint_at: Option<(f32, f32)>) -> i32 {
             }
         })
         .detach();
-        cx.activate(true);
     });
     0
 }

@@ -1900,24 +1900,14 @@ impl Workspace {
                 .border_color(border.opacity(0.6))
                 .child(tools)
                 .when(ui_dock.feat_recycle, |d| {
-                    let non_empty = !cfg!(target_os = "macos") && crate::trash::cached_non_empty();
+                    let non_empty = crate::trash::cached_non_empty();
                     let ws_open = cx.weak_entity();
                     let recycle = Button::new("sb-dock-recycle")
                         .ghost()
                         .xsmall()
                         .icon(Lucide::Trash)
-                        .named_tooltip(if cfg!(target_os = "macos") {
-                            tr("Корзина").to_string()
-                        } else {
-                            trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)])
-                        })
+                        .named_tooltip(trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)]))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            #[cfg(target_os = "macos")]
-                            {
-                                let _ = this;
-                                open_macos_trash(window, cx);
-                            }
-                            #[cfg(not(target_os = "macos"))]
                             this.navigate(PathBuf::from(crate::trash::URI), window, cx);
                         }))
                         .context_menu(move |mut menu, _, _| {
@@ -1926,24 +1916,25 @@ impl Workspace {
                                 PopupMenuItem::new(tr("Открыть корзину"))
                                     .icon(Lucide::Folder)
                                     .on_click(move |_, window, cx| {
-                                        #[cfg(target_os = "macos")]
-                                        {
-                                            let _ = open_ws;
-                                            open_macos_trash(window, cx);
-                                        }
-                                        #[cfg(not(target_os = "macos"))]
                                         let _ = open_ws.update(cx, |this, cx| {
                                             this.navigate(PathBuf::from(crate::trash::URI), window, cx)
                                         });
                                     }),
                             );
-                            #[cfg(not(target_os = "macos"))]
+                            menu = menu.item(
+                                PopupMenuItem::new(tr("Очистить корзину"))
+                                    .icon(Lucide::Trash)
+                                    .on_click(move |_, window, cx| {
+                                        crate::pane::confirm_empty_trash(None, None, window, cx);
+                                    }),
+                            );
+                            #[cfg(target_os = "macos")]
                             {
-                                menu = menu.item(
-                                    PopupMenuItem::new(tr("Очистить корзину"))
-                                        .icon(Lucide::Trash)
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(tr("Открыть в Finder"))
+                                        .icon(Lucide::ExternalLink)
                                         .on_click(move |_, window, cx| {
-                                            crate::pane::confirm_empty_trash(None, None, window, cx);
+                                            open_macos_trash(window, cx);
                                         }),
                                 );
                             }

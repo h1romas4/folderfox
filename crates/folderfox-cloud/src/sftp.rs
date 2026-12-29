@@ -384,7 +384,7 @@ async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<
         if !to.key_file.is_empty() {
             let key =
                 russh::keys::load_secret_key(to.key_file, pass).map_err(|e| format!("SFTP: ключ {}: {e}", to.key_file))?;
-            return auth_key(&mut h, &user, key).await;
+            return auth_key(&mut h, &user, key).await.map_err(|e| format!("SFTP: {e}"));
         }
         if let Some(pw) = pass {
             if h.authenticate_password(user.as_str(), pw).await.map_err(|e| e.to_string())?.success() {
@@ -422,13 +422,19 @@ async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<
         if auth_agent(&mut h, &user).await {
             return Ok(true);
         }
+        let mut last_key_err: Option<String> = None;
         for k in default_keys() {
             // A key that needs a passphrase we do not have is skipped.
-            if let Ok(key) = russh::keys::load_secret_key(&k, pass)
-                && auth_key(&mut h, &user, key).await?
-            {
-                return Ok(true);
+            if let Ok(key) = russh::keys::load_secret_key(&k, pass) {
+                match auth_key(&mut h, &user, key).await {
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    Err(e) => last_key_err = Some(e),
+                }
             }
+        }
+        if let Some(e) = last_key_err {
+            return Err(format!("SFTP: вход на {host} не выполнен: {e}"));
         }
         Ok::<bool, String>(false)
     };

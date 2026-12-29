@@ -49,7 +49,28 @@ fn probe_non_empty() -> bool {
     folderfox_win::recycle::summary().items > 0
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn macos_trash_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".Trash"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_ignored_trash_entry(name: &std::ffi::OsStr) -> bool {
+    name == ".DS_Store"
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_dir_has_visible_entry(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| !is_macos_ignored_trash_entry(&e.file_name()))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_non_empty() -> bool {
+    macos_trash_dir().is_some_and(|dir| macos_dir_has_visible_entry(&dir))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 fn probe_non_empty() -> bool {
     false
 }
@@ -222,16 +243,63 @@ pub fn items() -> Result<Vec<Item>, String> {
         .collect())
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
-pub(crate) fn management_error() -> String {
-    if cfg!(target_os = "macos") {
-        tr("Для управления корзиной используйте Finder.").to_string()
-    } else {
-        std::io::Error::from(std::io::ErrorKind::Unsupported).to_string()
-    }
+#[cfg(any(target_os = "macos", test))]
+struct MacTrashItem {
+    name: String,
+    stored: PathBuf,
+    size: u64,
+    is_dir: bool,
+    deleted: Option<SystemTime>,
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
+fn macos_list_entries(dir: &Path) -> Result<Vec<MacTrashItem>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        if is_macos_ignored_trash_entry(&fname) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        let size = if is_dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) };
+        let deleted = meta.as_ref().and_then(|m| m.modified().ok());
+        out.push(MacTrashItem {
+            name: fname.to_string_lossy().into_owned(),
+            stored: path,
+            size,
+            is_dir,
+            deleted,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "macos")]
+pub fn items() -> Result<Vec<Item>, String> {
+    let dir = macos_trash_dir().ok_or_else(|| tr("Недопустимый путь").to_string())?;
+    Ok(macos_list_entries(&dir)?
+        .into_iter()
+        .map(|raw| Item {
+            name: raw.name,
+            stored: raw.stored,
+            // macOS ~/.Trash does not store .trashinfo original paths.
+            original_dir: String::new(),
+            size: raw.size,
+            is_dir: raw.is_dir,
+            deleted: raw.deleted,
+        })
+        .collect())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
+pub(crate) fn management_error() -> String {
+    std::io::Error::from(std::io::ErrorKind::Unsupported).to_string()
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn items() -> Result<Vec<Item>, String> {
     Err(management_error())
 }
@@ -337,7 +405,27 @@ pub fn signature() -> Option<Signature> {
     })))
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
+fn macos_signature_dir(dir: &Path) -> Option<Signature> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut pairs = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        if is_macos_ignored_trash_entry(&fname) {
+            continue;
+        }
+        let deleted = std::fs::symlink_metadata(entry.path()).and_then(|m| m.modified()).ok();
+        pairs.push((fname.to_string_lossy().into_owned(), deleted));
+    }
+    Some(signature_of_pairs(pairs))
+}
+
+#[cfg(target_os = "macos")]
+pub fn signature() -> Option<Signature> {
+    macos_trash_dir().and_then(|dir| macos_signature_dir(&dir))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 pub fn signature() -> Option<Signature> {
     None
 }
@@ -408,7 +496,12 @@ fn restore_one(item: &Item) -> Result<(), String> {
     return folderfox_win::recycle::restore_item(&item.raw);
     #[cfg(target_os = "linux")]
     return crate::linux_ext::restore_trash_item(&item.raw);
-    #[cfg(all(not(windows), not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = item;
+        Err(tr("Восстановление из корзины macOS пока недоступно — откройте в Finder.").to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
     {
         let _ = item;
         Err(management_error())
@@ -446,7 +539,56 @@ fn delete_items(items: &[Item], job: &Job) -> Result<(), String> {
     res
 }
 
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", test))]
+fn macos_delete_paths(trash_dir: &Path, paths: &[PathBuf], job: &Job) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let canon = std::fs::canonicalize(trash_dir).ok();
+    job.total_files.store(paths.len() as u64, Relaxed);
+    let mut first_err: Option<String> = None;
+    for (n, path) in paths.iter().enumerate() {
+        if !job.proceed() {
+            break;
+        }
+        let name = path.file_name();
+        let inside = path.parent().is_some_and(|p| p == trash_dir || canon.as_deref() == Some(p));
+        let valid_name = name.is_some_and(|f| !is_macos_ignored_trash_entry(f) && f != "." && f != "..");
+        if !inside || !valid_name {
+            first_err.get_or_insert_with(|| format!("{}: {}", path.display(), tr("Недопустимый путь")));
+            job.done_files.store((n + 1) as u64, Relaxed);
+            continue;
+        }
+        if let Some(f) = name {
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = f.to_string_lossy().into_owned();
+        }
+        let res = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            first_err.get_or_insert_with(|| format!("{}: {e}", path.display()));
+        }
+        job.done_files.store((n + 1) as u64, Relaxed);
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "macos")]
+fn delete_items(items: &[Item], job: &Job) -> Result<(), String> {
+    let dir = macos_trash_dir().ok_or_else(|| tr("Недопустимый путь").to_string())?;
+    let paths: Vec<PathBuf> = items.iter().map(|i| i.stored.clone()).collect();
+    macos_delete_paths(&dir, &paths, job)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_empty_trash_job(job: &Job) -> Result<(), String> {
+    let dir = macos_trash_dir().ok_or_else(|| tr("Недопустимый путь").to_string())?;
+    let paths: Vec<PathBuf> = macos_list_entries(&dir)?.into_iter().map(|i| i.stored).collect();
+    macos_delete_paths(&dir, &paths, job)
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 fn delete_items(_: &[Item], _: &Job) -> Result<(), String> {
     Err(management_error())
 }
@@ -455,11 +597,46 @@ fn delete_items(_: &[Item], _: &Job) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn finder_management_never_reports_an_empty_listing() {
-        assert!(items().is_err_and(|e| e.contains("Finder")));
-        assert!(list().is_err());
+    fn macos_trash_helpers_skip_ds_store_and_delete_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let trash = dir.path();
+        std::fs::write(trash.join(".DS_Store"), b"meta").unwrap();
+        assert!(!macos_dir_has_visible_entry(trash));
+        assert!(macos_list_entries(trash).unwrap().is_empty());
+
+        let file = trash.join("hello.txt");
+        let folder = trash.join("sub");
+        let outside_file = outside.path().join("keep.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inner.txt"), b"123").unwrap();
+        std::fs::write(&outside_file, b"safe").unwrap();
+
+        assert!(macos_dir_has_visible_entry(trash));
+        let listed = macos_list_entries(trash).unwrap();
+        assert_eq!(listed.len(), 2);
+        let file_entry = listed.iter().find(|i| i.name == "hello.txt").unwrap();
+        assert_eq!(file_entry.stored, file);
+        assert_eq!(file_entry.size, 3);
+        assert!(!file_entry.is_dir);
+        assert!(file_entry.deleted.is_some());
+        let dir_entry = listed.iter().find(|i| i.name == "sub").unwrap();
+        assert!(dir_entry.is_dir);
+        let sig1 = macos_signature_dir(trash).unwrap();
+        assert_eq!(sig1.count, 2);
+
+        let job = Job::for_cloud_test(FileOp::DeletePermanently, PathBuf::from(URI));
+        let err = macos_delete_paths(trash, &[outside_file.clone()], &job);
+        assert!(err.is_err());
+        assert!(outside_file.exists(), "must refuse paths outside ~/.Trash");
+
+        let res = macos_delete_paths(trash, &[file.clone(), folder.clone()], &job);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!file.exists() && !folder.exists());
+        assert!(trash.join(".DS_Store").exists());
+        assert!(!macos_dir_has_visible_entry(trash));
     }
 
     #[test]

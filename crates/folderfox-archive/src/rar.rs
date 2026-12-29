@@ -126,13 +126,14 @@ impl rarchive::Sink for Sink<'_> {
                 let _ = std::fs::remove_file(&target);
                 e.into_error()
             })?;
+            // Write MOTW before restoring mtime so Windows LastWriteTime stays intact.
+            if let Some(data) = self.st.motw {
+                crate::write_motw(&target, data);
+            }
             if let Some(t) = mtime {
                 let _ = file.set_modified(t);
             }
             drop(file);
-            if let Some(data) = self.st.motw {
-                crate::write_motw(&target, data);
-            }
             self.st.obs.file_done();
         }
         Ok(())

@@ -740,7 +740,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
             (op == FileOp::Copy
                 && sources
                     .iter()
-                    .any(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, &dest))))
+                    .any(|s| s.parent().is_some_and(|p| crate::ops::path_eq_aware(p, &dest))))
                 .then_some(Conflict::Rename),
         ),
     }
@@ -905,7 +905,11 @@ pub fn empty_trash_job() -> futures::channel::oneshot::Receiver<Result<(), Strin
         {
             empty_recycle_bin(job)
         }
-        #[cfg(all(not(windows), not(target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        {
+            crate::trash::macos_empty_trash_job(job)
+        }
+        #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
         {
             let _ = job;
             Err(crate::trash::management_error())

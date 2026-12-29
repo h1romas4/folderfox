@@ -3,6 +3,23 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.10.1] - 2026-12-29
+
+### macOS
+
+- Reduced video preview CPU usage on Retina displays by capping software frames to `1280×720` on macOS, using `sws-scaler=bilinear` and `vd-lavc-threads=0`, reusing unconsumed frame buffers, forcing opaque alpha via `u32` on little-endian hosts, and polling every `16 ms` during playback / `80 ms` while paused.
+- Enabled in-app Trash (`trash:///`) browsing, non-empty badge, signature polling, and permanent deletion/emptying for `~/.Trash` (skipping `.DS_Store`, refusing paths outside `~/.Trash`, never following symlinks). Restoring reports an honest error since macOS `~/.Trash` lacks `.trashinfo` metadata; **Open in Finder** remains available in the context menu.
+- Brought DirectLook (`folderfox --look`) windows to the foreground after window creation completes (`window.activate_window()` and `cx.activate(true)` after `opened.await`).
+- Added a macOS **File** menu (`New Tab`, `New Window`, `Close Tab`), closed the last non-pinned window on `Cmd+W` (standard macOS behavior), and handled `Cmd+W` inside DirectLook.
+
+### Reliability and CI
+
+- Cloudreve chunk uploads now check cancellation before retrying on `401` and before refreshing tokens.
+- SFTP default-key authentication now tries all remaining default keys if one fails, keeps the `SFTP:` prefix on errors, and reports the failure cleanly if no key succeeds.
+- RAR and ISO extraction now write Mark-of-the-Web (`Zone.Identifier`) before restoring modification time so Windows `LastWriteTime` stays intact.
+- Cloud VFS paths now compare case-sensitively on Windows in `ops::path_eq_aware` / `ops::path_starts_with_aware` (`Touched::affects`, move-to-same-folder no-op, and copy-to-same-folder rename policy).
+- Reverted CI workflows (`test.yml`, `build.yml`, `macos-check.yml`, `plugins.yml`) from Blacksmith back to GitHub-hosted runners (`ubuntu-24.04`, `windows-2025`, `macos-26` with `CARGO_BUILD_JOBS=2`/`RUST_TEST_THREADS=2`, `ubuntu-latest`), keeping `ubuntu-22.04*` and `windows-11-arm`.
+
 ## [0.10.0] - 2026-12-29
 
 ### macOS Apple Silicon (preview)

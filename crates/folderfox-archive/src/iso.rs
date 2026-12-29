@@ -253,6 +253,11 @@ fn write_node<F: FileSystem>(
         if obs.cancelled() {
             return Err(ArchiveError::Cancelled);
         }
+        // Write MOTW before restoring mtime so Windows LastWriteTime stays intact.
+        if let (Some(data), Some(path)) = (motw, created.as_ref()) {
+            let _ = f.flush();
+            crate::write_motw(path, data);
+        }
         if let Some(t) = n.mtime {
             let _ = f.set_modified(t);
         }
@@ -264,11 +269,6 @@ fn write_node<F: FileSystem>(
         if let Some(partial) = created.as_ref() {
             let _ = std::fs::remove_file(partial);
         }
-    }
-    if res.is_ok()
-        && let (Some(data), Some(path)) = (motw, created.as_ref())
-    {
-        crate::write_motw(path, data);
     }
     res?;
     obs.file_done();

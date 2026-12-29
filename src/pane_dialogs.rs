@@ -267,10 +267,6 @@ pub(crate) fn confirm_empty_trash(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if cfg!(target_os = "macos") {
-        window.push_notification(tr("Для управления корзиной используйте Finder."), cx);
-        return;
-    }
     let count = match known_count {
         Some(n) => n,
         None => crate::trash::items().map(|items| items.len()).unwrap_or(0),

@@ -929,6 +929,12 @@ fn macos_menu_bar() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action(i18n::tr("Выход"), quit_action),
         ]),
+        Menu::new(i18n::tr("Файл")).items([
+            MenuItem::action(i18n::tr("Новая вкладка"), workspace::NewTab),
+            MenuItem::action(i18n::tr("Новое окно"), workspace::NewWindow),
+            MenuItem::separator(),
+            MenuItem::action(i18n::tr("Закрыть вкладку"), workspace::CloseTab),
+        ]),
         Menu::new(i18n::tr("Изменить")).items([
             MenuItem::os_action(i18n::tr("Отменить"), workspace::Undo, OsAction::Undo),
             MenuItem::os_action(i18n::tr("Повторить"), workspace::Redo, OsAction::Redo),
@@ -1019,12 +1025,13 @@ mod tests {
     };
 
     #[test]
-    fn macos_menu_bar_has_app_and_edit_menus() {
+    fn macos_menu_bar_has_app_file_and_edit_menus() {
         let menus = super::macos_menu_bar();
-        assert_eq!(menus.len(), 2);
+        assert_eq!(menus.len(), 3);
         assert_eq!(menus[0].name.as_ref(), "FolderFox");
         assert!(menus[0].items.len() >= 5);
-        assert!(menus[1].items.len() >= 6);
+        assert!(menus[1].items.len() >= 4);
+        assert!(menus[2].items.len() >= 6);
     }
 
     #[test]
