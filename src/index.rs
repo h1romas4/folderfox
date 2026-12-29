@@ -550,15 +550,17 @@ pub fn start_live_watcher() {
                         }
                         continue;
                     }
+                    #[cfg(target_os = "linux")]
+                    if let EventKind::Modify(notify::event::ModifyKind::Name(mode)) = ev.kind {
+                        handle_rename_watches(mode, &ev.paths, &mut watcher, &mut watched_inodes, &mut watched_set);
+                    }
                     for path in ev.paths {
                         #[cfg(target_os = "linux")]
                         if matches!(ev.kind, EventKind::Remove(_))
                             && let Some(ino) = watched_inodes.remove(&path)
                             && watched_set.remove(&ino)
                         {
-                            let _ = WATCHED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                                Some(v.saturating_sub(1))
-                            });
+                            decrement_watched(1);
                         }
                         #[cfg(target_os = "linux")]
                         if matches!(ev.kind, EventKind::Create(_))
@@ -628,6 +630,118 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
         }
     }
     WATCHED.store(n, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+fn decrement_watched(n: u64) {
+    if n == 0 {
+        return;
+    }
+    let _ = WATCHED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(n))
+    });
+}
+
+/// Removes `path` and any watched descendants from `watched_inodes`/`watched_set`.
+/// Returns `(removed_paths, newly_removed_inodes)` so the caller can drop stale
+/// OS watches and adjust `WATCHED`.
+#[cfg(target_os = "linux")]
+fn remove_watched_subtree(
+    path: &Path,
+    watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+    watched_set: &mut HashSet<(u64, u64)>,
+) -> (Vec<PathBuf>, u64) {
+    if !watched_inodes.contains_key(path) {
+        return (Vec::new(), 0);
+    }
+    let keys: Vec<PathBuf> = watched_inodes
+        .keys()
+        .filter(|p| *p == path || p.starts_with(path))
+        .cloned()
+        .collect();
+    let mut dropped = 0u64;
+    for key in &keys {
+        if let Some(ino) = watched_inodes.remove(key)
+            && watched_set.remove(&ino)
+        {
+            dropped += 1;
+        }
+    }
+    (keys, dropped)
+}
+
+#[cfg(target_os = "linux")]
+fn path_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Updates `watched_inodes`/`watched_set` for a Linux rename event.
+///
+/// `notify` removes the OS watch on `IN_MOVED_FROM` and on any replaced entry
+/// at `IN_MOVED_TO`, so stale entries (and their descendants) must be cleared
+/// before re-watching the destination directory.
+#[cfg(target_os = "linux")]
+fn handle_rename_watches(
+    kind: notify::event::RenameMode,
+    paths: &[PathBuf],
+    watcher: &mut notify::RecommendedWatcher,
+    watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+    watched_set: &mut HashSet<(u64, u64)>,
+) {
+    use notify::{Watcher as _, event::RenameMode};
+    let drop_prefix = |p: &Path,
+                       watcher: &mut notify::RecommendedWatcher,
+                       watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+                       watched_set: &mut HashSet<(u64, u64)>| {
+        let (removed, dropped) = remove_watched_subtree(p, watched_inodes, watched_set);
+        decrement_watched(dropped);
+        for old in removed {
+            let _ = watcher.unwatch(&old);
+        }
+    };
+    let watch_if_dir = |p: &Path,
+                        watcher: &mut notify::RecommendedWatcher,
+                        watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+                        watched_set: &mut HashSet<(u64, u64)>| {
+        if !watched_inodes.contains_key(p)
+            && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            watch_tree(watcher, p, watched_inodes, watched_set);
+        }
+    };
+    match kind {
+        RenameMode::From => {
+            for p in paths {
+                drop_prefix(p, watcher, watched_inodes, watched_set);
+            }
+        }
+        RenameMode::To => {
+            for p in paths {
+                // Clear any stale watch if a rename replaced an existing directory.
+                drop_prefix(p, watcher, watched_inodes, watched_set);
+                watch_if_dir(p, watcher, watched_inodes, watched_set);
+            }
+        }
+        RenameMode::Both => {
+            if let Some(from) = paths.first() {
+                drop_prefix(from, watcher, watched_inodes, watched_set);
+            }
+            if let Some(to) = paths.get(1) {
+                let stale = watched_inodes.get(to).is_some_and(|old| path_dev_ino(to).as_ref() != Some(old));
+                if stale {
+                    drop_prefix(to, watcher, watched_inodes, watched_set);
+                }
+                watch_if_dir(to, watcher, watched_inodes, watched_set);
+            }
+        }
+        _ => {
+            for p in paths {
+                drop_prefix(p, watcher, watched_inodes, watched_set);
+                watch_if_dir(p, watcher, watched_inodes, watched_set);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1849,6 +1963,88 @@ mod tests {
         }
         r.sort();
         r
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_subtree_cleanup_keeps_siblings_and_dedup_in_sync() {
+        let mut watched_inodes: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        let mut watched_set: HashSet<(u64, u64)> = HashSet::new();
+        let root = PathBuf::from("/tmp/watch/dir");
+        let child = root.join("sub");
+        let sibling = PathBuf::from("/tmp/watch/dir2");
+        watched_inodes.insert(root.clone(), (1, 10));
+        watched_inodes.insert(child.clone(), (1, 11));
+        watched_inodes.insert(sibling.clone(), (1, 12));
+        watched_set.extend([(1, 10), (1, 11), (1, 12)]);
+
+        let (removed, dropped) = remove_watched_subtree(&root, &mut watched_inodes, &mut watched_set);
+        assert_eq!(dropped, 2);
+        assert_eq!(removed.len(), 2);
+        assert!(!watched_inodes.contains_key(&root));
+        assert!(!watched_inodes.contains_key(&child));
+        assert!(!watched_set.contains(&(1, 10)));
+        assert!(!watched_set.contains(&(1, 11)));
+        // Component-wise prefix check must not drop `/tmp/watch/dir2`.
+        assert_eq!(watched_inodes.get(&sibling), Some(&(1, 12)));
+        assert!(watched_set.contains(&(1, 12)));
+
+        // Re-removing the same prefix or a missing path is a no-op.
+        let (removed2, dropped2) = remove_watched_subtree(&root, &mut watched_inodes, &mut watched_set);
+        assert!(removed2.is_empty());
+        assert_eq!(dropped2, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handle_rename_watches_retracks_moved_directory_and_replaces_stale_dest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from");
+        let from_sub = from.join("sub");
+        let to = tmp.path().join("to");
+        std::fs::create_dir_all(&from_sub).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |res| {
+            let _ = tx.send(res);
+        })
+        .unwrap();
+        let mut watched_inodes: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        let mut watched_set: HashSet<(u64, u64)> = HashSet::new();
+        let before_watched = WATCHED.load(Ordering::Relaxed);
+        watch_tree(&mut watcher, tmp.path(), &mut watched_inodes, &mut watched_set);
+        let from_ino = path_dev_ino(&from).unwrap();
+        let sub_ino = path_dev_ino(&from_sub).unwrap();
+        let old_to_ino = path_dev_ino(&to).unwrap();
+        assert_eq!(watched_inodes.get(&from), Some(&from_ino));
+        assert_eq!(watched_inodes.get(&from_sub), Some(&sub_ino));
+        assert_eq!(watched_inodes.get(&to), Some(&old_to_ino));
+
+        // Simulate `mv from to` (replacing empty `to`).
+        std::fs::remove_dir(&to).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        let to_sub = to.join("sub");
+
+        handle_rename_watches(
+            notify::event::RenameMode::Both,
+            &[from.clone(), to.clone()],
+            &mut watcher,
+            &mut watched_inodes,
+            &mut watched_set,
+        );
+        assert!(!watched_inodes.contains_key(&from));
+        assert!(!watched_inodes.contains_key(&from_sub));
+        assert!(!watched_set.contains(&old_to_ino));
+        assert_eq!(watched_inodes.get(&to), Some(&from_ino));
+        assert_eq!(watched_inodes.get(&to_sub), Some(&sub_ino));
+        assert!(watched_set.contains(&from_ino));
+        assert!(watched_set.contains(&sub_ino));
+
+        // Cleanup global counter change from this test.
+        let (_, dropped) = remove_watched_subtree(tmp.path(), &mut watched_inodes, &mut watched_set);
+        decrement_watched(dropped);
+        let _ = before_watched;
     }
 
     #[test]

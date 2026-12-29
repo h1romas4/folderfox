@@ -173,6 +173,11 @@ fn mounted(_: &Path) -> bool {
     false
 }
 
+/// Validates a password before spawning `sshfs` with `password_stdin`.
+fn valid_password(pw: &str) -> bool {
+    !pw.is_empty() && !pw.contains(['\r', '\n', '\0'])
+}
+
 /// Mounts the host (once) and returns the local folder of `t.path`.
 pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs::MountError> {
     use crate::gvfs::MountError;
@@ -183,6 +188,9 @@ pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs:
 
     if !valid_host(&t.host) || t.user.as_deref().is_some_and(|u| !valid_user(u)) {
         return Err(MountError::Failed(tr("Некорректное имя сервера или пользователя").into()));
+    }
+    if password.is_some_and(|pw| !valid_password(pw)) {
+        return Err(MountError::Failed("invalid password".into()));
     }
     let base = base().ok_or_else(|| MountError::Failed(tr("нет XDG_RUNTIME_DIR").into()))?;
     let lbl = label(t);
@@ -212,11 +220,6 @@ pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs:
         .spawn()
         .map_err(|e| MountError::Failed(e.to_string()))?;
     if let (Some(pw), Some(mut stdin)) = (password, child.stdin.take()) {
-        if pw.contains(['\r', '\n']) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(MountError::Failed("invalid password".into()));
-        }
         let _ = stdin.write_all(pw.as_bytes());
         let _ = stdin.write_all(b"\n");
     }
@@ -332,6 +335,25 @@ mod tests {
         assert_eq!(a[0], "me@[::1]:/");
         assert!(a.iter().any(|x| x == "BatchMode=yes"));
         assert_eq!(label(&t), "me@::1_22");
+    }
+
+    #[test]
+    fn rejects_invalid_password_before_spawning() {
+        use super::{mount, valid_password};
+        assert!(valid_password("s3cr3t!@#"));
+        assert!(valid_password("пароль"));
+        assert!(!valid_password(""));
+        assert!(!valid_password("a\nb"));
+        assert!(!valid_password("a\rb"));
+        assert!(!valid_password("a\0b"));
+
+        let t = parse("sftp://alice@example.com/srv").unwrap();
+        for bad in ["", "line1\nline2", "line1\rline2", "null\0byte"] {
+            match mount(&t, Some(bad)) {
+                Err(crate::gvfs::MountError::Failed(msg)) => assert_eq!(msg, "invalid password"),
+                other => panic!("expected invalid password error for {bad:?}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -450,9 +450,84 @@ fn properties(file: &[u8]) -> Option<&[u8]> {
     child(child(at, b"iprp")?, b"ipco")
 }
 
-/// The contents of the first property `kind`.
+/// The contents of the first property `kind` associated with the primary item
+/// (`pitm` → `ipma` → 1-based `ipco` index). Auxiliary/thumbnail properties
+/// are ignored.
 fn property<'a>(file: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    child(properties(file)?, kind)
+    let meta = child(file, b"meta")?.get(4..)?;
+    let pitm = child(meta, b"pitm")?;
+    let primary_id = match *pitm.first()? {
+        0 => u32::from(u16::from_be_bytes(pitm.get(4..6)?.try_into().ok()?)),
+        1 => u32::from_be_bytes(pitm.get(4..8)?.try_into().ok()?),
+        _ => return None,
+    };
+    let iprp = child(meta, b"iprp")?;
+    let mut ipco = child(iprp, b"ipco")?;
+    let mut props: Vec<([u8; 4], &'a [u8])> = Vec::new();
+    while let Some((k, body, rest)) = next_box(ipco) {
+        props.push((k, body));
+        ipco = rest;
+    }
+    let mut at = iprp;
+    while let Some((k, body, rest)) = next_box(at) {
+        if &k == b"ipma"
+            && let Some(found) = ipma_find(body, primary_id, &props, kind)
+        {
+            return Some(found);
+        }
+        at = rest;
+    }
+    None
+}
+
+/// Looks up the first property matching `kind` bound to `primary_id` in an
+/// `ipma` FullBox payload. Property indices in `ipma` are 1-based (`0` = none).
+fn ipma_find<'a>(
+    body: &[u8],
+    primary_id: u32,
+    props: &[([u8; 4], &'a [u8])],
+    kind: &[u8; 4],
+) -> Option<&'a [u8]> {
+    let version = *body.first()?;
+    if version > 1 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([0, *body.get(1)?, *body.get(2)?, *body.get(3)?]);
+    let wide_idx = (flags & 1) != 0;
+    let count = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+    let mut pos = 8usize;
+    for _ in 0..count {
+        let item_id = if version == 0 {
+            let b: [u8; 2] = body.get(pos..pos.checked_add(2)?)?.try_into().ok()?;
+            pos += 2;
+            u32::from(u16::from_be_bytes(b))
+        } else {
+            let b: [u8; 4] = body.get(pos..pos.checked_add(4)?)?.try_into().ok()?;
+            pos += 4;
+            u32::from_be_bytes(b)
+        };
+        let assoc_count = usize::from(*body.get(pos)?);
+        pos += 1;
+        for _ in 0..assoc_count {
+            let prop_index = if wide_idx {
+                let b: [u8; 2] = body.get(pos..pos.checked_add(2)?)?.try_into().ok()?;
+                pos += 2;
+                usize::from(u16::from_be_bytes(b) & 0x7FFF)
+            } else {
+                let b = *body.get(pos)?;
+                pos += 1;
+                usize::from(b & 0x7F)
+            };
+            if item_id == primary_id
+                && prop_index > 0
+                && let Some((pk, pbody)) = props.get(prop_index - 1)
+                && pk == kind
+            {
+                return Some(pbody);
+            }
+        }
+    }
+    None
 }
 
 /// The contents of the first box `kind` among the boxes in `data`.
@@ -571,6 +646,55 @@ fn decode_inner(path: &Path, max_side: u32) -> Result<(u32, u32, Vec<u8>, Vec<(S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binds_imir_and_irot_via_pitm_and_ipma() {
+        fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+        fn make_meta(pitm_body: &[u8], ipco_props: &[Vec<u8>], ipma_body: &[u8]) -> Vec<u8> {
+            let mut ipco = Vec::new();
+            for p in ipco_props {
+                ipco.extend_from_slice(p);
+            }
+            let mut iprp = make_box(b"ipco", &ipco);
+            iprp.extend_from_slice(&make_box(b"ipma", ipma_body));
+            let mut meta = vec![0, 0, 0, 0];
+            meta.extend_from_slice(&make_box(b"pitm", pitm_body));
+            meta.extend_from_slice(&make_box(b"iprp", &iprp));
+            make_box(b"meta", &meta)
+        }
+
+        let props = [
+            make_box(b"imir", &[1]),
+            make_box(b"irot", &[2]),
+            make_box(b"imir", &[0]),
+            make_box(b"irot", &[3]),
+        ];
+        let pitm_v0 = [0, 0, 0, 0, 0, 2];
+        let ipma_v0 = [0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 1, 2, 0, 2, 2, 0x83, 4];
+        let file = make_meta(&pitm_v0, &props, &ipma_v0);
+        assert_eq!(property(&file, b"imir"), Some(&[0][..]));
+        assert_eq!(turn(&file), 3);
+
+        let ipma_thumb_only = [0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 1, 2, 0, 2, 0];
+        let file_thumb = make_meta(&pitm_v0, &props, &ipma_thumb_only);
+        assert_eq!(property(&file_thumb, b"imir"), None);
+        assert_eq!(turn(&file_thumb), 0);
+
+        let pitm_v1 = [1, 0, 0, 0, 0, 0, 0, 7];
+        let mut ipma_v1 = vec![1, 0, 0, 1, 0, 0, 0, 1];
+        ipma_v1.extend_from_slice(&7u32.to_be_bytes());
+        ipma_v1.push(1);
+        ipma_v1.extend_from_slice(&(0x8000u16 | 3).to_be_bytes());
+        let file_v1 = make_meta(&pitm_v1, &props, &ipma_v1);
+        assert_eq!(property(&file_v1, b"imir"), Some(&[0][..]));
+        assert_eq!(turn(&file_v1), 0);
+    }
 
     #[test]
     fn corrupt_modern_photos_return_clean_errors() {
