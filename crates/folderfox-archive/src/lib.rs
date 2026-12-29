@@ -651,12 +651,15 @@ mod tests {
         // best-effort preflight does not block extraction).
         assert_eq!(available_bytes(Path::new("bad\0path")), None);
         assert_eq!(available_bytes(Path::new("/nonexistent-folderfox-statvfs-probe")), None);
-        // Non-UTF8 paths are passed through as raw bytes.
-        let odd = d.path().join(std::ffi::OsStr::from_bytes(b"dir-\xff"));
-        std::fs::create_dir(&odd).unwrap();
-        if available_bytes(d.path()).is_some() {
-            assert!(available_bytes(&odd).is_some());
-            assert!(check_free_space(&odd, 1).is_ok());
+        // Non-UTF8 paths are passed through as raw bytes (APFS rejects invalid UTF-8 with EILSEQ).
+        #[cfg(not(target_os = "macos"))]
+        {
+            let odd = d.path().join(std::ffi::OsStr::from_bytes(b"dir-\xff"));
+            std::fs::create_dir(&odd).unwrap();
+            if available_bytes(d.path()).is_some() {
+                assert!(available_bytes(&odd).is_some());
+                assert!(check_free_space(&odd, 1).is_ok());
+            }
         }
         assert_eq!(check_free_space(d.path(), 0), Ok(()));
     }

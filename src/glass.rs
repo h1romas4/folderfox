@@ -440,7 +440,9 @@ fn resolve_with(
         muted,
         dark,
         selection,
-        crate::sysaccent::reduce_transparency(),
+        // Headless CI VMs (e.g. macOS) may report Reduce Transparency = true;
+        // keep unit tests deterministic and test the flag explicitly instead.
+        if cfg!(test) { false } else { crate::sysaccent::reduce_transparency() },
     )
 }
 

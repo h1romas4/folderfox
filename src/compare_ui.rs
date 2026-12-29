@@ -815,7 +815,7 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_names_remain_distinct_through_scan_hash_and_copy() {
         use std::os::unix::ffi::OsStrExt as _;
