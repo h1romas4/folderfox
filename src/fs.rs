@@ -2084,10 +2084,16 @@ mod tests {
     #[test]
     fn network_mount_lookup_is_lexical_and_never_canonicalizes() {
         use super::imp::{Mount, in_network};
+        let mount = |point: &str, fstype: &str| Mount {
+            point: PathBuf::from(point),
+            fstype: fstype.into(),
+            #[cfg(target_os = "macos")]
+            flags: 0,
+        };
         let table = vec![
-            Mount { point: PathBuf::from("/"), fstype: "ext4".into() },
-            Mount { point: PathBuf::from("/mnt/nas"), fstype: "nfs4".into() },
-            Mount { point: PathBuf::from("/mnt/nas/local"), fstype: "ext4".into() },
+            mount("/", "ext4"),
+            mount("/mnt/nas", "nfs4"),
+            mount("/mnt/nas/local", "ext4"),
         ];
         assert!(in_network(&table, Path::new("/mnt/nas/share/file.txt")));
         assert!(in_network(&table, Path::new("/mnt/nas")));
