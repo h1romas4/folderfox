@@ -1083,7 +1083,13 @@ pub(super) fn start_job(
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
-        if crate::util::path_inside_any(&dest, &sources) {
+        let is_cloud = crate::cloud_vfs::is_cloud(&dest) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s));
+        let self_nested = if is_cloud {
+            sources.iter().any(|s| dest.starts_with(s))
+        } else {
+            crate::util::path_inside_any(&dest, &sources)
+        };
+        if self_nested {
             let msg = tr("нельзя копировать или перемещать папку в саму себя").to_string();
             *job.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
             let _ = done.send(Err(msg));
@@ -2864,11 +2870,12 @@ fn run_relative_copy_impl(
         Some(motw) => {
             let expected_stamp = output.metadata().ok().map(|m| FileStamp::of(&m));
             drop(output);
-            // Hold a handle opened with FILE_FLAG_OPEN_REPARSE_POINT and without
-            // FILE_SHARE_DELETE so `target` cannot be renamed or swapped for a
-            // symlink while writing MOTW and restoring metadata.
+            // Hold a handle opened with FILE_READ_DATA + FILE_FLAG_OPEN_REPARSE_POINT
+            // and without FILE_SHARE_DELETE so NTFS enforces share-mode locking and
+            // `target` cannot be renamed or swapped for a symlink while writing MOTW
+            // and restoring metadata.
             let guard = std::fs::OpenOptions::new()
-                .access_mode((FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0)
+                .access_mode((FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0)
                 .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
                 .open(&target)

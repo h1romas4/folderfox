@@ -149,6 +149,15 @@ fn link_then_unlink_no_replace(
     src_c: &std::ffi::CString,
     dst_c: &std::ffi::CString,
 ) -> io::Result<()> {
+    // Check directories before `linkat`: both XNU and Linux return `EPERM`
+    // when hard-linking a directory, so exFAT/APFS directory renames must go
+    // straight to the no-replace check + `rename(2)` fallback.
+    if src.symlink_metadata()?.is_dir() {
+        if dst.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        return std::fs::rename(src, dst);
+    }
     if dst.symlink_metadata().is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -366,13 +375,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "A");
         assert!(!a.exists());
 
-        // Directories fail closed rather than falling back to replacing rename.
+        // Directories move when destination is absent and never overwrite an existing one.
         let src_dir = d.join("src-dir");
         let dst_dir = d.join("dst-dir");
+        let busy_dir = d.join("busy-dir");
         std::fs::create_dir(&src_dir).unwrap();
-        assert!(link_then_unlink_no_replace(&src_dir, &dst_dir, &cstr(&src_dir), &cstr(&dst_dir)).is_err());
+        std::fs::create_dir(&busy_dir).unwrap();
+        let err = link_then_unlink_no_replace(&src_dir, &busy_dir, &cstr(&src_dir), &cstr(&busy_dir)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert!(src_dir.is_dir());
-        assert!(!dst_dir.exists());
+        assert!(busy_dir.is_dir());
+        link_then_unlink_no_replace(&src_dir, &dst_dir, &cstr(&src_dir), &cstr(&dst_dir)).unwrap();
+        assert!(!src_dir.exists());
+        assert!(dst_dir.is_dir());
         let _ = std::fs::remove_dir_all(&d);
     }
 

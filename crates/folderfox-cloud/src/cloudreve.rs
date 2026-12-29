@@ -650,12 +650,19 @@ fn upload_chunks(p: &CloudProfile, sess: &UploadSession, src: &Path, size: u64, 
                     .header("Authorization", &format!("Bearer {}", sess.credential))
             };
             // The part streams from the file; the explicit length keeps it from
-            // being sent chunked.
-            let mut part = ProgressReader::new((&mut file).take(want), progress);
-            let sent = req
-                .header("Content-Type", "application/octet-stream")
-                .header("Content-Length", want.to_string())
-                .send(ureq::SendBody::from_reader(&mut part));
+            // being sent chunked. Skip re-counting bytes when retrying after 401
+            // so the overall transfer progress never exceeds 100%.
+            let sent = if attempt == 0 {
+                let mut part = ProgressReader::new((&mut file).take(want), progress);
+                req.header("Content-Type", "application/octet-stream")
+                    .header("Content-Length", want.to_string())
+                    .send(ureq::SendBody::from_reader(&mut part))
+            } else {
+                let mut part = (&mut file).take(want);
+                req.header("Content-Type", "application/octet-stream")
+                    .header("Content-Length", want.to_string())
+                    .send(ureq::SendBody::from_reader(&mut part))
+            };
             let mut resp = match sent {
                 Ok(r) => r,
                 Err(_) if progress.cancelled() => return Err(CANCELLED.into()),

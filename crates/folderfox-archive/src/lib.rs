@@ -157,9 +157,10 @@ pub fn write_motw(file: &Path, data: &[u8]) {
 #[cfg(not(windows))]
 pub fn write_motw(_file: &Path, _data: &[u8]) {}
 
-/// Restores an archive entry's modification time and (on Unix) safe permission
-/// bits (`mode & 0o777`, never setuid/setgid/sticky). Best-effort: errors are
-/// ignored so filesystems without full metadata still extract cleanly.
+/// Restores an archive entry's modification time and (on Unix) safe executable
+/// bits while respecting the user's umask. Zero modes (missing/DOS attributes)
+/// are ignored, and read/write bits stay as created by the OS so archives can
+/// never produce world-writable (`0666`/`0777`) or unreadable (`0000`) files.
 pub fn apply_entry_metadata(
     file: &std::fs::File,
     mtime: Option<std::time::SystemTime>,
@@ -169,9 +170,18 @@ pub fn apply_entry_metadata(
         let _ = file.set_modified(t);
     }
     #[cfg(unix)]
-    if let Some(mode) = unix_mode {
+    if let Some(mode) = unix_mode
+        && mode != 0
+        && let Ok(meta) = file.metadata()
+    {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777));
+        let existing = meta.permissions().mode() & 0o777;
+        // Grant +x only for classes that already have +r under the active umask.
+        let exec_mask = (existing & 0o444) >> 2;
+        let next = existing | (mode & 0o111 & exec_mask);
+        if next != existing {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(next));
+        }
     }
     #[cfg(not(unix))]
     let _ = unix_mode;
@@ -717,6 +727,26 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!outside.join("dir").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_entry_metadata_preserves_umask_and_safe_exec_bits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, initial: u32, archive_mode: u32| -> u32 {
+            let p = dir.path().join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_permissions(std::fs::Permissions::from_mode(initial)).unwrap();
+            apply_entry_metadata(&f, None, Some(archive_mode));
+            f.metadata().unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(make("m666", 0o644, 0o666), 0o644);
+        assert_eq!(make("m777", 0o644, 0o777), 0o755);
+        assert_eq!(make("m755", 0o644, 0o755), 0o755);
+        assert_eq!(make("m700", 0o644, 0o700), 0o744);
+        assert_eq!(make("m000", 0o644, 0o000), 0o644);
+        assert_eq!(make("m777_0640", 0o640, 0o777), 0o750);
     }
 
     #[test]

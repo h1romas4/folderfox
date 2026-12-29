@@ -645,7 +645,13 @@ fn run_inner(
         // Fast lexical check on the UI thread; the full `(dev, ino)` ancestor
         // check runs off the UI thread in `ops_queue::start_job` so large
         // selections on network shares never stall the window.
-        if sources.iter().any(|s| crate::util::path_starts_with(d, s)) {
+        let is_cloud = crate::cloud_vfs::is_cloud(d) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s));
+        let lexical_self = if is_cloud {
+            sources.iter().any(|s| d.starts_with(s))
+        } else {
+            sources.iter().any(|s| crate::util::path_starts_with(d, s))
+        };
+        if lexical_self {
             let _ = tx.send(Err(tr("нельзя копировать или перемещать папку в саму себя").into()));
             return rx;
         }

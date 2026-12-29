@@ -391,28 +391,31 @@ async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<
                 return Ok(true);
             }
             // Some SSH servers disable `password` and expose password login via
-            // `keyboard-interactive` with a single hidden prompt.
-            let mut reply = h
+            // `keyboard-interactive` with a single hidden prompt. Treat protocol
+            // errors/disconnects as a failed attempt so agent/key auth or the
+            // standard login error can still be surfaced cleanly.
+            if let Ok(mut reply) = h
                 .authenticate_keyboard_interactive_start(user.as_str(), None::<String>)
                 .await
-                .map_err(|e| e.to_string())?;
-            for _ in 0..3 {
-                match reply {
-                    client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
-                    client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                        let answers = if prompts.is_empty() {
-                            Vec::new()
-                        } else if prompts.len() == 1 && !prompts[0].echo {
-                            vec![pw.to_string()]
-                        } else {
-                            break;
-                        };
-                        reply = h
-                            .authenticate_keyboard_interactive_respond(answers)
-                            .await
-                            .map_err(|e| e.to_string())?;
+            {
+                for _ in 0..3 {
+                    match reply {
+                        client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
+                        client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                            let answers = if prompts.is_empty() {
+                                Vec::new()
+                            } else if prompts.len() == 1 && !prompts[0].echo {
+                                vec![pw.to_string()]
+                            } else {
+                                break;
+                            };
+                            match h.authenticate_keyboard_interactive_respond(answers).await {
+                                Ok(next) => reply = next,
+                                Err(_) => break,
+                            }
+                        }
+                        client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
                     }
-                    client::KeyboardInteractiveAuthResponse::Failure { .. } => break,
                 }
             }
         }

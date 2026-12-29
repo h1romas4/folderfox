@@ -1024,10 +1024,10 @@ impl<'a> ExtractResolver<'a> {
             }
             // Any Undo/Redo entry pointing at the replaced file must be
             // invalidated so Ctrl+Z / Ctrl+Y cannot move the newly extracted file.
+            // MOTW was already written onto `tmp` before restoring its mtime,
+            // so rewriting it here would clobber LastWriteTime on Windows.
             crate::history::invalidate_replaced(std::slice::from_ref(&target_now));
-            if let Some(data) = motw {
-                folderfox_archive::write_motw(&target_now, data);
-            }
+            let _ = motw;
         }
         Ok(())
     }
