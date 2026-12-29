@@ -2611,7 +2611,8 @@ pub fn format_duration(secs: u64) -> String {
 }
 
 /// Video duration, frame size, frame rate and bit rate: the shell property
-/// system on Windows, `ffprobe` (if installed) elsewhere.
+/// system on Windows, `ffprobe` (if installed) elsewhere, with `mdls`/`afinfo`
+/// fallback on macOS when `ffprobe` is missing.
 fn media_info(path: &Path) -> Info {
     #[cfg(windows)]
     {
@@ -2619,42 +2620,145 @@ fn media_info(path: &Path) -> Info {
     }
     #[cfg(not(windows))]
     {
-        let Some(ffprobe) = viewers::ffmpeg::find_tool("ffprobe") else { return Vec::new() };
-        let mut cmd = std::process::Command::new(ffprobe);
-        cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-            .arg("stream=width,height,codec_name,r_frame_rate:format=duration,bit_rate")
-            .args(["-of", "default=noprint_wrappers=1"])
-            .arg(path);
-        let Some(out) = viewers::ffmpeg::run_captured(&mut cmd, Duration::from_secs(4), 64 * 1024) else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&out);
-        let get = |k: &str| {
-            let prefix = format!("{k}=");
-            text.lines().find_map(|l| l.strip_prefix(&prefix)).map(str::to_string).filter(|v| v != "N/A")
-        };
-        let mut info = Vec::new();
-        if let Some(d) = get("duration").and_then(|d| d.parse::<f64>().ok()) {
-            info.push((tr("Длительность").into(), format_duration(d as u64)));
+        if let Some(ffprobe) = viewers::ffmpeg::find_tool("ffprobe") {
+            let mut cmd = std::process::Command::new(ffprobe);
+            cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+                .arg("stream=width,height,codec_name,r_frame_rate:format=duration,bit_rate")
+                .args(["-of", "default=noprint_wrappers=1"])
+                .arg(path);
+            if let Some(out) = viewers::ffmpeg::run_captured(&mut cmd, Duration::from_secs(4), 64 * 1024) {
+                let text = String::from_utf8_lossy(&out);
+                let get = |k: &str| {
+                    let prefix = format!("{k}=");
+                    text.lines().find_map(|l| l.strip_prefix(&prefix)).map(str::to_string).filter(|v| v != "N/A")
+                };
+                let mut info = Vec::new();
+                if let Some(d) = get("duration").and_then(|d| d.parse::<f64>().ok()) {
+                    info.push((tr("Длительность").into(), format_duration(d as u64)));
+                }
+                if let (Some(w), Some(h)) = (get("width"), get("height")) {
+                    info.push((tr("Кадр").into(), format!("{w} × {h}")));
+                }
+                if let Some(fps) = get("r_frame_rate").and_then(|r| {
+                    let (a, b) = r.split_once('/')?;
+                    let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
+                    (b > 0.).then(|| a / b)
+                }) {
+                    info.push((tr("Частота кадров").into(), trf("{} к/с", &[&fs::decimal(fps, 2)])));
+                }
+                if let Some(c) = get("codec_name") {
+                    info.push((tr("Кодек").into(), c));
+                }
+                if let Some(b) = get("bit_rate").and_then(|b| b.parse::<u64>().ok()) {
+                    info.push((tr("Битрейт").into(), trf("{} кбит/с", &[&(b / 1000)])));
+                }
+                if !info.is_empty() {
+                    return info;
+                }
+            }
         }
-        if let (Some(w), Some(h)) = (get("width"), get("height")) {
-            info.push((tr("Кадр").into(), format!("{w} × {h}")));
+        #[cfg(target_os = "macos")]
+        {
+            return macos_media_info(path);
         }
-        if let Some(fps) = get("r_frame_rate").and_then(|r| {
-            let (a, b) = r.split_once('/')?;
-            let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
-            (b > 0.).then(|| a / b)
-        }) {
-            info.push((tr("Частота кадров").into(), trf("{} к/с", &[&fs::decimal(fps, 2)])));
-        }
-        if let Some(c) = get("codec_name") {
-            info.push((tr("Кодек").into(), c));
-        }
-        if let Some(b) = get("bit_rate").and_then(|b| b.parse::<u64>().ok()) {
-            info.push((tr("Битрейт").into(), trf("{} кбит/с", &[&(b / 1000)])));
-        }
-        info
+        #[cfg(not(target_os = "macos"))]
+        Vec::new()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_media_info(path: &Path) -> Info {
+    let Ok(abs) = std::path::absolute(path) else { return Vec::new() };
+    let mut cmd = std::process::Command::new("/usr/bin/mdls");
+    for key in [
+        "kMDItemDurationSeconds",
+        "kMDItemPixelWidth",
+        "kMDItemPixelHeight",
+        "kMDItemCodecs",
+        "kMDItemTotalBitRate",
+    ] {
+        cmd.arg("-name").arg(key);
+    }
+    cmd.arg(&abs);
+    if let Some(out) = viewers::ffmpeg::run_captured(&mut cmd, Duration::from_secs(3), 32 * 1024) {
+        let info = parse_mdls_media_info(&String::from_utf8_lossy(&out));
+        if !info.is_empty() {
+            return info;
+        }
+    }
+    let mut cmd = std::process::Command::new("/usr/bin/afinfo");
+    cmd.arg(&abs);
+    if let Some(out) = viewers::ffmpeg::run_captured(&mut cmd, Duration::from_secs(3), 32 * 1024) {
+        return parse_afinfo_media_info(&String::from_utf8_lossy(&out));
+    }
+    Vec::new()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_mdls_media_info(text: &str) -> Info {
+    let get = |key: &str| {
+        text.lines().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then(|| v.trim())
+        }).filter(|v| !v.is_empty() && *v != "(null)")
+    };
+    let mut info = Vec::new();
+    if let Some(d) = get("kMDItemDurationSeconds").and_then(|v| v.parse::<f64>().ok())
+        && d.is_finite()
+        && d >= 0.
+    {
+        info.push((tr("Длительность").into(), format_duration(d as u64)));
+    }
+    if let (Some(w), Some(h)) = (
+        get("kMDItemPixelWidth").and_then(|v| v.parse::<u64>().ok()),
+        get("kMDItemPixelHeight").and_then(|v| v.parse::<u64>().ok()),
+    ) {
+        info.push((tr("Кадр").into(), format!("{w} × {h}")));
+    }
+    if let Some(start) = text.find("kMDItemCodecs") {
+        let rest = &text[start..];
+        if let Some(open) = rest.find('(')
+            && let Some(close) = rest[open + 1..].find(')')
+        {
+            let codecs: Vec<String> = rest[open + 1..open + 1 + close]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !codecs.is_empty() {
+                info.push((tr("Кодек").into(), codecs.join(", ")));
+            }
+        }
+    }
+    if let Some(b) = get("kMDItemTotalBitRate").and_then(|v| v.parse::<f64>().ok())
+        && b.is_finite()
+        && b > 0.
+    {
+        // Spotlight reports kMDItemTotalBitRate in kbit/s.
+        info.push((tr("Битрейт").into(), trf("{} кбит/с", &[&(b as u64)])));
+    }
+    info
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_afinfo_media_info(text: &str) -> Info {
+    let mut info = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("estimated duration:")
+            && let Some(sec) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())
+            && sec.is_finite()
+            && sec >= 0.
+        {
+            info.push((tr("Длительность").into(), format_duration(sec as u64)));
+        } else if let Some(rest) = t.strip_prefix("bit rate:")
+            && let Some(bps) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+            && bps > 0
+        {
+            info.push((tr("Битрейт").into(), trf("{} кбит/с", &[&(bps / 1000)])));
+        }
+    }
+    info
 }
 
 /// Thumbnails for the tile and icon views, keyed by path and mtime. Evicted
@@ -5376,5 +5480,32 @@ mod thumb_cache_tests {
         let (left, top, w, h) = placement((200., 150.), (600., 400.), &l, false);
         assert_eq!((w, h), (200., 150.));
         assert_eq!((left, top), (200., 125.));
+    }
+
+    #[test]
+    fn macos_mdls_and_afinfo_parsers_extract_media_metadata() {
+        let mdls = r#"
+kMDItemCodecs          = (
+    "H.264",
+    AAC
+)
+kMDItemDurationSeconds = 125.4
+kMDItemPixelHeight     = 1080
+kMDItemPixelWidth      = 1920
+kMDItemTotalBitRate    = 4500
+"#;
+        let info = parse_mdls_media_info(mdls);
+        assert!(info.iter().any(|(_, v)| v == "2:05"), "{info:?}");
+        assert!(info.iter().any(|(_, v)| v == "1920 × 1080"), "{info:?}");
+        assert!(info.iter().any(|(_, v)| v == "H.264, AAC"), "{info:?}");
+        assert!(info.iter().any(|(_, v)| v == "4500 кбит/с"), "{info:?}");
+
+        let empty = "kMDItemDurationSeconds = (null)\nkMDItemPixelWidth = (null)\n";
+        assert!(parse_mdls_media_info(empty).is_empty());
+
+        let afinfo = "estimated duration: 185.200 sec\nbit rate: 320000 bits per second\n";
+        let audio = parse_afinfo_media_info(afinfo);
+        assert!(audio.iter().any(|(_, v)| v == "3:05"), "{audio:?}");
+        assert!(audio.iter().any(|(_, v)| v == "320 кбит/с"), "{audio:?}");
     }
 }

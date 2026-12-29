@@ -82,7 +82,19 @@ pub const LIST: &[Dep] = &[Dep {
     arch: "x86_64",
 }];
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub const LIST: &[Dep] = &[Dep {
+    id: "fzf",
+    name: "fzf",
+    version: "0.75.0",
+    url: "https://github.com/junegunn/fzf/releases/download/v0.75.0/fzf-0.75.0-darwin_arm64.tar.gz",
+    sha256: "1e76698eb481436e42119bea6aa6e2bd9552ff090789d769c286e3c3a4e0ded6",
+    size: 2_157_108,
+    files: &["fzf"],
+    arch: "aarch64",
+}];
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub const LIST: &[Dep] = &[];
 
 fn normalized_arch(arch: &str) -> &'static str {
@@ -460,19 +472,42 @@ fn from_tar_gz(archive: &Path, to: &Path, want: &[&str]) -> Result<BTreeMap<Stri
 /// The command that installs the packages behind the missing `tools` (names
 /// of `about::detect`), for the package manager found here.
 pub fn packages(tools: &[&str]) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        return None;
+    #[cfg(target_os = "macos")]
+    {
+        return macos_brew_command(tools);
     }
-    let managers = [
-        ("apt-get", "sudo apt install"),
-        ("dnf", "sudo dnf install"),
-        ("pacman", "sudo pacman -S"),
-        ("zypper", "sudo zypper install"),
-    ];
-    let which = managers.iter().position(|(bin, _)| crate::util::find_executable(bin).is_some())?;
-    package_command(managers[which].1, which, tools)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let managers = [
+            ("apt-get", "sudo apt install"),
+            ("dnf", "sudo dnf install"),
+            ("pacman", "sudo pacman -S"),
+            ("zypper", "sudo zypper install"),
+        ];
+        let which = managers.iter().position(|(bin, _)| crate::util::find_executable(bin).is_some())?;
+        package_command(managers[which].1, which, tools)
+    }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_brew_command(tools: &[&str]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for tool in tools {
+        let pkg = match *tool {
+            "libmpv" => "mpv",
+            "ffmpeg" | "ffprobe" => "ffmpeg",
+            "git" => "git",
+            "fzf" => "fzf",
+            _ => continue,
+        };
+        if !names.contains(&pkg) {
+            names.push(pkg);
+        }
+    }
+    (!names.is_empty()).then(|| format!("brew install {}", names.join(" ")))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn package_command(command: &str, manager: usize, tools: &[&str]) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for tool in tools {
@@ -638,7 +673,7 @@ mod tests {
     #[test]
     fn downloads_match_the_running_architecture() {
         assert_eq!(dep_for_arch("fzf", "x86_64").is_some(), cfg!(any(windows, target_os = "linux")));
-        assert!(dep_for_arch("fzf", "aarch64").is_none());
+        assert_eq!(dep_for_arch("fzf", "aarch64").is_some(), cfg!(target_os = "macos"));
         let x64 = dep(b"x", &["tool.exe"]);
         assert!(dep_supports_arch(&x64, "x86_64"));
         assert!(!dep_supports_arch(&x64, "aarch64"));
@@ -667,5 +702,10 @@ mod tests {
         assert_eq!(of(0, &["libmpv", "ffmpeg", "ffprobe"]).as_deref(), Some("install libmpv2 ffmpeg"));
         assert_eq!(of(1, &["sshfs"]).as_deref(), Some("install fuse-sshfs"));
         assert_eq!(of(2, &["unknown"]), None);
+        assert_eq!(
+            macos_brew_command(&["libmpv", "ffmpeg", "ffprobe", "fzf"]).as_deref(),
+            Some("brew install mpv ffmpeg fzf")
+        );
+        assert_eq!(macos_brew_command(&["unknown"]), None);
     }
 }

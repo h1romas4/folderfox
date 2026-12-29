@@ -1533,6 +1533,8 @@ impl Render for SettingsView {
             &PreviewSettings::get(cx),
         )
         .len();
+        let searching = !self.query_input.read(cx).value().trim().is_empty();
+        let show_changed = self.only_changed && !searching;
         let mut nav = v_flex()
             .w(crate::ui::s(if compact { 56. } else { 240. }))
             .h_full()
@@ -1562,40 +1564,19 @@ impl Render for SettingsView {
                             })),
                     ),
             )
-            .when(!compact, |nav| nav.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(tr("Настройки")),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .pb_2()
-                    .child(search())
-                    .when(!compact, |d| {
-                        d.child(
-                            Button::new("settings-changed-toggle")
-                                .small()
-                                .ghost()
-                                .icon(Lucide::SlidersHorizontal)
-                                .label(trf("Изменённые ({})", &[&changed_count]))
-                                .selected(self.only_changed && changed_count > 0)
-                                .disabled(changed_count == 0 && !self.only_changed)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.only_changed = !this.only_changed;
-                                    this.search_scroll.set_offset(Default::default());
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            ));
+            .when(!compact, |nav| {
+                nav.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(tr("Настройки")),
+                )
+                .child(div().pb_2().child(search()))
+            });
 
-        let searching = !self.query_input.read(cx).value().trim().is_empty();
         let mut nav_list = v_flex()
             .id("settings-nav-list")
             .flex_1()
@@ -1634,8 +1615,55 @@ impl Render for SettingsView {
             );
         }
         nav = nav.child(nav_list);
+        if changed_count > 0 || self.only_changed {
+            let changed_label = trf("Изменённые ({})", &[&changed_count]);
+            let changed_tooltip = changed_label.clone();
+            nav = nav.child(
+                div()
+                    .pt_2()
+                    .mt_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .id("settings-changed-toggle")
+                            .aria_label(tr("Изменённые настройки"))
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2p5()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(if show_changed { accent } else { transparent_black() })
+                            .hover(move |s| s.bg(accent))
+                            .text_sm()
+                            .font_weight(if show_changed { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(if show_changed { fg } else { muted })
+                            .child(
+                                Icon::new(Lucide::ListFilter)
+                                    .size_4()
+                                    .text_color(if show_changed { primary } else { muted }),
+                            )
+                            .when(!compact, |d| {
+                                d.child(div().flex_1().min_w_0().truncate().child(changed_label))
+                            })
+                            .when(compact, |d| {
+                                d.justify_center().tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(changed_tooltip.clone())
+                                        .build(window, cx)
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.only_changed = !this.only_changed;
+                                this.search_scroll.set_offset(Default::default());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
 
-        let show_changed = self.only_changed && !searching;
         let scroll = if searching || show_changed {
             self.search_scroll.clone()
         } else {
@@ -1681,22 +1709,7 @@ impl Render for SettingsView {
                             .w_full()
                             .max_w(crate::ui::s(860.))
                             .gap_4()
-                            .when(compact, |d| {
-                                let toggle = Button::new("settings-changed-compact")
-                                    .small()
-                                    .ghost()
-                                    .icon(Lucide::SlidersHorizontal)
-                                    .label(trf("Изменённые ({})", &[&changed_count]))
-                                    .selected(self.only_changed && changed_count > 0)
-                                    .disabled(changed_count == 0 && !self.only_changed)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.only_changed = !this.only_changed;
-                                        this.search_scroll.set_offset(Default::default());
-                                        cx.notify();
-                                    }));
-                                d.child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(search())).child(toggle))
-                            })
+                            .when(compact, |d| d.child(search()))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -4095,7 +4108,7 @@ impl SettingsView {
                         Button::new(("changed-reset", i))
                             .xsmall()
                             .ghost()
-                            .label("↺")
+                            .icon(Lucide::RotateCcw)
                             .named_tooltip(tr("Сбросить"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let before_general = General::get(cx);

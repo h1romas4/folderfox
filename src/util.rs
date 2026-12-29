@@ -226,6 +226,13 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
     crate::deps::path(&format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 

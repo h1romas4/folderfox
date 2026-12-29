@@ -67,6 +67,33 @@ pub fn open(flags: &[&str], paths: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+fn escape_applescript(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Open Terminal.app and run a trusted command string (e.g. `brew install ...`).
+pub fn run_in_terminal(command: &str) -> Result<(), String> {
+    if command.is_empty() || command.contains(['\0', '\r', '\n']) {
+        return Err(tr("Недопустимый путь").into());
+    }
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+        escape_applescript(command)
+    );
+    let mut child = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn trash(path: &Path) -> Result<(), String> {
     // Never canonicalize the leaf. Trashing a symlink must leave its target
     // alone. Let Finder's API handle volume selection and name collisions.
@@ -218,6 +245,11 @@ mod tests {
             board.clearContents();
             assert!(read_paths(&board, &state).is_none());
         });
+    }
+
+    #[test]
+    fn escapes_applescript_quotes_and_backslashes() {
+        assert_eq!(escape_applescript(r#"a\b"c"#), r#"a\\b\"c"#);
     }
 
     #[test]

@@ -103,7 +103,21 @@ fn candidates() -> Vec<PathBuf> {
                 names.extend(files.iter().map(|f| dir.join(f)));
             }
         }
-    } else if !cfg!(target_os = "macos") {
+    } else if cfg!(target_os = "macos") {
+        // Finder-launched .app bundles do not inherit Homebrew's lib search paths.
+        names.extend(
+            [
+                "/opt/homebrew/lib/libmpv.2.dylib",
+                "/opt/homebrew/lib/libmpv.dylib",
+                "/usr/local/lib/libmpv.2.dylib",
+                "/usr/local/lib/libmpv.dylib",
+                "libmpv.2.dylib",
+                "libmpv.dylib",
+            ]
+            .iter()
+            .map(PathBuf::from),
+        );
+    } else {
         names.extend(["libmpv.so.2", "libmpv.so.1", "libmpv.so"].iter().map(PathBuf::from));
     }
     names

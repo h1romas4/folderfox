@@ -76,13 +76,42 @@ fn grab(ffmpeg: &Path, path: &Path, at: f64, side: u32) -> Option<Bgra> {
     Some(rgba_to_bgra(img.to_rgba8()))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_quicklook_frame(path: &Path, side: u32) -> Option<Bgra> {
+    let dir = tempfile::tempdir().ok()?;
+    let abs = std::path::absolute(path).ok()?;
+    let mut cmd = Command::new("/usr/bin/qlmanage");
+    cmd.arg("-t").arg("-s").arg(side.to_string()).arg("-o").arg(dir.path()).arg(&abs);
+    let _ = run_captured(&mut cmd, TIMEOUT, 64 * 1024)?;
+    let name = abs.file_name()?;
+    let png_path = dir.path().join(format!("{}.png", name.to_string_lossy()));
+    let file = std::fs::File::open(png_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_OUTPUT).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(&buf, image::ImageFormat::Png).ok()?;
+    Some(rgba_to_bgra(img.to_rgba8()))
+}
+
 /// A frame at about 10% of the video, fitted to `side` px.
 pub fn frame(path: &Path, side: u32) -> Option<Bgra> {
-    let ffmpeg = find_tool("ffmpeg")?;
     let side = side.clamp(16, super::DETAIL_SIDE);
-    let at = find_tool("ffprobe").and_then(|p| duration_secs(&p, path)).map(|d| d * 0.1);
-    let first = at.unwrap_or(5.);
-    grab(&ffmpeg, path, first, side).or_else(|| if first > 0. { grab(&ffmpeg, path, 0., side) } else { None })
+    if let Some(ffmpeg) = find_tool("ffmpeg") {
+        let at = find_tool("ffprobe").and_then(|p| duration_secs(&p, path)).map(|d| d * 0.1);
+        let first = at.unwrap_or(5.);
+        if let Some(bgra) =
+            grab(&ffmpeg, path, first, side).or_else(|| if first > 0. { grab(&ffmpeg, path, 0., side) } else { None })
+        {
+            return Some(bgra);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(bgra) = macos_quicklook_frame(path, side) {
+        return Some(bgra);
+    }
+    None
 }
 
 #[cfg(test)]

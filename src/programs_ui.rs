@@ -195,6 +195,10 @@ impl Render for Page {
         let mut out = v_flex().gap_4().child(list);
         if let Some(command) = command {
             let copy = command.clone();
+            #[cfg(target_os = "macos")]
+            let install_cmd = command.clone();
+            #[cfg(target_os = "macos")]
+            let has_brew = crate::util::find_executable("brew").is_some();
             out = out.child(
                 card("Пакеты системы", cx)
                     .child(small(tr("Остальное ставится из пакетов вашей системы. Выполните в терминале:").into()))
@@ -203,6 +207,24 @@ impl Render for Page {
                             .gap_2()
                             .items_center()
                             .child(div().flex_1().min_w_0().text_sm().font_family(cx.theme().mono_font_family.clone()).child(command))
+                            .when(cfg!(target_os = "macos"), |row| {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    row.child(Button::new("programs-install").small().primary().label(tr("Установить")).on_click(
+                                        move |_, _, _| {
+                                            if has_brew {
+                                                let _ = crate::macos::run_in_terminal(&install_cmd);
+                                            } else {
+                                                let _ = crate::ops::open(std::path::Path::new("https://brew.sh"));
+                                            }
+                                        },
+                                    ))
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    row
+                                }
+                            })
                             .child(Button::new("programs-copy").small().label(tr("Копировать")).on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
                             })),
