@@ -2388,23 +2388,41 @@ fn run_relative_copy_impl(
                         .as_ref()
                         .is_ok_and(|st| stamp.same_published_file(&FileStamp::from_stat(st)));
                     if displaced_ok && published_ok {
-                        let _ = unsafe { libc::unlinkat(dest_dir_fd.as_raw_fd(), part_c.as_ptr(), 0) };
+                        let rc = unsafe { libc::unlinkat(dest_dir_fd.as_raw_fd(), part_c.as_ptr(), 0) };
+                        let unlink_err = (rc != 0).then(std::io::Error::last_os_error);
                         part_linked = false;
                         crate::history::invalidate_replaced(std::slice::from_ref(&target_path));
+                        if let Some(e) = unlink_err
+                            && fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c).is_ok()
+                        {
+                            let leftover = target_path.parent().unwrap_or(dest_root).join(&part_name);
+                            return Err(step_error(e, tr("Удаление"), &leftover));
+                        }
                         return Ok(());
                     }
                     // Concurrent modification, symlink swap, or `.part` swap:
                     // atomically exchange the displaced file back to `target_c`.
-                    if swap().is_err() || !published_ok {
-                        // Never unlink `part_c` if rollback failed (it still holds the
-                        // displaced target) or if `part_c` was swapped to a foreign file.
-                        part_linked = false;
-                    }
+                    let rollback_err = swap().err();
+                    let restored_ok = rollback_err.is_none()
+                        && fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c)
+                            .is_ok_and(|st| stamp.same_published_file(&FileStamp::from_stat(&st)));
                     let msg = if displaced.as_ref().is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK) {
                         tr("Нельзя копировать поверх символической ссылки")
                     } else {
                         tr("целевой файл изменился во время копирования")
                     };
+                    if rollback_err.is_some() || !published_ok || !restored_ok {
+                        // Never unlink `part_c` if rollback failed (it still holds the
+                        // displaced target) or if `part_c` was swapped to a foreign file.
+                        // Prior undo/redo entries for `target_path` are no longer safe.
+                        part_linked = false;
+                        crate::history::invalidate_replaced(std::slice::from_ref(&target_path));
+                        let detail = rollback_err.map_or_else(|| msg.to_string(), |e| e.to_string());
+                        return Err(std::io::Error::other(trf(
+                            "{}; не удалось восстановить {}: {}",
+                            &[&target_path.display(), &part_name, &detail],
+                        )));
+                    }
                     return Err(std::io::Error::new(ErrorKind::AlreadyExists, msg));
                 };
                 if err.kind() == ErrorKind::NotFound {
@@ -3907,15 +3925,23 @@ fn publish_replacement(
             Ok(()) => {
                 *keep_part = true;
                 if matches(part) {
-                    return std::fs::remove_file(part).map_err(|e| step_error(e, tr("Удаление"), part));
+                    if let Err(e) = std::fs::remove_file(part) {
+                        crate::history::invalidate_replaced(&[to.to_path_buf()]);
+                        return Err(step_error(e, tr("Удаление"), part));
+                    }
+                    return Ok(());
                 }
-                swap().map_err(|e| preserved(part, e))?;
+                if let Err(e) = swap() {
+                    crate::history::invalidate_replaced(&[to.to_path_buf()]);
+                    return Err(preserved(part, e));
+                }
                 let restored_matches = std::fs::symlink_metadata(part)
                     .ok()
                     .map(|m| FileStamp::of(&m))
                     .is_some_and(|s| our_part.same_published_file(&s));
                 if !restored_matches {
                     *keep_part = true;
+                    crate::history::invalidate_replaced(&[to.to_path_buf()]);
                     return Err(preserved(part, changed()));
                 }
                 *keep_part = false;
@@ -3933,6 +3959,7 @@ fn publish_replacement(
     let result = if matches(&backup) { rename_no_replace(part, to) } else { Err(changed()) };
     if result.is_err() && let Err(e) = rename_no_replace(&backup, to) {
         let _ = dir.keep();
+        crate::history::invalidate_replaced(&[to.to_path_buf()]);
         return Err(preserved(&backup, e));
     }
     result
@@ -4077,8 +4104,13 @@ fn copy_file_via_checked(
                             }
                         }
                     }
-                    publish_replacement(&part, to, expected, &mut keep_part)
-                        .map_err(|e| step_error(e, tr("замена (прежний файл сохранён)"), to))?;
+                    publish_replacement(&part, to, expected, &mut keep_part).map_err(|e| {
+                        if keep_part {
+                            e
+                        } else {
+                            step_error(e, tr("замена (прежний файл сохранён)"), to)
+                        }
+                    })?;
                     // Invalidate history immediately on replace (before sync_parent_dir can fail).
                     crate::history::invalidate_replaced(std::slice::from_ref(&to.to_path_buf()));
                     Ok(())
