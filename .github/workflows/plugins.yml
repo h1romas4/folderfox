@@ -1,4 +1,5 @@
 name: plugins
+run-name: "Plugin (${{ github.ref_name }})"
 
 # A plugin version is released apart from FolderFox: the tag
 # `plugin-<id>-v<version>` builds plugins/<id>, signs the packages, makes a

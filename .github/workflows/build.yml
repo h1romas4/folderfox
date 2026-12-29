@@ -1,4 +1,5 @@
 name: build
+run-name: "Release ${{ github.ref_name }}"
 
 # Releases only. Tests of every change run in test.yml on both systems; for
 # a tag they run here too, and the release waits for them.
@@ -426,6 +427,9 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_BUILD_JOBS: "6"
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_TEST_THREADS: "4"
       WORKER: crates/folderfox-preview-worker/Cargo.toml
     steps:
       - uses: actions/checkout@v7
@@ -453,6 +457,17 @@ jobs:
           sw_vers
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
+      - name: Build and test preview worker
+        run: |
+          cargo build --locked --manifest-path "$WORKER" --target "$TARGET"
+          cargo test --locked --manifest-path "$WORKER" --target "$TARGET" --no-fail-fast
+      - name: Test host, libraries and plugins
+        timeout-minutes: 90
+        run: |
+          export FOLDERFOX_PREBUILT_WORKER="$CARGO_TARGET_DIR/$TARGET/debug/folderfox-preview-worker"
+          export FOLDERFOX_CONFIG_DIR="$RUNNER_TEMP/FolderFox-test-config"
+          test -x "$FOLDERFOX_PREBUILT_WORKER"
+          cargo test --locked --workspace --target "$TARGET" --no-fail-fast
       - name: Build release executables and check embedded Metal source
         run: |
           cargo build --locked --release --target "$TARGET" --package folderfox --bins

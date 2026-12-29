@@ -1,4 +1,5 @@
 name: macOS Apple Silicon
+run-name: "macOS (${{ github.ref_name }})"
 
 on:
   workflow_dispatch:

@@ -1,4 +1,5 @@
 name: test
+run-name: "Tests (${{ github.ref_name }})"
 
 # Tests of every change on both systems. build.yml also calls it for a tag
 # and publishes the release only when it passed. Hosted runners only.
