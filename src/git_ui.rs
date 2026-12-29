@@ -603,8 +603,11 @@ pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
                 .background_spawn(async move {
                     let root = path.ancestors().skip(1).find(|a| a.join(".git").exists())?;
                     let inside = path.strip_prefix(root).ok()?;
-                    let inside =
-                        inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                    let mut parts = Vec::new();
+                    for c in inside.components() {
+                        parts.push(c.as_os_str().to_str()?.to_string());
+                    }
+                    let inside = parts.join("/");
                     Some((root.to_path_buf(), inside))
                 })
                 .await;

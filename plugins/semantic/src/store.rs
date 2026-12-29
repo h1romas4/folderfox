@@ -455,11 +455,20 @@ impl VectorStore {
         }
         let mut out = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
             .open(wal_path)
             .map_err(|e| e.to_string())?;
-        out.write_all(&buf).map_err(|e| e.to_string())?;
-        out.flush().map_err(|e| e.to_string())?;
+        let orig_len = std::io::Seek::seek(&mut out, std::io::SeekFrom::End(0))
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = out.write_all(&buf).and_then(|()| out.flush()) {
+            // Roll back any partial tail bytes; if truncating fails, poison the WAL
+            // so future appends never land behind a corrupt record.
+            if out.set_len(orig_len).is_err() {
+                self.wal_poisoned = true;
+            }
+            return Err(e.to_string());
+        }
 
         let written = buf.len() as u64;
         self.wal_seq = next_seq;

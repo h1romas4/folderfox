@@ -791,7 +791,12 @@ pub fn conflicts(dir: &Path) -> Result<Vec<String>, String> {
     // A submodule in conflict itself is still listed.
     let args = ["diff", "--name-only", "--diff-filter=U", "-z", crate::gitcmd::IGNORE_SUBMODULES];
     let list = bytes(dir, &args)?;
-    Ok(list.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
+    let mut out = Vec::new();
+    for p in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let s = std::str::from_utf8(p).map_err(|_| tr("путь не в UTF-8").to_string())?;
+        out.push(s.to_owned());
+    }
+    Ok(out)
 }
 
 /// Whose version of a file in conflict is taken.

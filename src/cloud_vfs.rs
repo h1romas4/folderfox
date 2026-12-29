@@ -827,10 +827,35 @@ pub fn cache_is_fresh(cached_len: u64, cached_time: Option<SystemTime>, remote_s
 /// In the name of a copy that was set aside because it was edited.
 const EDITS_MARK: &str = ".local-edits-";
 
+fn short_hash_legacy(account: &str, rel: &str) -> String {
+    let mut h: u32 = 0x811c9dc5;
+    for b in account.bytes().chain(std::iter::once(0)).chain(rel.bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08x}")
+}
+
 /// The note next to `copy` with the size and time it had when it was made.
 fn stamp_path(copy: &Path) -> PathBuf {
     let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     copy.with_file_name(format!(".{}.stamp", short_hash("", &name)))
+}
+
+/// Legacy 0.9.1 (32-bit FNV-1a) stamp path, checked so edited copies from
+/// older versions are never mistaken for unedited and pruned.
+fn legacy_stamp_path(copy: &Path) -> PathBuf {
+    let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    copy.with_file_name(format!(".{}.stamp", short_hash_legacy("", &name)))
+}
+
+fn existing_stamp_path(copy: &Path) -> Option<PathBuf> {
+    let cur = stamp_path(copy);
+    if cur.exists() {
+        return Some(cur);
+    }
+    let old = legacy_stamp_path(copy);
+    old.exists().then_some(old)
 }
 
 pub fn is_stamp(name: &str) -> bool {
@@ -867,6 +892,7 @@ pub fn seal_copy(copy: &Path, made: &std::fs::Metadata) {
     // Best effort: without the note or the flag (some file systems have none)
     // the copy still opens, and counts as edited rather than as unchanged.
     let _ = std::fs::write(stamp_path(copy), stamp_of(made));
+    let _ = std::fs::remove_file(legacy_stamp_path(copy));
     let _ = set_read_only(copy, true);
 }
 
@@ -876,7 +902,8 @@ pub fn copy_edited(copy: &Path) -> bool {
     if !m.is_file() {
         return true;
     }
-    match std::fs::read_to_string(stamp_path(copy)) {
+    let stamp = existing_stamp_path(copy).unwrap_or_else(|| stamp_path(copy));
+    match std::fs::read_to_string(stamp) {
         Ok(stamp) => stamp != stamp_of(&m),
         // Made by a version that left no note: it gave the file the time of
         // the server, in whole seconds, which a saving program does not.
@@ -898,6 +925,7 @@ pub fn discard_copy(copy: &Path) -> bool {
     let gone = std::fs::remove_file(copy).is_ok();
     if gone {
         let _ = std::fs::remove_file(stamp_path(copy));
+        let _ = std::fs::remove_file(legacy_stamp_path(copy));
     } else {
         let _ = set_read_only(copy, true);
     }
@@ -1301,7 +1329,8 @@ fn stamp_has_copy(stamp: &Path) -> bool {
         if is_stamp(&name) || !item.file_type().is_ok_and(|t| t.is_file()) {
             return false;
         }
-        stamp_path(&item.path()) == stamp
+        let p = item.path();
+        stamp_path(&p) == stamp || legacy_stamp_path(&p) == stamp
     })
 }
 
@@ -1349,8 +1378,8 @@ fn prune_cache(root: &Path, limit: Duration) {
                 // The file has the time of the server, the note that of the
                 // last use.
                 Ok(_) => {
-                    let stamp = stamp_path(&p);
-                    if !stamp.exists() || old(&stamp) {
+                    let stamp = existing_stamp_path(&p);
+                    if stamp.is_none_or(|s| old(&s)) {
                         discard_copy(&p);
                     }
                 }
@@ -2791,7 +2820,12 @@ impl<'a> PluginTf<'a> {
                     let up = crate::plugins::vfs_upload(dpid, &tmp, drel.trim_matches('/'), &target, overwrite, &prefs);
                     let _ = std::fs::remove_file(&tmp);
                     up.map_err(fail)?;
+                    // Both plugin legs skip `JobProgress::bytes`: account for download + upload.
+                    job.done_bytes.fetch_add(got.saturating_mul(2), Ordering::Relaxed);
+                    bytes_already_counted = true;
                 } else {
+                    // `vfs_download` does not stream progress; `put_to` streams the upload leg.
+                    job.done_bytes.fetch_add(got, Ordering::Relaxed);
                     let prof = self.prof(dacc)?;
                     let up = folderfox_cloud::put_to(
                         &prof,
@@ -2840,6 +2874,8 @@ impl<'a> PluginTf<'a> {
                     let up = crate::plugins::vfs_upload(dpid, &tmp, drel.trim_matches('/'), &target, overwrite, &prefs);
                     let _ = std::fs::remove_file(&tmp);
                     up.map_err(fail)?;
+                    // `download_to` streamed the download leg; account for the plugin upload leg.
+                    job.done_bytes.fetch_add(got, Ordering::Relaxed);
                     bytes = got;
                     bytes_already_counted = true;
                     verify_expected = if entry.size == 0 && got > 0 { None } else { Some(got) };
@@ -3698,6 +3734,32 @@ mod tests {
         assert!(recent_orphan.exists(), "recent stamp must stay");
         assert!(edited.exists(), "edited copy must stay");
         assert!(edited_stamp.exists(), "stamp of an existing copy must stay");
+    }
+
+    #[test]
+    fn legacy_091_stamp_protects_edited_copy_from_pruning() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, week) = (d.path(), Duration::from_secs(7 * 24 * 3600));
+        let sub = root.join("acc");
+        std::fs::create_dir_all(&sub).unwrap();
+        let copy = sub.join("report~1.txt");
+        std::fs::write(&copy, b"original").unwrap();
+        let old_secs = SystemTime::now() - week * 3;
+        // Truncate to whole seconds, simulating a 0.9.1 server-timestamped copy.
+        let whole = UNIX_EPOCH + Duration::from_secs(old_secs.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        set_time(&copy, whole);
+        let old_stamp = legacy_stamp_path(&copy);
+        std::fs::write(&old_stamp, stamp_of(&std::fs::metadata(&copy).unwrap())).unwrap();
+        set_time(&old_stamp, whole);
+
+        // Edit the copy while keeping the whole-second mtime.
+        std::fs::write(&copy, b"edited-content!").unwrap();
+        set_time(&copy, whole);
+
+        assert!(copy_edited(&copy), "edited copy with 0.9.1 stamp must be detected as edited");
+        prune_cache(root, week);
+        assert!(copy.exists(), "edited 0.9.1 copy must survive pruning");
+        assert!(old_stamp.exists(), "0.9.1 stamp of existing copy must survive pruning");
     }
 
     #[test]

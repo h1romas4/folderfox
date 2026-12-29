@@ -505,6 +505,13 @@ pub fn start_live_watcher() {
         }) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        let mut watched_inodes: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+        #[cfg(target_os = "linux")]
+        let mut watched_set: HashSet<(u64, u64)> = HashSet::new();
+        #[cfg(target_os = "linux")]
+        add_watches(&mut watcher, &mut watched_inodes, &mut watched_set);
+        #[cfg(not(target_os = "linux"))]
         add_watches(&mut watcher);
         #[cfg(windows)]
         let watch_cmd_rx = {
@@ -545,10 +552,19 @@ pub fn start_live_watcher() {
                     }
                     for path in ev.paths {
                         #[cfg(target_os = "linux")]
+                        if matches!(ev.kind, EventKind::Remove(_))
+                            && let Some(ino) = watched_inodes.remove(&path)
+                            && watched_set.remove(&ino)
+                        {
+                            let _ = WATCHED.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_sub(1))
+                            });
+                        }
+                        #[cfg(target_os = "linux")]
                         if matches!(ev.kind, EventKind::Create(_))
                             && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
                         {
-                            watch_tree(&mut watcher, &path);
+                            watch_tree(&mut watcher, &path, &mut watched_inodes, &mut watched_set);
                         }
                         if let Some(parent) = path.parent() {
                             queue_change(parent.to_path_buf());
@@ -612,7 +628,20 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
     WATCHED.store(n, Ordering::Relaxed);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn add_watches(
+    watcher: &mut notify::RecommendedWatcher,
+    watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+    watched_set: &mut HashSet<(u64, u64)>,
+) {
+    WATCHED.store(0, Ordering::Relaxed);
+    WATCH_LIMIT.store(false, Ordering::Relaxed);
+    if let Some(home) = dirs::home_dir() {
+        watch_tree(watcher, &home, watched_inodes, watched_set);
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn add_watches(watcher: &mut notify::RecommendedWatcher) {
     WATCHED.store(0, Ordering::Relaxed);
     WATCH_LIMIT.store(false, Ordering::Relaxed);
@@ -623,7 +652,12 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
 
 /// Watches `root` and the folders under it one by one, leaving out caches.
 #[cfg(not(windows))]
-fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
+fn watch_tree(
+    watcher: &mut notify::RecommendedWatcher,
+    root: &Path,
+    #[cfg(target_os = "linux")] watched_inodes: &mut HashMap<PathBuf, (u64, u64)>,
+    #[cfg(target_os = "linux")] watched_set: &mut HashSet<(u64, u64)>,
+) {
     use notify::{RecursiveMode, Watcher as _};
     let excluded = config().excluded;
     if root.file_name().is_some_and(|name| NO_LIVE_WATCH.iter().any(|n| name == *n)) {
@@ -631,9 +665,6 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
     }
     #[cfg(target_os = "linux")]
     let budget = inotify_watch_budget();
-    #[cfg(target_os = "linux")]
-    static WATCHED_INODES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, u64)>>> =
-        std::sync::OnceLock::new();
     // BFS so top-level folders across the tree get watches before one deep subtree
     // consumes the entire inotify watch budget.
     let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
@@ -656,11 +687,7 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
         };
         #[cfg(target_os = "linux")]
         if let Some(ino) = inode
-            && WATCHED_INODES
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&ino)
+            && watched_set.contains(&ino)
         {
             continue;
         }
@@ -669,11 +696,11 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
                 #[cfg(target_os = "linux")]
                 let is_new = inode
                     .map(|ino| {
-                        WATCHED_INODES
-                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(ino)
+                        let inserted = watched_set.insert(ino);
+                        if inserted {
+                            watched_inodes.insert(dir.clone(), ino);
+                        }
+                        inserted
                     })
                     .unwrap_or(true);
                 #[cfg(not(target_os = "linux"))]
@@ -1567,9 +1594,8 @@ fn under(path: &str, dir: &str) -> bool {
         p == d || (p.starts_with(&d) && p[d.len()..].starts_with(['/', '\\'])) || (d.is_empty() && !p.is_empty())
     } else {
         let dir = dir.trim_end_matches('/');
-        let sep = if dir.contains('\\') { ['/', '\\'] } else { ['/', '/'] };
         path == dir
-            || (path.starts_with(dir) && path[dir.len()..].starts_with(sep))
+            || (path.starts_with(dir) && path[dir.len()..].starts_with('/'))
             || (dir.is_empty() && !path.is_empty())
     }
 }
@@ -2063,6 +2089,7 @@ mod tests {
         assert!(under("/a/b", "/a"));
         assert!(under("/a", "/a/"));
         assert!(!under("/ab", "/a"));
+        #[cfg(windows)]
         assert!(under("C:\\x\\y", "C:\\x"));
     }
 

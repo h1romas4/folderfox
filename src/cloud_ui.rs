@@ -205,7 +205,7 @@ fn load_profiles_snapshot() -> (CloudProfiles, CloudProfiles, std::collections::
     let cache_gen = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     let raw = profiles_file().map(|f| load_profiles_read_only(&f)).unwrap_or_default();
     let gens = snapshot_secret_gens();
-    let full = unlock_profiles(raw.clone(), Some(cache_gen));
+    let (full, _) = unlock_profiles(raw.clone(), Some(cache_gen));
     (full, raw, gens)
 }
 
@@ -240,23 +240,27 @@ pub fn load_profiles() -> CloudProfiles {
         },
         None => CloudProfiles::default(),
     };
-    let unlocked = unlock_profiles(raw, Some(cache_gen));
-    let mut g = UNLOCKED_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    // Do not publish a stale snapshot if a mutation invalidated the cache while unlocking.
-    if LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == cache_gen {
-        *g = Some(UnlockedCache {
-            path: file,
-            profiles: unlocked.clone(),
-            stamp,
-            rev: cache_gen,
-            secret_gens,
-        });
+    let (unlocked, had_unlock_err) = unlock_profiles(raw, Some(cache_gen));
+    // Never cache a snapshot containing transient keychain unlock errors, so a
+    // subsequent call after unlocking the keychain retries immediately.
+    if !had_unlock_err {
+        let mut g = UNLOCKED_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == cache_gen {
+            *g = Some(UnlockedCache {
+                path: file,
+                profiles: unlocked.clone(),
+                stamp,
+                rev: cache_gen,
+                secret_gens,
+            });
+        }
     }
     unlocked
 }
 
-fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> CloudProfiles {
+fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> (CloudProfiles, bool) {
     let gen_matches = || expected_gen.is_none_or(|g| LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) == g);
+    let mut had_err = false;
     // A secret that cannot be unlocked stays empty: the stored blob or
     // reference must never be sent to a server as a password.
     #[cfg(windows)]
@@ -269,6 +273,7 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> Cl
                 }
             }
             Err(e) => {
+                had_err = true;
                 crate::debug_log!("cloud secret unlock failed for {}: {e}", p.id);
                 p.secret.clear();
                 if gen_matches() {
@@ -287,6 +292,7 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> Cl
                 }
             }
             Err(e) => {
+                had_err = true;
                 crate::debug_log!("cloud secret unlock failed for {}: {e}", p.id);
                 p.secret.clear();
                 if gen_matches() {
@@ -296,7 +302,7 @@ fn unlock_profiles(mut profiles: CloudProfiles, expected_gen: Option<u64>) -> Cl
         }
     }
     apply_session_secrets(&mut profiles, expected_gen);
-    profiles
+    (profiles, had_err)
 }
 
 /// What to do with the secret of one account when `clouds.json` is written.

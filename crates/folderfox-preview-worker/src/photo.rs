@@ -425,9 +425,10 @@ fn read_avif(bytes: &[u8]) -> Result<Ready, String> {
         3 => img = img.rotate90(),
         _ => {}
     }
+    // ISO/IEC 23008-12:2022 `imir`: axis 0 flips top-to-bottom (vertical), axis 1 flips left-to-right (horizontal).
     match property(bytes, b"imir").and_then(|p| p.first().map(|a| a & 1)) {
-        Some(0) => img = img.fliph(),
-        Some(_) => img = img.flipv(),
+        Some(0) => img = img.flipv(),
+        Some(_) => img = img.fliph(),
         None => {}
     }
     // Numbers (nclx) and a profile may both be there.

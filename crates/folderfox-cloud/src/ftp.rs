@@ -207,21 +207,22 @@ fn release(p: &CloudProfile, conn: Conn) {
     g.push((pool_key(p), std::time::Instant::now(), conn));
 }
 
-fn remote_full(p: &CloudProfile, rel: &str) -> String {
-    let clean = |s: &str| {
-        s.trim_matches('/')
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
-            .collect::<String>()
-    };
-    let root = clean(&p.root_path);
-    let rel = clean(rel);
-    match (root.is_empty(), rel.is_empty()) {
+fn remote_full(p: &CloudProfile, rel: &str) -> Result<String, String> {
+    fn clean(s: &str) -> Result<&str, String> {
+        let trimmed = s.trim_matches('/');
+        if trimmed.contains(['\r', '\n', '\0']) {
+            return Err(format!("FTP: недопустимое имя: {}", trimmed.escape_debug()));
+        }
+        Ok(trimmed)
+    }
+    let root = clean(&p.root_path)?;
+    let rel = clean(rel)?;
+    Ok(match (root.is_empty(), rel.is_empty()) {
         (true, true) => "/".into(),
         (false, true) => format!("/{root}"),
         (true, false) => format!("/{rel}"),
         (false, false) => format!("/{root}/{rel}"),
-    }
+    })
 }
 
 pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String> {
@@ -241,7 +242,7 @@ fn bad_name(name: &str) -> bool {
 
 fn list_inner(p: &CloudProfile, rel_path: &str, strict: bool) -> Result<Vec<RemoteEntry>, String> {
     let mut ftp = acquire(p)?;
-    let dir = remote_full(p, rel_path);
+    let dir = remote_full(p, rel_path)?;
     let lines = on_conn!(&mut ftp, f => f.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}")))?;
     release(p, ftp);
 
@@ -289,7 +290,7 @@ fn list_inner(p: &CloudProfile, rel_path: &str, strict: bool) -> Result<Vec<Remo
 
 pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
     let mut ftp = acquire(p)?;
-    let remote = remote_full(p, rel_path);
+    let remote = remote_full(p, rel_path)?;
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -509,11 +510,11 @@ fn finalize_put_result(res: Result<(), String>, cancelled: bool) -> Result<(), S
     }
 }
 
-fn unique_remote_sibling(p: &CloudProfile, remote_dir: &str, remote: &str, ext: &str) -> String {
+fn unique_remote_sibling(p: &CloudProfile, remote_dir: &str, remote: &str, ext: &str) -> Result<String, String> {
     loop {
-        let cand = remote_full(p, &join_rel(remote_dir, &format!(".folderfox-{}.{ext}", crate::unique_temp_token())));
+        let cand = remote_full(p, &join_rel(remote_dir, &format!(".folderfox-{}.{ext}", crate::unique_temp_token())))?;
         if cand != remote {
-            return cand;
+            return Ok(cand);
         }
     }
 }
@@ -534,9 +535,9 @@ pub fn put(
         return Err(format!("FTP: недопустимое имя: {}", name.escape_debug()));
     }
     let mut ftp = acquire(p)?;
-    let remote = remote_full(p, &join_rel(remote_dir, name));
-    let temp = unique_remote_sibling(p, remote_dir, &remote, "part");
-    let backup = unique_remote_sibling(p, remote_dir, &remote, "bak");
+    let remote = remote_full(p, &join_rel(remote_dir, name))?;
+    let temp = unique_remote_sibling(p, remote_dir, &remote, "part")?;
+    let backup = unique_remote_sibling(p, remote_dir, &remote, "bak")?;
     let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let mut reader = ProgressReader::new(file, progress);
     let res = on_conn!(&mut ftp, c => {
@@ -555,7 +556,7 @@ pub fn put(
                         // RNTO replaces on many servers: check the target is free right
                         // before the rename, so the temporary upload never shadows a
                         // file that appeared while it was uploading.
-                        let dir = remote_full(p, remote_dir);
+                        let dir = remote_full(p, remote_dir)?;
                         let lines = c.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}"))?;
                         let taken = ftp_list_check_taken(&lines, name, None)?;
                         if taken {
@@ -584,7 +585,7 @@ pub fn mkdir(p: &CloudProfile, parent_rel: &str, name: &str) -> Result<(), Strin
         return Err(format!("FTP: недопустимое имя: {}", name.escape_debug()));
     }
     let mut ftp = acquire(p)?;
-    let remote = remote_full(p, &join_rel(parent_rel, name));
+    let remote = remote_full(p, &join_rel(parent_rel, name))?;
     on_conn!(&mut ftp, f => f.mkdir(&remote).map_err(|e| format!("FTP MKD error: {e}")))?;
     release(p, ftp);
     Ok(())
@@ -652,12 +653,12 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
         return Err(format!("FTP: недопустимое имя: {}", new_name.escape_debug()));
     }
     let mut ftp = acquire(p)?;
-    let from = remote_full(p, rel_path);
-    let to = remote_full(p, &join_rel(dest_dir, new_name));
+    let from = remote_full(p, rel_path)?;
+    let to = remote_full(p, &join_rel(dest_dir, new_name))?;
     // RNTO replaces on many servers: check the target is free first.
     let (src_parent, src_name) = crate::split_rel(rel_path);
     let ignore_self = (src_parent.trim_matches('/') == dest_dir.trim_matches('/')).then_some(src_name);
-    let (dir, name) = (remote_full(p, dest_dir), new_name.to_string());
+    let (dir, name) = (remote_full(p, dest_dir)?, new_name.to_string());
     let lines = on_conn!(&mut ftp, f => f.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}")))?;
     let taken = match ftp_list_check_taken(&lines, &name, ignore_self) {
         Ok(v) => v,
@@ -679,7 +680,7 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
 /// empty folders, so the tree is emptied first).
 pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), String> {
     let mut ftp = acquire(p)?;
-    let remote = remote_full(p, rel_path);
+    let remote = remote_full(p, rel_path)?;
     let res: Result<(), suppaftp::FtpError> = on_conn!(&mut ftp, f => {
         
         (|| {
@@ -721,7 +722,7 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
 /// Removes an empty folder via a single non-recursive `RMD`.
 pub fn delete_empty_dir(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
     let mut ftp = acquire(p)?;
-    let remote = remote_full(p, rel_path);
+    let remote = remote_full(p, rel_path)?;
     let res = on_conn!(&mut ftp, f => f.rmdir(&remote));
     res.map_err(|e| format!("FTP rmdir error: {e}"))?;
     release(p, ftp);
@@ -793,11 +794,13 @@ mod tests {
         let t = parse_target("");
         assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), (":21", "", false));
 
-        assert_eq!(remote_full(&profile(""), ""), "/");
-        assert_eq!(remote_full(&profile("/"), "/"), "/");
-        assert_eq!(remote_full(&profile("/"), "/a/"), "/a");
-        assert_eq!(remote_full(&profile("/base/"), "/a/"), "/base/a");
-        assert_eq!(remote_full(&profile("base"), ""), "/base");
+        assert_eq!(remote_full(&profile(""), "").unwrap(), "/");
+        assert_eq!(remote_full(&profile("/"), "/").unwrap(), "/");
+        assert_eq!(remote_full(&profile("/"), "/a/").unwrap(), "/a");
+        assert_eq!(remote_full(&profile("/base/"), "/a/").unwrap(), "/base/a");
+        assert_eq!(remote_full(&profile("base"), "").unwrap(), "/base");
+        assert!(remote_full(&profile("/base"), "a\nb").is_err());
+        assert!(remote_full(&profile("/ba\rse"), "a").is_err());
         assert_eq!(join_rel("/a/", "b"), "a/b");
         assert_eq!(join_rel("", "b"), "b");
 

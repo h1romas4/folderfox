@@ -1095,6 +1095,14 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
         }
         probs
     };
+    // Set executable bits on every staged `.new` file before moving any live binary.
+    #[cfg(unix)]
+    for (path, _) in files {
+        use std::os::unix::fs::PermissionsExt as _;
+        let new_path = sidecar_path(path, "new");
+        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("{}: {e}", new_path.display()))?;
+    }
     for (path, _) in files {
         let bak = sidecar_path(path, "bak");
         let had = path.exists();
@@ -1107,12 +1115,6 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
             }
         }
         let new_path = sidecar_path(path, "new");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("{}: {e}", new_path.display()))?;
-        }
         if let Err(e) = std::fs::rename(&new_path, path) {
             let mut probs = Vec::new();
             if had

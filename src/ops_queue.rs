@@ -3884,7 +3884,18 @@ fn publish_replacement(
                 if matches(part) {
                     return std::fs::remove_file(part).map_err(|e| step_error(e, tr("Удаление"), part));
                 }
+                // Record the staged copy's identity before rolling back so we can
+                // detect if another writer replaced `to` between the two swaps.
+                let our_part = FileStamp::of(&std::fs::symlink_metadata(to)?);
                 swap().map_err(|e| preserved(part, e))?;
+                let restored_matches = std::fs::symlink_metadata(part)
+                    .ok()
+                    .map(|m| FileStamp::of(&m))
+                    .is_some_and(|s| s == our_part);
+                if !restored_matches {
+                    *keep_part = true;
+                    return Err(preserved(part, changed()));
+                }
                 *keep_part = false;
                 return Err(changed());
             }

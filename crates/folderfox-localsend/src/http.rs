@@ -302,10 +302,9 @@ fn handle_connection<S: Read + Write>(
                 return write_response(reader.get_mut(), 400, "Bad Request", b"{}");
             };
             let base_target = session.dest_dir.join(&rel);
-            if let Some(parent_rel) = rel.parent() {
-                if !ensure_dir_no_symlink(&session.dest_dir, parent_rel) {
-                    return write_response(reader.get_mut(), 403, "Forbidden", b"{}");
-                }
+            let parent_rel = rel.parent().unwrap_or(Path::new(""));
+            if !ensure_dir_no_symlink(&session.dest_dir, parent_rel) {
+                return write_response(reader.get_mut(), 403, "Forbidden", b"{}");
             }
             // Atomically claim a brand-new .part file before registering it or entering
             // cleanup so a name collision can never delete someone else's file.
@@ -483,6 +482,25 @@ pub fn send_files(
 /// Ensures `root/rel` exists as real directories without following any symlink
 /// component under `root`.
 fn ensure_dir_no_symlink(root: &Path, rel: &Path) -> bool {
+    // Ensure the upload root itself exists and is not a symlink (a plain file
+    // upload has an empty `rel.parent()`).
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if std::fs::create_dir_all(root).is_err() {
+                return false;
+            }
+            match std::fs::symlink_metadata(root) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                _ => return false,
+            }
+        }
+        Err(_) => return false,
+    }
     let mut cur = root.to_path_buf();
     for comp in rel.components() {
         let std::path::Component::Normal(seg) = comp else {

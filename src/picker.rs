@@ -660,10 +660,25 @@ impl PickerRoot {
         match self.req.mode {
             Mode::Open if !self.req.directory => {
                 let pane = self.pane(cx);
-                let mut paths = pane.read(cx).selected_paths();
-                if paths.is_empty() {
-                    paths.extend(pane.read(cx).cursor_item().map(|(p, _)| p));
-                }
+                let mut paths = {
+                    let p = pane.read(cx);
+                    let selected = p.selected_entries();
+                    if selected.is_empty() {
+                        p.cursor_item().map(|(path, _)| vec![path]).unwrap_or_default()
+                    } else if selected.len() == 1 {
+                        vec![p.entry_path(selected[0])]
+                    } else {
+                        // In multi-select, skip cloud folders uniformly (matching Enter in `pane.rs`).
+                        selected
+                            .into_iter()
+                            .filter(|e| {
+                                let ep = p.entry_path(e);
+                                !crate::cloud_vfs::is_cloud(&ep) || !e.is_dir
+                            })
+                            .map(|e| p.entry_path(e))
+                            .collect()
+                    }
+                };
                 if paths.len() == 1 && crate::cloud_vfs::is_cloud(&paths[0]) {
                     let is_folder = {
                         let p = pane.read(cx);

@@ -935,19 +935,32 @@ fn tell(id: &str, msg: ToPlugin) -> bool {
 /// holding `SESSIONS` (before `tx.send`) so waiters are always registered with
 /// the exact session `serial` before the reply can arrive.
 fn tell_with_serial(id: &str, msg: ToPlugin, before_send: impl FnOnce(u64)) -> Option<u64> {
-    let mut sessions = lock(&SESSIONS);
-    let Some(Slot::Live(s)) = sessions.get(id) else { return None };
-    let serial = s.serial;
-    before_send(serial);
-    s.sent.fetch_add(1, Ordering::SeqCst);
-    match s.tx.send(msg) {
-        Ok(()) => Some(serial),
-        Err(_) => {
-            // Broken pipe: clear the dead slot so the next deliver() restarts cleanly.
-            sessions.remove(id);
-            None
+    let (res, dead) = {
+        let mut sessions = lock(&SESSIONS);
+        let Some(Slot::Live(s)) = sessions.get(id) else { return None };
+        let serial = s.serial;
+        before_send(serial);
+        s.sent.fetch_add(1, Ordering::SeqCst);
+        match s.tx.send(msg) {
+            Ok(()) => (Some(serial), None),
+            Err(_) => {
+                // Broken pipe: move the session to `Stopping` so we still reap
+                // `Child` and prevent a second plugin instance from starting early.
+                let previous = sessions.insert(id.to_string(), Slot::Stopping(serial));
+                let dead = match previous {
+                    Some(Slot::Live(session)) => Some((session, serial)),
+                    _ => None,
+                };
+                (None, dead)
+            }
         }
+    };
+    if let Some((session, serial)) = dead {
+        drop(session.tx);
+        leave(&mut lock(&session.child));
+        finish_stopping(id, serial);
     }
+    res
 }
 
 /// Sends to a plugin, starting it when needed. Not for the UI thread.
