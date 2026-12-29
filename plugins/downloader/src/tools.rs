@@ -429,6 +429,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_search_dirs_include_homebrew_prefixes() {
         let dirs = search_dirs(Some(std::ffi::OsStr::new("/usr/bin:/bin")), true);

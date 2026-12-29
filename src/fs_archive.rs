@@ -4400,11 +4400,14 @@ mod tests {
         std::fs::write(&file, b"one").unwrap();
         assert_eq!(free_name(file.clone()).unwrap(), dir.path().join("a.txt (1)"));
 
-        // Probing below a regular file produces a non-NotFound error (ENOTDIR),
+        // Probing below a regular file produces a non-NotFound error (ENOTDIR) on Unix,
         // which must be propagated instead of treating the name as free.
-        let impossible = file.join("child.txt");
-        let err = free_name(impossible).unwrap_err();
-        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        #[cfg(unix)]
+        {
+            let impossible = file.join("child.txt");
+            let err = free_name(impossible).unwrap_err();
+            assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        }
 
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {

@@ -159,10 +159,14 @@ fn link_then_unlink_no_replace(
     };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        return if err.raw_os_error() == Some(libc::EEXIST) {
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
-        } else {
-            Err(err)
+        return match err.raw_os_error() {
+            Some(libc::EEXIST) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            // exFAT and similar volumes do not support hard links either: for
+            // regular files, fall back to exclusive `create_new` copy + unlink.
+            Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP || code == libc::EINVAL => {
+                copy_then_unlink_no_replace(src, dst)
+            }
+            _ => Err(err),
         };
     }
     // SAFETY: `src_c` is a valid NUL-terminated path.
@@ -173,8 +177,39 @@ fn link_then_unlink_no_replace(
     // Roll back the link we just created so `src` remains the sole copy.
     // SAFETY: `dst_c` is a valid NUL-terminated path we just created.
     let _ = unsafe { libc::unlink(dst_c.as_ptr()) };
-    let _ = src;
     Err(unlink_err)
+}
+
+/// Safe no-replace fallback for filesystems that lack both `RENAME_EXCL` and
+/// hard links (notably exFAT on macOS). Only handles regular files; refuses
+/// symlinks and directories so existing destinations are never overwritten.
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn copy_then_unlink_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = src.symlink_metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let copy_res = io::copy(&mut input, &mut output)
+        .and_then(|_| output.sync_all())
+        .and_then(|_| {
+            if let Ok(mtime) = meta.modified() {
+                let _ = output.set_modified(mtime);
+            }
+            let _ = output.set_permissions(meta.permissions());
+            Ok(())
+        });
+    drop(output);
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::remove_file(src) {
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

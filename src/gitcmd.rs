@@ -800,6 +800,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_path_prepends_homebrew_without_duplicates() {
         let out = prepend_macos_path(Some(std::ffi::OsStr::new("/usr/bin:/usr/local/bin:/bin")));

@@ -5,8 +5,9 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [0.10.0] - 2026-12-29
 
-### macOS Apple Silicon
+### macOS Apple Silicon (preview)
 
+- Added experimental ad-hoc-signed preview support for Apple Silicon (built via manual `macos-26` workflow; not yet Developer ID signed/notarized or in `build.yml`).
 - Fixed title bar traffic-light overlap (`TitleBar` preserves its native 80 px left inset on macOS), `.app` bundle launching on double-click, column resizing, and built-in file icons (`stock/` assets + `.app` bundle icon).
 - Added native macOS keyboard shortcuts (`Cmd+C/V/X/A/Z/W/T/F/E/L/N/,`, `Cmd+Backspace` to Trash, `Cmd+click`, `Cmd+scroll`), native macOS application menu (`set_menus` with `Cmd+Q`), and Finder Trash sidebar integration.
 - Added native volume unmount/eject via `/usr/sbin/diskutil`, Spotlight (`mdfind`) search backend, Homebrew terminal/editor detection (Warp, iTerm2, Ghostty, Zed, VS Code, etc.), Launch Services default apps, `PATH` enrichment for Finder-launched `.app`, APFS case-insensitive self-copy protection, and permanent-delete progress/cancellation.
@@ -15,7 +16,7 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ### Reliability, safety, and performance
 
-- Fixed `sync_parent_dir` ignoring `EROFS` during Cloud → Local Move on Unix, Immich `size == 0` / `PluginTf` divergence bugs, `try_server_move` in mixed Plugin VFS batches, `Conflict::Replace` 8× retry on directories, dir-over-file copy conflict dialog, canonical cloud `disk_key`, macOS `RENAME_EXCL` fallback on exFAT/SMB, metadata preservation on copy (`fcopyfile(COPYFILE_METADATA)` on macOS, NTFS ADS/MOTW on Windows, xattr on Linux), and Undo invalidation on rollback cleanup failures.
+- Fixed `sync_parent_dir` ignoring `EROFS` during Cloud → Local Move on Unix, Immich `size == 0` / `PluginTf` divergence bugs, `try_server_move` in mixed Plugin VFS batches, `Conflict::Replace` 8× retry on directories, dir-over-file copy conflict dialog, canonical cloud `disk_key`, macOS `RENAME_EXCL` fallback on exFAT/SMB, metadata preservation on copy (`fcopyfile(COPYFILE_XATTR | COPYFILE_ACL)` on macOS, `Zone.Identifier` MOTW on Windows, `user.*` xattr on Linux), and Undo invalidation on rollback cleanup failures.
 - Hardened Linux inotify `watched_inodes` rename tracking, `sshfs` password validation before `Command::spawn`, AVIF `imir`/`irot` binding via `pitm`/`ipma`, `fs_archive::free_name` error handling, `history::trim_stack` `archive_stamps` pruning, `downloader` Homebrew `PATH` + `ARCH` checks, and `semantic` `ARCH` + `DYLD_LIBRARY_PATH` handling.
 - Added LocalSend active send cancellation and localized error messages; moved Changed settings into a clean sidebar footer row (visible only when settings differ from defaults, with fixed toggle behavior and Lucide icons); kept Conversion visible with an FFmpeg setup prompt when missing; updated Settings copy honesty per OS; enforced `MINISIGN_SECRET_KEY` on stable `v*` tag releases in CI.
 - Performance and cleanup: optimized `disambiguate_middle_name`, removed `trash::refresh_non_empty_async()` spawn from sidebar `render()`, cached `Location::caps()` per frame, avoided `apps` syscalls before cache hit, and removed dead modules/wrappers (`nav_touch`, `StallGuard`, `dupes::open`, `organizer::open`, `git_ui::open`, `custom_actions_ui::matching_entries`).

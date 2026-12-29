@@ -811,6 +811,7 @@ mod tests {
         assert!(parse_list2(&[0u8; 8]).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn mdfind_formats_queries_and_parses_nul_output() {
         use std::ffi::OsStr;

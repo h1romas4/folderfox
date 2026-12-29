@@ -1004,7 +1004,10 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
         // After gpui_kit::init: the keymap snapshots the library's bindings.
         keymap::init(cx);
         #[cfg(target_os = "macos")]
-        install_macos_menu(cx);
+        {
+            install_macos_menu(cx);
+            macos::preflight_folder_permissions();
+        }
         f(cx);
     });
 }

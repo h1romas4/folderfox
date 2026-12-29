@@ -627,6 +627,15 @@ fn thumbnail_url_ok(base: &str, url: &str) -> bool {
 #[derive(Deserialize)]
 struct Created {
     id: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn check_upload_status(status: Option<&str>, is_trashed: Option<bool>) -> Result<(), String> {
+    if status == Some("duplicate") && is_trashed != Some(false) {
+        return Err("Immich: копия уже находится в корзине сервера, исходник сохранён".into());
+    }
+    Ok(())
 }
 
 /// Uploads `src` as a new asset (streamed), then files it into the album or
@@ -672,6 +681,10 @@ pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, dest_id: 
         return Err(format_immich_err("upload", &base, &ureq::Error::StatusCode(resp.status().as_u16())));
     }
     let created: Created = resp.body_mut().read_json().map_err(|e| format!("Immich JSON (upload): {e}"))?;
+    if created.status.as_deref() == Some("duplicate") {
+        let asset: serde_json::Value = get_json(p, &base, &format!("assets/{}", created.id))?;
+        check_upload_status(Some("duplicate"), asset["isTrashed"].as_bool())?;
+    }
     if let Some(album_id) = album {
         let reply = call_json(p, &base, "PUT", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [created.id] }))?;
         album_ack(&reply, &created.id)?;
@@ -736,6 +749,15 @@ fn album_ack(reply: &serde_json::Value, id: &str) -> Result<(), String> {
     } else {
         Err("Immich: добавление фото в альбом не подтверждено".into())
     }
+}
+
+#[test]
+fn duplicate_in_trash_fails_closed_before_source_delete() {
+    assert!(check_upload_status(None, None).is_ok());
+    assert!(check_upload_status(Some("created"), None).is_ok());
+    assert!(check_upload_status(Some("duplicate"), Some(false)).is_ok());
+    assert!(check_upload_status(Some("duplicate"), Some(true)).is_err());
+    assert!(check_upload_status(Some("duplicate"), None).is_err());
 }
 
 #[test]

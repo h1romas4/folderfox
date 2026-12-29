@@ -6,8 +6,9 @@
 
 ## [0.10.0] - 2026-12-29
 
-### macOS Apple Silicon
+### macOS Apple Silicon (preview)
 
+- Экспериментальная сборка с ad-hoc подписью (ручной workflow `macos-26`; Developer ID, нотаризация и добавление в `build.yml` впереди).
 - Исправлено наложение кнопок окна macOS («светофора») на вкладки (`TitleBar` сохраняет системный отступ 80 px), запуск `.app`-пакетов по двойному щелчку, изменение ширины колонок и отображение встроенных иконок файлов (`stock/` и иконка `.app`).
 - Добавлены привычные сочетания клавиш macOS (`Cmd+C/V/X/A/Z/W/T/F/E/L/N/,`, `Cmd+Backspace` в Корзину, `Cmd+клик`, `Cmd+прокрутка`), системное меню приложения (`set_menus` с `Cmd+Q`) и переход в Корзину Finder из боковой панели.
 - Добавлены размонтирование/извлечение томов через `/usr/sbin/diskutil`, поиск по диску через Spotlight (`mdfind`), определение Warp / iTerm2 / Ghostty / Zed / VS Code и других программ, открытие файлов в назначенных macOS приложениях, расширение `PATH` для `.app` при запуске из Finder, защита от копирования папки в себя с учётом регистра APFS и прогресс/отмена безвозвратного удаления.
@@ -16,7 +17,7 @@
 
 ### Надёжность, безопасность и производительность
 
-- Исправлены игнорирование `EROFS` в `sync_parent_dir` при переносе облако → диск на Unix, баги Immich `size == 0` и расхождения `PluginTf`, попытка `try_server_move` в смешанных Plugin VFS батчах, 8-кратный цикл `Conflict::Replace` для папок, диалог конфликта при копировании папки поверх файла, канонизация `disk_key`, запасной путь без перезаписи для `RENAME_EXCL` на exFAT/SMB, сохранение метаданных при копировании (`fcopyfile(COPYFILE_METADATA)` на macOS, NTFS ADS/MOTW на Windows, xattr на Linux) и инвалидация Undo при ошибке очистки после отката.
+- Исправлены игнорирование `EROFS` в `sync_parent_dir` при переносе облако → диск на Unix, баги Immich `size == 0` и расхождения `PluginTf`, попытка `try_server_move` в смешанных Plugin VFS батчах, 8-кратный цикл `Conflict::Replace` для папок, диалог конфликта при копировании папки поверх файла, канонизация `disk_key`, запасной путь без перезаписи для `RENAME_EXCL` на exFAT/SMB, сохранение метаданных при копировании (`fcopyfile(COPYFILE_XATTR | COPYFILE_ACL)` на macOS, `Zone.Identifier` MOTW на Windows, `user.*` xattr на Linux) и инвалидация Undo при ошибке очистки после отката.
 - Усилены отслеживание переименований `watched_inodes` в Linux inotify, проверка пароля `sshfs` до `Command::spawn`, привязка AVIF `imir`/`irot` через `pitm`/`ipma`, обработка ошибок в `fs_archive::free_name`, очистка `archive_stamps` в `history::trim_stack`, проверки Homebrew `PATH` и `ARCH` в `downloader`, а также `ARCH` и `DYLD_LIBRARY_PATH` в `semantic`.
 - В LocalSend добавлена отмена активной отправки и перевод ошибок; пункт «Изменённые настройки» перенесён в аккуратный низ сайдбара (показывается только при наличии изменений, исправлен переключатель и иконки Lucide); конвертация больше не исчезает без FFmpeg (показывает подсказку установки); актуализированы платформенные описания настроек; в CI включена обязательная проверка `MINISIGN_SECRET_KEY` для релизных тегов `v*`.
 - Производительность и чистка кода: оптимизирована `disambiguate_middle_name`, убран запуск `trash::refresh_non_empty_async()` из `render()` боковой панели, добавлено кэширование `Location::caps()` на кадр, убраны лишние `stat` до кэша в `apps`, удалены неиспользуемые модули и обёртки (`nav_touch`, `StallGuard`, `dupes::open`, `organizer::open`, `git_ui::open`, `custom_actions_ui::matching_entries`).

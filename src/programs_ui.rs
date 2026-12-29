@@ -243,9 +243,9 @@ impl Render for Page {
                                                         let _ = this.update(cx, |this, cx| {
                                                             this.note = Some((
                                                                 false,
-                                                                format!(
+                                                                trf(
                                                                     "{} — скопируйте команду и выполните в терминале.",
-                                                                    crate::i18n::say(&e)
+                                                                    &[&crate::i18n::say(&e)],
                                                                 )
                                                                 .into(),
                                                             ));

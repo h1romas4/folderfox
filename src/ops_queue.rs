@@ -2836,11 +2836,6 @@ fn run_relative_copy_impl(
                 .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target))?;
         }
 
-        if src_meta.permissions().readonly()
-            && let Ok(om) = output.metadata()
-        {
-            let _ = set_attributes_handle_windows(&output, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
-        }
         Ok(())
     })();
 
@@ -2859,9 +2854,26 @@ fn run_relative_copy_impl(
     }
 
     job.done_files.fetch_add(1, Ordering::Relaxed);
+    drop(output);
+    if let Some(motw) = motw {
+        // Write MOTW before restoring mtime, setting READONLY, and capturing the
+        // Undo stamp, because adding an NTFS ADS updates LastWriteTime.
+        folderfox_archive::write_motw(&target, &motw);
+    }
+    if let Some(t) = modified
+        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&target)
+    {
+        let _ = f.set_modified(t);
+    }
+    if src_meta.permissions().readonly()
+        && let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(&target)
+        && let Ok(om) = f.metadata()
+    {
+        let _ = set_attributes_handle_windows(&f, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
+    }
     if replaced {
         crate::history::invalidate_replaced(std::slice::from_ref(&target));
-    } else if let Ok(post_meta) = output.metadata() {
+    } else if let Ok(post_meta) = std::fs::symlink_metadata(&target) {
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&hasher.finalize());
         let copied = crate::history::CopiedFile::from_open_file(target.clone(), &post_meta, Some(digest));
@@ -2872,10 +2884,6 @@ fn run_relative_copy_impl(
                 dirs: created_dirs,
             },
         );
-    }
-    drop(output);
-    if let Some(motw) = motw {
-        folderfox_archive::write_motw(&target, &motw);
     }
     drop(pinned_dirs);
     Ok(())
@@ -4008,10 +4016,11 @@ fn is_tolerable_metadata_err(e: &std::io::Error) -> bool {
     )
 }
 
-/// Preserves extended attributes, ACLs, BSD flags, and stat metadata on macOS via
-/// `fcopyfile(..., COPYFILE_METADATA)`. Best-effort on Copy; on Move, errors other
-/// than unsupported filesystem (`ENOTSUP`/`EOPNOTSUPP`/`EINVAL`/`ENOSYS`) fail
-/// closed so the source file is preserved.
+/// Preserves extended attributes and ACLs on macOS via
+/// `fcopyfile(..., COPYFILE_XATTR | COPYFILE_ACL)` without copying BSD flags
+/// like `uchg` (which would lock the staged `.part` file). Best-effort on Copy;
+/// on Move, errors other than unsupported filesystem (`ENOTSUP`/`EOPNOTSUPP`/
+/// `EINVAL`/`ENOSYS`) fail closed so the source file is preserved.
 #[cfg(target_os = "macos")]
 fn preserve_file_metadata_fd(
     src: &std::fs::File,
@@ -4021,7 +4030,12 @@ fn preserve_file_metadata_fd(
     use std::os::fd::AsRawFd as _;
     // SAFETY: both descriptors are open for the duration of the call and `state` is NULL.
     let rc = unsafe {
-        libc::fcopyfile(src.as_raw_fd(), dst.as_raw_fd(), std::ptr::null_mut(), libc::COPYFILE_METADATA)
+        libc::fcopyfile(
+            src.as_raw_fd(),
+            dst.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_XATTR | libc::COPYFILE_ACL,
+        )
     };
     if rc == 0 {
         return Ok(());
@@ -4238,9 +4252,6 @@ fn copy_file_via_checked(
         #[cfg(unix)]
         preserve_file_metadata_fd(&input, &output, job.op == FileOp::Move)
             .map_err(|e| step_error(e, tr("копирование метаданных"), to))?;
-        if let Some(t) = modified {
-            let _ = output.set_modified(t);
-        }
         // Cross-device Move unlinks the source right after copy returns: flush to
         // durable storage before deleting the original.
         if job.op == FileOp::Move {
@@ -4249,7 +4260,13 @@ fn copy_file_via_checked(
         drop(output);
         #[cfg(windows)]
         if let Some(motw) = folderfox_archive::read_motw(from) {
+            // Write MOTW before restoring mtime so LastWriteTime stays intact.
             folderfox_archive::write_motw(&part, &motw);
+        }
+        if let Some(t) = modified
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part)
+        {
+            let _ = f.set_modified(t);
         }
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());
