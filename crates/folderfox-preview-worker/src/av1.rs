@@ -20,6 +20,11 @@ use rav1d::src::lib::*;
 
 const MAX_PIXELS: u32 = 100_000_000;
 const MAX_INPUT: u64 = 512 << 20;
+#[cfg(unix)]
+const DAV1D_EAGAIN: i32 = -(libc::EAGAIN as i32);
+// Windows CRT `EAGAIN` (used by `rav1d::src::error::Rav1dError::EAGAIN`) is 11.
+#[cfg(not(unix))]
+const DAV1D_EAGAIN: i32 = -11;
 
 /// The exit code of the process.
 pub fn run() -> i32 {
@@ -66,7 +71,7 @@ fn decode(obu: &[u8]) -> Option<Vec<u8>> {
         // works on frame threads, so `EAGAIN` means "not finished yet", not
         // a failure: wait for it instead of spinning a fixed number of times
         // (under load the worker threads can need much longer).
-        let eagain = -(libc::EAGAIN as i32);
+        let eagain = DAV1D_EAGAIN;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if data.sz > 0 {
