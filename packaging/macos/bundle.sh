@@ -1,9 +1,10 @@
 #!/bin/bash
 # Package already-built Apple Silicon binaries. All signing is ad hoc, for
 # local testing only. Work on new copies so Cargo outputs stay untouched.
-set -euo pipefail
+set -Eeuo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+trap 'rc=$?; printf "bundle.sh: command failed with exit code %d near line %s\n" "$rc" "$LINENO" >&2; df -h "${out:-/}" >&2 || true; exit "$rc"' ERR
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail "An Apple Silicon Mac is required."
 [[ -z ${DOCS_RS+x} ]] || fail "DOCS_RS disables the GPUI Metal shader build."
 [[ $# -le 2 ]] || fail "Usage: bundle.sh [binary-directory [output-root]]"
@@ -77,7 +78,7 @@ FOLDERFOX_CONFIG_DIR="$stage/smoke-config" "$macos/folderfox" --verify-update
 base="FolderFox-$version-macos-arm64-adhoc"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$artifacts/$base.zip"
 ln -s /Applications "$stage/image/Applications"
-hdiutil create -quiet -volname FolderFox -srcfolder "$stage/image" -format UDZO "$artifacts/$base.dmg"
+hdiutil create -volname FolderFox -srcfolder "$stage/image" -format UDZO "$artifacts/$base.dmg"
 hdiutil verify "$artifacts/$base.dmg"
 (
     cd "$artifacts"

@@ -468,6 +468,12 @@ jobs:
           export FOLDERFOX_CONFIG_DIR="$RUNNER_TEMP/FolderFox-test-config"
           test -x "$FOLDERFOX_PREBUILT_WORKER"
           cargo test --locked --workspace --target "$TARGET" --no-fail-fast
+      - name: Free debug artifacts before release build
+        run: |
+          df -h /
+          rm -rf "$CARGO_TARGET_DIR/debug" "$CARGO_TARGET_DIR/$TARGET/debug" \
+            "$RUNNER_TEMP/FolderFox-test-config"
+          df -h /
       - name: Build release executables and check embedded Metal source
         run: |
           cargo build --locked --release --target "$TARGET" --package folderfox --bins
@@ -476,6 +482,15 @@ jobs:
           shaders=$(find "$CARGO_TARGET_DIR/$TARGET/release" -type f -name stitched_shaders.metal -size +0c -print)
           test -n "$shaders"
           printf '%s\n' "$shaders"
+      - name: Free release intermediates before packaging
+        run: |
+          df -h /
+          rm -rf "$CARGO_TARGET_DIR/$TARGET/release/deps" \
+            "$CARGO_TARGET_DIR/$TARGET/release/build" \
+            "$CARGO_TARGET_DIR/$TARGET/release/.fingerprint" \
+            "$CARGO_TARGET_DIR/$TARGET/release/incremental" \
+            "$CARGO_TARGET_DIR/$TARGET/release/examples"
+          df -h /
       - name: Package ad-hoc signed app, ZIP and DMG
         id: package
         run: packaging/macos/bundle.sh "$CARGO_TARGET_DIR/$TARGET/release" "$RUNNER_TEMP"
