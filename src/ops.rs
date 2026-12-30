@@ -4598,9 +4598,10 @@ mod tests {
 
     #[test]
     fn cloud_paths_compare_case_sensitively() {
-        let a = std::path::Path::new("sftp://host/Docs");
-        let b = std::path::Path::new("sftp://host/docs");
-        let c = std::path::Path::new("sftp://host/Docs/sub");
+        let a = std::path::Path::new("cloud://acct/Docs");
+        let b = std::path::Path::new("cloud://acct/docs");
+        let c = std::path::Path::new("cloud://acct/Docs/sub");
+        assert!(crate::cloud_vfs::is_cloud(a) && crate::cloud_vfs::is_cloud(b));
         assert!(super::path_eq_aware(a, a));
         assert!(!super::path_eq_aware(a, b));
         assert!(super::path_starts_with_aware(c, a));

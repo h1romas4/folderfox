@@ -3172,3 +3172,6 @@ Immich: копия уже находится в корзине сервера, �
 Неверный пароль	Ungültiges Passwort
 Cloudreve: слишком много страниц в ответе (>200 000 файлов)	Cloudreve: zu viele Seiten in der Antwort (>200 000 Dateien)
 Неожиданный конец файла ISO	Unerwartetes Ende der ISO-Datei
+Восстановление из корзины macOS пока недоступно — откройте в Finder.	Wiederherstellen aus dem macOS-Papierkorb wird noch nicht unterstützt — öffnen Sie ihn im Finder.
+Открыть в Finder	Im Finder öffnen
+SFTP: вход на {} не выполнен: {}	SFTP: Anmeldung bei {} fehlgeschlagen: {}
