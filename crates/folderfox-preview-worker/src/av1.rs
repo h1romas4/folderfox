@@ -11,6 +11,7 @@
 
 use std::io::{Read as _, Write as _};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::headers::{DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I444};
@@ -61,17 +62,29 @@ fn decode(obu: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         std::ptr::copy_nonoverlapping(obu.as_ptr(), buf, obu.len());
-        // Each turn hands over data and asks for the picture.
-        for _ in 0..64 {
+        // Each turn hands over data and asks for the picture. The decoder
+        // works on frame threads, so `EAGAIN` means "not finished yet", not
+        // a failure: wait for it instead of spinning a fixed number of times
+        // (under load the worker threads can need much longer).
+        let eagain = -(libc::EAGAIN as i32);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
             if data.sz > 0 {
-                let _ = dav1d_send_data(context, Some(NonNull::from(&mut data)));
+                let sent = dav1d_send_data(context, Some(NonNull::from(&mut data)));
+                if sent.0 < 0 && sent.0 != eagain {
+                    return None;
+                }
             }
-            if dav1d_get_picture(context, Some(NonNull::from(&mut pic))).0 >= 0 {
+            let got = dav1d_get_picture(context, Some(NonNull::from(&mut pic)));
+            if got.0 >= 0 {
                 return planes(&pic);
             }
+            if got.0 != eagain || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
-    None
 }
 
 /// # Safety
