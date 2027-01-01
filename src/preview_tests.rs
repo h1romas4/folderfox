@@ -54,6 +54,45 @@ mod tests {
         });
     }
 
+    /// Feeds `states` to the controls of one video in turn, as the poll loop
+    /// does while no frame arrives, and counts the redraws asked for after each.
+    fn control_redraws(cx: &mut gpui_kit::TestAppContext, states: &[crate::player::State]) -> Vec<usize> {
+        let controls = cx.new(|_| ShownControls::default());
+        let redraws = Rc::new(std::cell::Cell::new(0));
+        let seen = redraws.clone();
+        let _watch = cx.update(|cx| cx.observe(&controls, move |_, _| seen.set(seen.get() + 1)));
+        states
+            .iter()
+            .map(|s| {
+                redraws.set(0);
+                controls.update(cx, |c, cx| {
+                    c.follow(s, cx);
+                });
+                redraws.get()
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn late_duration_redraws_paused_video_controls(cx: &mut gpui_kit::TestAppContext) {
+        let opened = crate::player::State { paused: true, volume: 70., ..Default::default() };
+        let known = crate::player::State { duration: 125., ..opened };
+        assert_eq!(
+            control_redraws(cx, &[opened, opened, known, known]),
+            [1, 0, 1, 0],
+            "only the first state and the late duration redraw the controls"
+        );
+    }
+
+    /// The seek bar works as soon as the duration is above zero, even while
+    /// the clock still reads 0:00.
+    #[gpui_kit::test]
+    fn late_subsecond_duration_redraws_paused_video_controls(cx: &mut gpui_kit::TestAppContext) {
+        let opened = crate::player::State { paused: true, volume: 70., ..Default::default() };
+        let known = crate::player::State { duration: 0.4, ..opened };
+        assert_eq!(control_redraws(cx, &[opened, known, known]), [1, 1, 0]);
+    }
+
     #[test]
     fn selection_splits_highlights() {
         let red = HighlightStyle { color: Some(gpui_kit::rgb(0xff0000).into()), ..Default::default() };

@@ -125,8 +125,10 @@ impl Render for Workspace {
                 .with_priority(gpui_kit::base::POPUP_PRIORITY)
             });
 
-        let root = v_flex()
+        // No `window_border` here: the window root already draws the client-side frame.
+        v_flex()
             .size_full()
+            .debug_selector(|| "workspace-content".into())
             .bg(bg)
             .text_color(fg)
             .relative()
@@ -852,8 +854,6 @@ impl Render for Workspace {
                 )
             })
             // Painted last: marks the end of the frame for `perf`.
-            .child(canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted()).absolute().size_0());
-        // Linux: client-side frame (shadow and resize edges); no-op elsewhere.
-        gpui_kit::component::window_border().child(root)
+            .child(canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted()).absolute().size_0())
     }
 }

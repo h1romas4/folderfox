@@ -180,7 +180,7 @@ impl Preview {
             poster: poster.flatten(),
             image: None,
             seen: 0,
-            shown_state: (-1, true, false, -1),
+            shown_state: ShownControls::default(),
             frame_box: Default::default(),
             bar_box: Default::default(),
             scrubbing: false,
@@ -200,12 +200,8 @@ impl Preview {
                     poll_ms = if s.paused { 80 } else { 16 };
                     let frames = v.player.frames();
                     if frames == v.seen {
-                        // The controls follow time, pause, mute and volume.
-                        let now = (s.pos as i64, s.paused, s.muted, s.volume.round() as i64);
-                        if now != v.shown_state {
-                            v.shown_state = now;
+                        if v.shown_state.follow(&s, cx) {
                             v.volume = s.volume;
-                            cx.notify();
                         }
                         return true;
                     }

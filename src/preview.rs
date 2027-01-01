@@ -155,6 +155,46 @@ const PLUGIN_PREVIEW_BYTES: usize = 256 * 1024;
 
 const MODEL_PX: u32 = 384;
 
+/// What the video controls showed last, to redraw them only on a change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShownControls {
+    second: i64,
+    // A subsecond clip can become seekable while the clock still reads 0:00.
+    duration_ms: i64,
+    paused: bool,
+    muted: bool,
+    volume: i64,
+}
+
+impl Default for ShownControls {
+    /// Nothing shown yet: differs from every real player state.
+    fn default() -> Self {
+        Self { second: -1, duration_ms: -1, paused: true, muted: false, volume: -1 }
+    }
+}
+
+impl ShownControls {
+    fn of(s: &crate::player::State) -> Self {
+        Self {
+            second: s.pos as i64,
+            duration_ms: (s.duration * 1000.).round() as i64,
+            paused: s.paused,
+            muted: s.muted,
+            volume: s.volume.round() as i64,
+        }
+    }
+
+    fn follow<T: 'static>(&mut self, s: &crate::player::State, cx: &mut Context<T>) -> bool {
+        let now = Self::of(s);
+        if now == *self {
+            return false;
+        }
+        *self = now;
+        cx.notify();
+        true
+    }
+}
+
 /// A video playing through libmpv and its newest frame.
 struct VideoState {
     player: crate::player::Player,
@@ -163,8 +203,7 @@ struct VideoState {
     poster: Option<Arc<RenderImage>>,
     image: Option<Arc<RenderImage>>,
     seen: u64,
-    /// What the controls showed last: second, paused, muted, volume.
-    shown_state: (i64, bool, bool, i64),
+    shown_state: ShownControls,
     /// The video box, to size the frames mpv draws.
     frame_box: Rc<std::cell::Cell<(f32, f32)>>,
     bar_box: Rc<std::cell::Cell<Bounds<Pixels>>>,

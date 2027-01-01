@@ -734,3 +734,46 @@ fn sibling_dirs_match_stable_sort_across_cutoff() {
         assert_eq!(first_sibling_dirs(paths.into_iter()), expected);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod window_frame_tests {
+    use super::{TabSpec, Workspace};
+    use gpui_kit::{AppContext as _, Decorations, Tiling, VisualContext as _, point, px, size};
+
+    /// The window root draws the client-side frame; the workspace fills all
+    /// of its inside and adds no second frame.
+    #[gpui_kit::test]
+    fn client_decorated_workspace_has_one_frame(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(path)]), window, cx));
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let window_size = size(px(1600.), px(900.));
+        vcx.simulate_resize(window_size);
+        let handle = vcx.window_handle();
+        vcx.simulate_window_decorations_change(handle, Decorations::Client { tiling: Tiling::default() });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        let content = vcx.debug_bounds("workspace-content").expect("workspace is drawn");
+        let shadow = vcx.update(|window, _| gpui_kit::component::window_paddings(window));
+        assert!(shadow.left > px(0.) && shadow.top > px(0.), "client decorations have a shadow: {shadow:?}");
+        // The frame's own border, inside the shadow.
+        let border = px(1.);
+        assert_eq!(content.origin, point(shadow.left + border, shadow.top + border));
+        assert_eq!(
+            content.size,
+            size(
+                window_size.width - shadow.left - shadow.right - border * 2.,
+                window_size.height - shadow.top - shadow.bottom - border * 2.,
+            )
+        );
+    }
+}

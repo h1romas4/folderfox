@@ -78,7 +78,12 @@ FOLDERFOX_CONFIG_DIR="$stage/smoke-config" "$macos/folderfox" --verify-update
 base="FolderFox-$version-macos-arm64-adhoc"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$artifacts/$base.zip"
 ln -s /Applications "$stage/image/Applications"
-hdiutil create -volname FolderFox -srcfolder "$stage/image" -format UDZO "$artifacts/$base.dmg"
+# hdiutil's automatic sizing can exhaust the mounted volume during the copy.
+image_kib=$(du -sk "$stage/image" | awk '{print $1}')
+[[ $image_kib =~ ^[0-9]+$ && $image_kib != 0 ]] || fail "Could not measure the DMG contents."
+image_mib=$(( (image_kib * 5 + 4095) / 4096 + 128 ))
+printf 'DMG contents: %s KiB, volume: %s MiB\n' "$image_kib" "$image_mib"
+hdiutil create -volname FolderFox -size "${image_mib}m" -srcfolder "$stage/image" -format UDZO "$artifacts/$base.dmg"
 hdiutil verify "$artifacts/$base.dmg"
 (
     cd "$artifacts"

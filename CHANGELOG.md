@@ -5,6 +5,11 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [0.11.0] - 2027-01-01
 
+### Fixes
+
+- Linux windows with client-side decorations now draw a single frame, removing the extra inset around the workspace.
+- Paused previews now update the duration and seek bar as soon as the player learns the track length, even for clips shorter than a second.
+
 ### Appearance
 
 - New built-in **WinUI** themes (dark and light) with their own shape: 4 px controls, 8 px dialogs, 32 px rows, neutral selection with an accent bar at the left edge, and a separate tab strip colour. Rows are slightly inset so selected neighbours stay apart, the cursor row is outlined only during keyboard use, and the command palette uses the same selection with an accent line under its text box. A **WinUI** button in **Settings → Appearance** selects both. Your own radius, style, accent and colours are set aside meanwhile and come back when you leave; picking another theme for one mode returns both. Other themes look as before.
