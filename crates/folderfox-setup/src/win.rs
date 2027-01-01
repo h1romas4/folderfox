@@ -21,7 +21,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
@@ -356,6 +356,13 @@ fn reg_write(hive: Hive, w: &RegWrite) -> Result<(), String> {
     Ok(())
 }
 
+fn reg_delete_run_value(name: &str) {
+    let (sub, name) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Run"), wide(name));
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()), PCWSTR(name.as_ptr()));
+    }
+}
+
 fn reg_delete_tree(hive: Hive, key: &str) {
     let sub = wide(key);
     unsafe {
@@ -670,6 +677,8 @@ impl Platform for SysPlatform {
         }
         reg_delete_tree(hive, &uninstall_key());
         reg_delete_tree(hive, &inno_key());
+        // The background indexer's start at sign-in, a per-user value.
+        reg_delete_run_value("FolderFoxIndexAgent");
         notify_shell();
         Ok(())
     }

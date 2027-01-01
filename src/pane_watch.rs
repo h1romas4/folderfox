@@ -674,31 +674,10 @@ impl FilePane {
         }
         let expected_dir = self.path.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, u64)>();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, Option<u64>)>();
         let flag = stop.clone();
         std::thread::spawn(move || {
-            let mut rest = Vec::new();
-            for (key, path) in dirs {
-                let known = crate::folder_sizes::known(&path);
-                if let Some((size, _)) = known
-                    && tx.unbounded_send((key.clone(), size)).is_err()
-                {
-                    return;
-                }
-                if !known.is_some_and(|(_, fresh)| fresh) {
-                    rest.push((key, path));
-                }
-            }
-            for (key, path) in rest {
-                if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                if let Some(size) = crate::folder_sizes::measure(&path, &flag)
-                    && tx.unbounded_send((key, size)).is_err()
-                {
-                    return;
-                }
-            }
+            crate::folder_sizes::size_listed(dirs, &flag, |key, size| tx.unbounded_send((key, size)).is_ok());
         });
         self.sizes_busy = true;
         let task = cx.spawn(async move |this, cx| {
@@ -723,14 +702,18 @@ impl FilePane {
         self._sizes_job = Some((StopOnDrop(stop), task));
     }
 
-    fn take_sizes(&mut self, dir: &Path, sizes: Vec<(String, u64)>, cx: &mut Context<Self>) {
+    /// `None` takes back a provisional figure the walk could not confirm.
+    fn take_sizes(&mut self, dir: &Path, sizes: Vec<(String, Option<u64>)>, cx: &mut Context<Self>) {
         if self.path != dir || !self.sizes_shown() {
             return;
         }
         let known = &mut self.listing.dir_sizes;
         let mut changed = false;
         for (key, size) in sizes {
-            changed |= known.insert(key, size) != Some(size);
+            changed |= match size {
+                Some(size) => known.insert(key, size) != Some(size),
+                None => known.remove(&key).is_some(),
+            };
         }
         if !changed {
             return;
@@ -754,7 +737,7 @@ impl FilePane {
             let sizes = cx
                 .background_spawn(async move {
                     dirs.into_iter()
-                        .filter_map(|(k, p)| crate::folder_sizes::known(&p).map(|(s, _)| (k, s)))
+                        .filter_map(|(k, p)| crate::folder_sizes::known(&p).map(|(s, _)| (k, Some(s))))
                         .collect::<Vec<_>>()
                 })
                 .await;

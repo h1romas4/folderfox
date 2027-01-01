@@ -1,0 +1,66 @@
+[package]
+name = "folderfox-services"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[dependencies]
+folderfox-convert = { path = "../folderfox-convert" }
+folderfox-core = { path = "../folderfox-core" }
+folderfox-engine = { path = "../folderfox-engine" }
+folderfox-index = { path = "../folderfox-index" }
+folderfox-media = { path = "../folderfox-media" }
+folderfox-plugin = { path = "../folderfox-plugin" }
+chrono.workspace = true
+dirs = "7"
+futures = "0.3"
+image = { workspace = true, features = ["tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+libloading = "0.9"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+rustls.workspace = true
+minisign-verify = "0.3"
+# Linux self-update: reads the signed .tar.gz release package in memory.
+tar.workspace = true
+flate2.workspace = true
+# Reads signed update packages (already in the tree via folderfox-archive).
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# xdg-desktop-portal FileChooser backend (`folderfox --portal`).
+zbus = "6"
+
+[target.'cfg(windows)'.dependencies]
+folderfox-win = { path = "../folderfox-win" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Signing packages in the tests of the plugins.
+base64.workspace = true
+blake2 = "0.11"
+ed25519-dalek = "3"
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }

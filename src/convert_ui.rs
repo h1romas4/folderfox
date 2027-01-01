@@ -330,13 +330,10 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
     window.open_resizable_centered(cx, ResizableSpec::design(720., 620., 520., 360.), move |dialog, _, _| {
         let (form_go, files_go, pane_go) = (form.clone(), files.clone(), pane.clone());
         dialog
-            .title(if count == 1 { tr("Конвертировать").to_string() } else { trf("Конвертировать файлы: {}", &[&count]) })
+            .title(crate::ui::dialog_title(if count == 1 { tr("Конвертировать").to_string() } else { trf("Конвертировать файлы: {}", &[&count]) }))
             .child(form.clone())
             .footer(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
+                crate::ui::Commands::default()
                     .child(Button::new("cv-cancel").small().label(tr("Отмена")).on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(Button::new("cv-go").small().primary().label(tr("Конвертировать")).on_click(
                         move |_, window, cx| {

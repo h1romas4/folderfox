@@ -774,6 +774,11 @@ pub fn delete(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
     dav_call(p, "DELETE", &full_url(p, rel_path), &[])
 }
 
+// Ignored benchmarks, see docs/DEVELOPING.md.
+#[cfg(test)]
+#[path = "webdav_bench.rs"]
+mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;

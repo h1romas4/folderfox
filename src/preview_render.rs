@@ -384,7 +384,7 @@ impl Render for Preview {
                                             } else if is_dir {
                                                 this.archive_enter(child.clone(), cx);
                                             } else {
-                                                crate::ops::open_reporting(open_path.clone(), window, cx);
+                                                crate::ops_ui::open_reporting(open_path.clone(), window, cx);
                                             }
                                             cx.notify();
                                         }),

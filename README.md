@@ -52,6 +52,8 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
   </tr>
 </table>
 
+**FolderFox 0.11.0** adds light and dark WinUI themes. In **Settings → Search**, turn on the fast index to sort all matches by size or date before the results list is limited. These values reflect the last scan.
+
 ## Why FolderFox
 
 - **It stays responsive.** Folder listing, sorting, icons, thumbnails, disk indexing, Git commands, and file transfers all run off the UI thread. A slow network share or a 100,000-file directory never freezes the window.
@@ -256,8 +258,8 @@ cargo build --release --locked --manifest-path crates/folderfox-preview-worker/C
 <details>
 <summary>Code layout & release process</summary>
 
-- **Workspace crates (`crates/`):** `folderfox-core` (platform-independent domain logic), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` & `folderfox-preview-protocol` (out-of-process decoders), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
-- **Root crate (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
+- **Workspace crates (`crates/`):** `folderfox-core` (platform-independent domain logic), `folderfox-index` (file name index), `folderfox-engine` (file systems, archives, the job queue, undo, clouds), `folderfox-git` (hardened git calls and repository data), `folderfox-media` (format readers, preview worker client, photo codecs, 3D models, text search in files), `folderfox-convert` (file conversion), `folderfox-services` (plugins, downloads, updates, catalogs, settings file, problem report), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` & `folderfox-preview-protocol` (out-of-process decoders), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
+- **Root crate (`src/`):** `main.rs`, `workspace.rs`, `pane.rs`, `preview.rs`, `git_ui.rs`, `disk_usage.rs`, `settings.rs`, `themes.rs`.
 - **Releases:** bump `version` in root `Cargo.toml`, all workspace crates, and the standalone `crates/folderfox-preview-worker/Cargo.toml`, update the `packaging/` manifests (Flatpak, Nix, Winget, AppStream), add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes Windows & Linux artifacts with SHA-256 checksums and GitHub build attestations.
 
 </details>
@@ -309,3 +311,6 @@ is gone with the tab.
 ## License
 
 [MIT](LICENSE)
+
+The WinUI themes include Fluent System Icons, Copyright (c) 2020 Microsoft
+Corporation, [MIT](src/fluent_icons/LICENSE).

@@ -2,6 +2,7 @@
 
 /// Initializes FolderFox globals and `gpui_kit` inside a headless `TestAppContext`.
 pub fn init_app(cx: &mut gpui_kit::TestAppContext) {
+    crate::engine_hooks::init();
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);

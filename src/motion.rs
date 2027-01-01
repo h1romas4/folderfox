@@ -12,20 +12,39 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
+use crate::design::fluent::{FAST_MS, NORMAL_MS};
+
 /// Menus, popups, rows of a folder just opened.
 pub const FAST: Duration = Duration::from_millis(130);
 /// Panels and tabs, which cover more distance.
 pub const SLOW: Duration = Duration::from_millis(170);
 
-/// Fast start, soft landing.
+/// `FAST` / `SLOW`, or WinUI's fast and normal control animations.
+pub fn fast() -> Duration {
+    if crate::ui::fluent() { Duration::from_millis(FAST_MS) } else { FAST }
+}
+
+pub fn slow() -> Duration {
+    if crate::ui::fluent() { Duration::from_millis(NORMAL_MS) } else { SLOW }
+}
+
+/// Fast start, soft landing; on WinUI its "fast out, slow in" curve.
 pub fn ease(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
+    if crate::ui::fluent() { fluent_ease(t) } else { 1. - (1. - t.clamp(0., 1.)).powi(3) }
+}
+
+/// `ControlFastOutSlowInKeySpline`, cubic-bezier(0, 0, 0, 1): x = s^3 and
+/// y = 3s^2 - 2s^3, so it has a closed form.
+fn fluent_ease(t: f32) -> f32 {
+    let s = t.clamp(0., 1.).cbrt();
+    s * s * (3. - 2. * s)
 }
 
 /// A popup that appears: fades in while it settles down from 4 px above.
 pub fn pop<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E) -> AnimationElement<E> {
-    let travel = crate::ui::s(4.);
-    el.with_animation(id, Animation::new(FAST).with_easing(ease), move |el, t| {
+    // WinUI flyouts come from a little further.
+    let travel = crate::ui::s(if crate::ui::fluent() { 8. } else { 4. });
+    el.with_animation(id, Animation::new(fast()).with_easing(ease), move |el, t| {
         el.relative().top(-travel * (1. - t)).opacity(t)
     })
 }
@@ -33,7 +52,7 @@ pub fn pop<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E) -
 /// New contents in an old place (another folder, another page): starts half
 /// visible, so a quick walk through folders does not flicker.
 pub fn fade<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E) -> AnimationElement<E> {
-    el.with_animation(id, Animation::new(FAST).with_easing(ease), |el, t| el.opacity(0.35 + 0.65 * t))
+    el.with_animation(id, Animation::new(fast()).with_easing(ease), |el, t| el.opacity(0.35 + 0.65 * t))
 }
 
 /// What the system says about animations; false until `detect` has answered.

@@ -1,0 +1,78 @@
+[package]
+name = "folderfox-media"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[features]
+# What the tests of other crates need: the preview worker of the tests.
+test-util = []
+
+[dependencies]
+folderfox-archive = { path = "../folderfox-archive" }
+folderfox-core = { path = "../folderfox-core" }
+folderfox-engine = { path = "../folderfox-engine" }
+folderfox-preview-protocol = { path = "../folderfox-preview-protocol" }
+chrono.workspace = true
+dirs = "7"
+futures = "0.3"
+memchr = "2"
+quick-xml.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+# Same major as GPUI's: frames go into its RenderImage.
+image = { workspace = true, features = ["tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+# More picture formats (src/photo_codecs.rs). No assembler code anywhere: it
+# would need NASM on every build machine.
+jxl-oxide = { version = "0.12", features = ["image"] }
+zune-jpegxl = "0.5"
+zune-core = "0.5"
+hayro-jpeg2000 = "0.6"
+avif-parse = "2.1"
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+libwebp-sys = "0.14"
+moxcms = "0.9"
+craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["metadata"] }
+# 3D models.
+stl_io = "0.11"
+tobj = "4"
+gltf = { version = "1", default-features = false, features = ["import", "utils"] }
+# Preview: SVG (heavy PDF/Office/Figma/PSD/STEP/syntect decoders live in folderfox-preview-worker).
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# Lightweight format readers (src/viewers).
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
+pelite = "0.10"
+lofty = "0.26"
+ab_glyph = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
+md-5 = "0.11"
+png = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+folderfox-win = { path = "../folderfox-win" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[dev-dependencies]
+base64.workspace = true
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }

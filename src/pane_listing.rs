@@ -341,6 +341,8 @@ pub(super) struct Listing {
     pub(super) sort_desc: bool,
     /// Secondary sort column and direction (Shift+click in Details headers).
     pub(super) sort_secondary: Option<(usize, bool)>,
+    /// See [`SortedRows`].
+    pub(super) sorted: Option<Arc<SortedRows>>,
 }
 
 impl Listing {
@@ -353,6 +355,7 @@ impl Listing {
         self.row_disp.clear();
         self.groups.clear();
         self.row_index.clear();
+        self.sorted = None;
     }
 
     /// Everything a rebuild needs, owned (it may run on another thread).
@@ -375,6 +378,7 @@ impl Listing {
             show_hidden: self.show_hidden,
             show_system: self.show_system,
             parent_row: self.parent_row,
+            sorted: self.sorted.clone(),
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
             sort_secondary: self.sort_secondary,
@@ -390,6 +394,7 @@ impl Listing {
         self.groups = out.groups;
         self.row_index = out.row_index;
         self.longest = out.longest;
+        self.sorted = out.sorted;
     }
 
     #[cfg(test)]
@@ -565,7 +570,35 @@ pub(super) struct RebuildInput {
     pub(super) sort_secondary: Option<(usize, bool)>,
     /// Keep the entries' existing order instead of sorting.
     pub(super) freeze: bool,
+    /// The order of an earlier rebuild, reused when it still applies.
+    pub(super) sorted: Option<Arc<SortedRows>>,
 }
+
+/// The sorted order of every item shown without a filter. Typing a filter
+/// picks from it: a stable sort of a subset keeps the same order.
+pub(super) struct SortedRows {
+    /// Weak: any change of the entries moves them to a new allocation
+    /// (`Arc::make_mut` does while this is held), so the address tells.
+    entries: std::sync::Weak<Vec<Entry>>,
+    sort_col: usize,
+    sort_desc: bool,
+    sort_secondary: Option<(usize, bool)>,
+    show_hidden: bool,
+    show_system: bool,
+    /// Folder sizes the order depends on (empty unless sorted by size).
+    dir_sizes: HashMap<String, u64>,
+    order: Vec<usize>,
+}
+
+impl SortedRows {
+    fn key(&self) -> SortKey<'_> {
+        let order = (self.sort_col, self.sort_desc, self.sort_secondary);
+        (self.entries.as_ptr(), order, (self.show_hidden, self.show_system), &self.dir_sizes)
+    }
+}
+
+/// Everything the order depends on.
+type SortKey<'a> = (*const Vec<Entry>, (usize, bool, Option<(usize, bool)>), (bool, bool), &'a HashMap<String, u64>);
 
 pub(super) struct RebuildOutput {
     pub(super) view: Arc<Vec<Entry>>,
@@ -575,19 +608,46 @@ pub(super) struct RebuildOutput {
     pub(super) groups: Vec<GroupInfo>,
     pub(super) row_index: HashMap<String, usize>,
     pub(super) longest: usize,
+    pub(super) sorted: Option<Arc<SortedRows>>,
 }
 
 pub(super) fn row_index(entries: &[Entry], rows: &[usize]) -> HashMap<String, usize> {
-    let mut map = HashMap::with_capacity(rows.len());
+    // Keys are built in entry order: following the sorted rows would jump
+    // around memory, which is slow in big folders.
+    const NONE: usize = usize::MAX;
+    let mut row_of = vec![NONE; entries.len()];
     for (r, &i) in rows.iter().enumerate() {
-        map.insert(entries[i].key(), r);
+        row_of[i] = r;
+    }
+    let mut map = HashMap::with_capacity(rows.len());
+    for (e, &r) in entries.iter().zip(&row_of) {
+        if r != NONE {
+            // Of two entries with one key the later row wins.
+            let slot = map.entry(e.key()).or_insert(r);
+            *slot = (*slot).max(r);
+        }
     }
     map
+}
+
+/// Rows from which a sort is split between the cores.
+const PARALLEL_SORT_FROM: usize = 16 * 1024;
+
+/// A stable sort, in parallel for long listings.
+fn sort_rows(rows: &mut [usize], compare: impl Fn(&usize, &usize) -> Ordering + Sync) {
+    use rayon::slice::ParallelSliceMut as _;
+    if rows.len() < PARALLEL_SORT_FROM {
+        rows.sort_by(compare);
+    } else {
+        rows.par_sort_by(compare);
+    }
 }
 
 /// Filters, sorts and groups the entries (no UI state: runs on any thread).
 pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
     prof_scope!("compute rows");
+    let mut span = crate::perf::span("rows");
+    span.items(input.entries.len() as u64);
     let entries = &input.entries;
     let matcher = match input.tag_query {
         Some(query) => {
@@ -612,36 +672,53 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
         })
         .collect();
 
+    // Characters of the longest name, for the width of the name column. Read
+    // before sorting, while the rows still follow the entries in memory.
+    let mut longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
+
     let (col, desc) = (input.sort_col, input.sort_desc);
     let secondary = input.sort_secondary;
     let dir_sizes = &input.dir_sizes;
-    if !input.freeze {
-        // Only directory pairs reaching the size comparison need a lookup.
-        // Bound scratch space even for very large recursive search results.
-        const MAX_CACHED_SIZES: usize = 1 << 17;
-        let mut sizes = HashMap::new();
-        let mut size = |i: usize, e: &Entry| {
-            let lookup = || dir_sizes.get(e.key_ref().as_ref()).copied().unwrap_or(e.size);
-            if sizes.len() < MAX_CACHED_SIZES {
-                *sizes.entry(i).or_insert_with(lookup)
-            } else {
-                sizes.get(&i).copied().unwrap_or_else(lookup)
+    // What a folder's size sorts by once it has been counted: looked up
+    // once per row, and only when the size column takes part.
+    let by_size = col == COL_SIZE || secondary.is_some_and(|(c, _)| c == COL_SIZE);
+    let no_sizes = HashMap::new();
+    let used_sizes = if by_size { dir_sizes } else { &no_sizes };
+    let mut sorted = input.sorted.clone();
+    let key: SortKey =
+        (Arc::as_ptr(entries), (col, desc, secondary), (show_hidden, show_system), used_sizes);
+    let cached = sorted.clone().filter(|s| !input.freeze && s.key() == key);
+    if let Some(cached) = cached {
+        let mut shown = vec![false; entries.len()];
+        for &i in &rows {
+            shown[i] = true;
+        }
+        rows.clear();
+        rows.extend(cached.order.iter().copied().filter(|&i| shown[i]));
+    } else if !input.freeze {
+        let mut counted = Vec::new();
+        if by_size && !dir_sizes.is_empty() {
+            counted = vec![0; entries.len()];
+            for &i in &rows {
+                let e = &entries[i];
+                counted[i] =
+                    if e.is_dir { dir_sizes.get(e.key_ref().as_ref()).copied().unwrap_or(e.size) } else { e.size };
             }
-        };
-        let mut sort_key = |col: usize, a: usize, b: usize| -> Ordering {
+        }
+        let sort_key = |col: usize, a: usize, b: usize| -> Ordering {
             let (x, y) = (&entries[a], &entries[b]);
             match col {
                 COL_MODIFIED => x.modified.cmp(&y.modified),
                 // The folder where the column shows one (search, Recycle Bin).
                 COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
-                COL_SIZE if !x.is_dir || dir_sizes.is_empty() => x.size.cmp(&y.size),
-                COL_SIZE => size(a, x).cmp(&size(b, y)),
+                COL_SIZE if counted.is_empty() => x.size.cmp(&y.size),
+                COL_SIZE => counted[a].cmp(&counted[b]),
                 COL_LINK_TARGET => x.target().cmp(&y.target()),
                 crate::columns::COL_CLOUD_STATUS => (x.sync_state as u8).cmp(&(y.sync_state as u8)),
                 _ => Ordering::Equal,
             }
         };
-        rows.sort_by(|&a, &b| {
+        sort_rows(&mut rows, |&a, &b| {
             let (x, y) = (&entries[a], &entries[b]);
             // Folders always come first, as in Explorer.
             y.is_dir.cmp(&x.is_dir).then_with(|| {
@@ -659,10 +736,21 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
                 }
             })
         });
+        // Only the order of everything shown is worth keeping.
+        sorted = (input.filter.is_empty() && !spec.is_active()).then(|| {
+            Arc::new(SortedRows {
+                entries: Arc::downgrade(entries),
+                sort_col: col,
+                sort_desc: desc,
+                sort_secondary: secondary,
+                show_hidden,
+                show_system,
+                dir_sizes: used_sizes.clone(),
+                order: rows.clone(),
+            })
+        });
     }
 
-    // Characters of the longest name, for the width of the name column.
-    let mut longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
     let (mut groups, mut display) = (Vec::new(), Vec::new());
     let (mut out_rows, mut row_disp);
     if input.group == Group::None {
@@ -717,7 +805,7 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
         input.entries.clone()
     };
     let row_index = row_index(view.as_slice(), &out_rows);
-    RebuildOutput { view, rows: out_rows, display, row_disp, groups, row_index, longest }
+    RebuildOutput { view, rows: out_rows, display, row_disp, groups, row_index, longest, sorted }
 }
 
 pub(super) fn parent_row_entry_if(on: bool) -> Option<Entry> {

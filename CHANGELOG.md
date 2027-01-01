@@ -3,6 +3,40 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.11.0] - 2027-01-01
+
+### Appearance
+
+- New built-in **WinUI** themes (dark and light) with their own shape: 4 px controls, 8 px dialogs, 32 px rows, neutral selection with an accent bar at the left edge, and a separate tab strip colour. Rows are slightly inset so selected neighbours stay apart, the cursor row is outlined only during keyboard use, and the command palette uses the same selection with an accent line under its text box. A **WinUI** button in **Settings → Appearance** selects both. Your own radius, style, accent and colours are set aside meanwhile and come back when you leave; picking another theme for one mode returns both. Other themes look as before.
+- The style settings gained the **Spacious** density and the **Indicator** selection; theme files accept `spacious`, `indicator` and `layout.overlay_radius`.
+- The WinUI themes follow the system accent colour (on Windows with its own light and dark shades, re-read when the window gets the focus back), made more or less bright only where it would be hard to read; without one the themes' blue is used. The sidebar and the settings list look like a Windows 11 navigation view: 36 px items, an accent mark at the selected one, text-coloured group headers.
+- On the WinUI themes, the file, tab, history, drive and path menus have Windows 11 rounded corners, simple confirmation dialogs look like a Windows content dialog (title, 24 px margins, a button band with the main action first, a lighter dimming), and animations use WinUI's times and curves. The Animations setting and the system's reduced motion still apply.
+- Windows 11 (22H2 and later): the WinUI themes show Mica behind the title bar, tabs, sidebar and toolbar; files stay on a solid layer. It is left out with transparency effects off, when the theme's light or dark mode differs from the system's, or while a material of your own is on.
+- The WinUI themes use Fluent System Icons (Microsoft, MIT) for the interface, unless you chose an icon pack or the built-in icons. File icons from the system are unchanged.
+
+### Search index
+
+- New option in **Settings → Search → FolderFox index**: a **fast index with sizes and dates**, off by default. It takes more disk space and memory than the usual compact index, finds one or two letters faster, and when there are more matches than the list shows, sorting by name, size or date picks from all of them. Sizes and dates are as of the last scan. Switching either way builds the index again while the old one keeps working, and a damaged fast index is built again by itself.
+- On Windows and Linux outside Flatpak, you can keep the index up to date after closing FolderFox. The optional background process also starts at sign-in and stops when you open the app.
+- Windows: an index older than a day is no longer replaced by an ordinary walk of the whole disk at start when the NTFS journal can tell what changed; this kept throwing away the fast MFT build. Drives without a journal are still scanned again.
+- Windows: a lost journal position now scans only that drive again instead of all of them.
+- Windows: a folder deleted and replaced by another of the same name no longer keeps showing the old contents.
+- Windows: an error in the middle of the MFT read no longer saves a truncated index as complete; the drive is scanned the ordinary way instead.
+- Windows retries up to 1,000 temporarily inaccessible folders for up to ten checks. A file write updates folder sizes without listing the whole directory.
+- Changes reported as lost by the file watcher, and changes made while the index was being rebuilt, are now picked up right away. Constantly written files no longer postpone updates.
+- Windows: **Fast via MFT** now reads the NTFS master file table itself, so the fast index gets sizes and dates from it, every hard-link name is listed, a folder whose record was reused no longer gets another folder's files, and your own folders starting with `$` in a drive root are no longer left out. When the table cannot be read, the drive is listed by names as before.
+
+### File operations
+
+- If you change the password or other settings while FolderFox checks an archive name, the dialog asks you to confirm the new settings before packing.
+- Undo skips an unverified copy when neither a content hash nor a matching file identity is available.
+
+### Performance
+
+- Windows and macOS: copying uses the system's own copy (`CopyFile2`, `clonefile` on APFS), with server-side copy on network shares and instant clones on macOS. Copies made this way keep what the system copies, such as alternate data streams; on Windows that is files of 1 MiB and more, smaller ones are copied as before. Undo still leaves a copy that was changed since. Moving is unchanged.
+- Linux: moving many small files to another file system no longer waits 150 ms on each of them.
+- 7z: files that do not compress (photos, video, other archives) are stored as they are instead of being run through LZMA2, which makes packing them many times faster at about the same size.
+
 ## [0.10.1] - 2026-12-29
 
 ### macOS

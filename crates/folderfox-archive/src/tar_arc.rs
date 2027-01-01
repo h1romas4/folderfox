@@ -19,13 +19,56 @@ fn copied_header<R: io::Read>(e: &tar::Entry<'_, R>) -> tar::Header {
 /// Lists file and directory entries inside a TAR (optionally compressed) archive.
 /// Non-regular entries (symlinks, hardlinks, PAX global headers) are skipped so
 /// tarballs created by `tar` or `git archive` remain browsable and editable.
+///
+/// An uncompressed TAR is listed by seeking from header to header, without
+/// reading the contents.
 pub fn list(arc: &Path, comp: Comp) -> Result<Vec<ArchiveItem>, String> {
-    let mut ar = tar::Archive::new(open_stream(arc, comp)?);
+    if comp != Comp::Plain {
+        let mut ar = tar::Archive::new(open_stream(arc, comp)?);
+        return items(ar.entries().map_err(|e| e.to_string())?, u64::MAX);
+    }
+    let file = std::fs::File::open(arc).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut ar = tar::Archive::new(Buffered(io::BufReader::with_capacity(64 << 10, file)));
+    items(ar.entries_with_seek().map_err(|e| e.to_string())?, len)
+}
+
+/// A buffered file whose short skips stay in the buffer: a plain `BufReader`
+/// drops it on every seek.
+struct Buffered(io::BufReader<std::fs::File>);
+
+impl io::Read for Buffered {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl io::Seek for Buffered {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        match pos {
+            io::SeekFrom::Current(by) => {
+                self.0.seek_relative(by)?;
+                self.0.stream_position()
+            }
+            other => self.0.seek(other),
+        }
+    }
+}
+
+/// `len` is where the archive ends: seeking past it does not fail by itself,
+/// so a cut off archive is recognised here.
+fn items<R: io::Read>(entries: tar::Entries<'_, R>, len: u64) -> Result<Vec<ArchiveItem>, String> {
     let mut out = Vec::new();
-    for e in ar.entries().map_err(|e| e.to_string())? {
+    for e in entries {
         let e = e.map_err(|e| e.to_string())?;
         let h = e.header();
         let et = h.entry_type();
+        // Contents are padded to whole 512-byte blocks. A sparse file stores
+        // fewer bytes than its size, so it is left to the reader.
+        let stored = e.size().div_ceil(512).saturating_mul(512);
+        if !et.is_gnu_sparse() && e.raw_file_position().saturating_add(stored) > len {
+            return Err("Архив TAR оборван".into());
+        }
         if !(et.is_file() || et.is_dir()) {
             continue;
         }
@@ -672,6 +715,17 @@ pub fn write_tar_gz_file(dest: &Path, inner_name: &str, src_file: &Path) -> io::
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn a_cut_off_plain_tar_does_not_list_as_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = dir.path().join("cut.tar");
+        let bytes = write_tar_bytes(&[("small.txt", b"x"), ("big.bin", &[7u8; 8192])]).unwrap();
+        std::fs::write(&arc, &bytes).unwrap();
+        assert_eq!(list(&arc, Comp::Plain).unwrap().len(), 2);
+        std::fs::write(&arc, &bytes[..4096]).unwrap();
+        assert!(list(&arc, Comp::Plain).is_err());
+    }
 
     fn tar_with_symlink(dest: &Path) {
         let mut b = tar::Builder::new(std::fs::File::create(dest).unwrap());

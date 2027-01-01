@@ -818,6 +818,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_names_remain_distinct_through_scan_hash_and_copy() {
+        crate::engine_hooks::init();
         use std::os::unix::ffi::OsStrExt as _;
         let root = tempfile::tempdir().unwrap();
         let left = root.path().join("left");
@@ -1000,6 +1001,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn relative_copy_worker_rejects_symlink_escape() {
+        crate::engine_hooks::init();
         let root = std::env::temp_dir().join(format!("folderfox-qc-safe-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let left = root.join("left");

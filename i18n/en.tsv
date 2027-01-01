@@ -691,7 +691,7 @@ FolderFox запущен от администратора: Windows не даё�
 Обычно	Normal
 Максимум	Maximum
 Сжатие	Compression
-zstd здесь только с быстрым уровнем	zstd is only available at its fast level here
+zstd не хранит без сжатия: берётся самый быстрый уровень	zstd cannot store uncompressed: the fastest level is used
 Показывать скрытые файлы (Ctrl+H)	Show hidden files (Ctrl+H)
 Индекс FolderFox	FolderFox index
 Строится… найдено путей: {}	Building… paths found: {}
@@ -713,6 +713,11 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 Не индексировать	Don't index
 Переиндексировать	Index again
 индекс повреждён или другой версии	the index is damaged or of another version
+Ошибка чтения MFT по смещению {}: {}	Error reading the MFT at offset {}: {}
+это не том NTFS	this is not an NTFS volume
+MFT повреждена	the MFT is damaged
+MFT прочитана не полностью	the MFT was not read completely
+MFT прочитана не полностью: повреждённых записей {}, без папки {}	the MFT was not read completely: {} damaged records, {} without a folder
 индекс FolderFox ещё не построен (Настройки → Вид → Индекс)	the FolderFox index is not built yet (Settings → View → Index)
 индекс уже строится	the index is already being built
 путь не в UTF-8	the path is not UTF-8
@@ -800,7 +805,7 @@ SFTP RMDIR: символическая ссылка	SFTP RMDIR: symlink
 повреждённый STL	corrupted STL
 Поиск дубликатов	Duplicate finder
 Этап 2/3 · быстрая проверка ({}/{})	Stage 2/3 · quick hash ({}/{})
-Этап 3/3 · SHA-256 ({}/{})	Stage 3/3 · SHA-256 ({}/{})
+Этап 3/3 · полное содержимое ({}/{})	Stage 3/3 · full contents ({}/{})
 Этап 1/3 · обход папок (папок {}, файлов {})	Stage 1/3 · scanning folders (folders: {}, files: {})
 Дубликаты не найдены	No duplicates found
 Групп: {} · можно освободить {}	Groups: {} · reclaimable {}
@@ -1454,6 +1459,7 @@ Shell-скрипт	Shell script
 формат архива: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2	archive format: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2
 Этот формат не делится на части	This format cannot be split into parts
 Пароль поддерживают только zip, 7z и rar	Only zip, 7z and rar support a password
+Настройки архива изменились: нажмите «Создать» ещё раз	The archive settings have changed: press “Create” again
 Размер части: число от 1 МБ	Part size: a number from 1 MB
 Без пароля	No password
 Одним файлом	One file
@@ -1879,6 +1885,10 @@ LOCALAPPDATA не задан	LOCALAPPDATA is not set
 Проверка копии: размер не совпадает	Copy check: the size differs
 Проверка копии: содержимое не совпадает	Copy check: the content differs
 Список блокирующих процессов постоянно меняется	The list of blocking processes keeps changing
+{}: существует файл с таким именем	{}: a file with this name exists
+{}: существует папка с таким именем	{}: a folder with this name exists
+{}: файл постоянно меняется	{}: the file keeps changing
+{}: существует не папка	{}: exists and is not a folder
 Формат виртуальных файлов недоступен	The virtual file format is not available
 сохранённый пароль повреждён	corrupt dpapi hex payload
 в ярлыке нет команды запуска	empty Exec
@@ -2417,6 +2427,7 @@ open завершился с кодом {}	open exited with code {}
 : → « - », /\| → «-», " → «'», *?<> удаляются. Пробелы и точки в конце убираются.	: → " - ", /\| → "-", " → "'", *?<> removed. Trailing spaces and dots are trimmed.
 невозможно перезаписать символическую ссылку: {}	cannot overwrite symlink: {}
 Недостаточно места для распаковки архива	Not enough free space to extract the archive
+Архив TAR оборван	The TAR archive is cut off
 Размер файла в ZIP превышает заявленный	ZIP entry exceeds its declared size
 Очистка завершена	Cleanup complete
 Освобождено: {}	Freed: {}
@@ -3175,3 +3186,16 @@ Cloudreve: слишком много страниц в ответе (>200 000 ф
 Восстановление из корзины macOS пока недоступно — откройте в Finder.	Restoring from the macOS Trash is not yet supported — open it in Finder.
 Открыть в Finder	Open in Finder
 SFTP: вход на {} не выполнен: {}	SFTP: login to {} failed: {}
+Просторная	Spacious
+Индикатор	Indicator
+Тёмная и светлая темы WinUI вместе с формой элементов. Ваш стиль, цвета и акцент откладываются и вернутся, когда обе темы снова будут не WinUI.	WinUI dark and light themes together with their control shapes. Your own style, colors and accent are set aside and come back once neither theme is WinUI.
+радиус крупных поверхностей вне диапазона 0..={}: {}	layout.overlay_radius out of range 0..={}: {}
+Быстрый индекс с размерами и датами	Fast index with sizes and dates
+Занимает больше места на диске и больше памяти, зато быстрее ищет по одной-двум буквам и сортирует по имени, размеру и дате среди всех совпадений, а не среди первых найденных. Размеры и даты в нём — на момент последнего сканирования. При переключении индекс строится заново, до готовности работает прежний.	Takes more disk space and memory, but finds one or two letters faster and sorts by name, size and date over all matches instead of the first ones found. Sizes and dates in it are as of the last scan. Switching builds the index again; the current one keeps working until the new one is ready.
+MFT не содержит размеров и дат: после «Быстро через MFT» такая сортировка заработает, когда вы нажмёте «Обновить индекс».	The MFT has no sizes or dates: after “Fast via MFT (UAC)” sorting by them works once you press “Update the index”.
+слишком много файлов для быстрого индекса	too many files for the fast index
+индекс повреждён, строится заново	the index is damaged and is being built again
+Обновлять индекс, когда FolderFox закрыт	Update the index while FolderFox is closed
+После выхода из FolderFox и при входе в систему работает небольшой фоновый процесс без окна с низким приоритетом: изменения попадают в поиск и без открытой программы. Пока FolderFox запущен, этот процесс не работает.	After you quit FolderFox and at sign-in, a small background process without a window runs at low priority, so changes reach the search without the program being open. It does not run while FolderFox is running.
+Фоновое обновление индекса здесь не поддерживается	Updating the index in the background is not supported here
+Путь к программе не в UTF-8	The program path is not UTF-8

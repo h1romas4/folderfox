@@ -126,11 +126,8 @@ pub fn run(offered: Offered, dir: Option<PathBuf>, paths: Vec<PathBuf>, window: 
         }
         let (form_ok, plugin, id) = (form.clone(), plugin.clone(), action.id.clone());
         let (dir, paths) = (dir.clone(), paths.clone());
-        dialog.title(label.clone()).w(crate::ui::s(560.)).child(form.clone()).footer(
-            h_flex()
-                .w_full()
-                .justify_end()
-                .gap_2()
+        dialog.title(crate::ui::dialog_title(label.clone())).w(crate::ui::s(560.)).child(form.clone()).footer(
+                crate::ui::Commands::default()
                 .child(Button::new("plugin-no").label(tr("Отмена")).on_click(|_, window, cx| window.close_dialog(cx)))
                 .child(Button::new("plugin-go").primary().label(tr("Начать")).on_click(move |_, window, cx| {
                     let values = form_ok.read(cx).values.clone();
@@ -443,11 +440,8 @@ impl Page {
             );
             let view = view.clone();
             let pkg = pkg.clone();
-            dialog.title(tr("Установить локальный плагин?")).w(crate::ui::s(520.)).child(body).footer(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_end()
+            dialog.title(crate::ui::dialog_title(tr("Установить локальный плагин?"))).w(crate::ui::s(520.)).child(body).footer(
+                crate::ui::Commands::default()
                     .child(
                         Button::new("plugin-dev-no")
                             .label(tr("Отмена"))
@@ -489,11 +483,8 @@ impl Page {
         let go = Rc::new(go);
         window.open_centered(cx, move |dialog, _, _| {
             let go = go.clone();
-            dialog.title(title).w(crate::ui::s(460.)).child(div().child(text)).footer(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_end()
+            dialog.title(crate::ui::dialog_title(title)).w(crate::ui::s(460.)).child(div().child(text)).footer(
+                crate::ui::Commands::default()
                     .child(
                         Button::new("plugin-ask-no")
                             .label(tr("Отмена"))

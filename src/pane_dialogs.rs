@@ -292,16 +292,13 @@ pub(crate) fn confirm_empty_trash(
             }
         };
         dialog
-            .title(tr("Очистить корзину?"))
+            .title(crate::ui::dialog_title(tr("Очистить корзину?")))
             .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
             // Permanent destruction: require an explicit button click, not bare Enter.
             .on_ok(|_, _, _| false)
             .on_cancel(|_, _, _| true)
             .footer(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
+                crate::ui::Commands::default()
                     .child(
                         Button::new("empty-cancel")
                             .label(tr("Отмена"))
@@ -351,7 +348,7 @@ pub(crate) fn archive_password_dialog(
         let (key, ok, button) = (finish.clone(), finish.clone(), finish.clone());
         let (esc, close, cancel) = (finish.clone(), finish.clone(), finish.clone());
         dialog
-            .title(trf("Пароль: {}", &[&label]))
+            .title(crate::ui::dialog_title(trf("Пароль: {}", &[&label])))
             .w(crate::ui::s(420.))
             .on_ok(move |_, window, cx| {
                 ok(true, window, cx);
@@ -377,9 +374,7 @@ pub(crate) fn archive_password_dialog(
                     ),
             )
             .footer(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
+                crate::ui::Commands::default()
                     .child(Button::new("arc-pw-cancel").small().label(tr("Отмена")).on_click(
                         move |_, window, cx| {
                             cancel(false, window, cx);
@@ -496,15 +491,12 @@ impl FilePane {
                     .into_any_element()
             };
             dialog
-                .title(tr("Удалить навсегда?"))
+                .title(crate::ui::dialog_title(tr("Удалить навсегда?")))
                 .child(body)
                 .on_ok(|_, _, _| false)
                 .on_cancel(|_, _, _| true)
                 .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
+                crate::ui::Commands::default()
                         .child(
                             Button::new("delete-cancel")
                                 .label(tr("Отмена"))
@@ -562,11 +554,11 @@ impl FilePane {
     }
 
     fn on_batch_rename(&mut self, _: &BatchRenameOpen, window: &mut Window, cx: &mut Context<Self>) {
-        let items: Vec<(PathBuf, Option<std::time::SystemTime>)> = self
+        let items: Vec<RenameItem> = self
             .selected_entries()
             .into_iter()
             .filter(|e| e.full().is_none())
-            .map(|e| (self.entry_path(e), e.modified))
+            .map(|e| (self.entry_path(e), e.modified, e.is_dir))
             .collect();
         if items.is_empty() {
             return;
@@ -742,7 +734,12 @@ impl FilePane {
         if paths.is_empty() {
             return None;
         }
-        if !on_disk(&self.path) || !paths.iter().all(|p| on_disk(p) && is_archive_file(p)) {
+        // Kind and name come from the listing: no disk access on this thread.
+        let archives = self
+            .selected_entries()
+            .iter()
+            .all(|e| !e.is_dir && fs::archive::is_archive_name(&e.name_lower));
+        if !on_disk(&self.path) || !archives || !paths.iter().all(|p| on_disk(p)) {
             window.push_notification(tr("Выделите архивы на диске"), cx);
             return None;
         }
@@ -789,6 +786,14 @@ impl FilePane {
         let rx = ops::extract_job(archives.clone(), dest, subfolder, prefs.tidy, password);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rx.await;
+            // The one folder made, to open it: looked up off this thread.
+            let made_dir = match &outcome {
+                Ok(o) if o.made.len() == 1 => {
+                    let made = o.made[0].clone();
+                    cx.background_spawn(async move { made.is_dir() }).await
+                }
+                _ => false,
+            };
             let _ = this.update_in(cx, |pane, window, cx| {
                 let still_here = crate::util::path_eq(&pane.path, &expected_dest);
                 let Ok(outcome) = outcome else {
@@ -827,7 +832,7 @@ impl FilePane {
                 match outcome.failed {
                     None => {
                         window.push_notification(trf("Распаковано: {}", &[&label]), cx);
-                        if let Some(folder) = only.filter(|f| prefs.open_after && still_here && *f != pane.path && f.is_dir()) {
+                        if let Some(folder) = only.filter(|f| prefs.open_after && still_here && *f != pane.path && made_dir) {
                             pane.navigate(folder, window, cx);
                             return;
                         }
@@ -887,8 +892,9 @@ impl FilePane {
             return;
         }
         // One item: its name; several: the folder's name.
+        let one_dir = self.selected_entries().first().is_some_and(|e| e.is_dir);
         let base = match paths.as_slice() {
-            [one] if one.is_dir() => fs::display_name(one),
+            [one] if one_dir => fs::display_name(one),
             [one] => one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             _ => fs::display_name(&self.path),
         };
@@ -1009,7 +1015,7 @@ impl FilePane {
             let (on_esc, on_closed, on_cancel_btn) = (forget.clone(), forget.clone(), forget);
             let pane_enter = pane.clone();
             dialog
-                .title(title)
+                .title(crate::ui::dialog_title(title))
                 .w(crate::ui::s(420.))
                 .on_ok(move |_, window, cx| {
                     let _ = pane_enter.update(cx, |pane, cx| pane.commit_name(None, window, cx));
@@ -1043,10 +1049,7 @@ impl FilePane {
                         .on_action(move |_: &OutdentInline, window, cx| advance(true, window, cx))
                 }))
                 .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
+                crate::ui::Commands::default()
                         .child(
                             Button::new("name-cancel").label(tr("Отмена")).on_click(move |_, window, cx| {
                                 on_cancel_btn(cx);
@@ -1473,12 +1476,13 @@ impl FilePane {
 pub(crate) fn confirm_change_owner(path: PathBuf, window: &mut Window, cx: &mut App) {
     window.open_centered(cx, move |dialog, _, _| {
         let target = path.clone();
-        dialog.title(tr("Сменить владельца?"))
+        dialog.title(crate::ui::dialog_title(tr("Сменить владельца?")))
             .child(path.display().to_string())
             .child(tr("Владельцем станет учётная запись, подтвердившая UAC. Только этот объект, без вложенных файлов. Отменить в FolderFox нельзя."))
             .on_ok(|_, _, _| false)
             .on_cancel(|_, _, _| true)
-            .footer(h_flex().w_full().justify_end().gap_2()
+            .footer(
+                crate::ui::Commands::default()
                 .child(Button::new("owner-cancel").label(tr("Отмена")).on_click(|_, w, cx| w.close_dialog(cx)))
                 .child(Button::new("owner-change").danger().label(tr("Продолжить")).on_click(move |_, w, cx| {
                     w.close_dialog(cx);

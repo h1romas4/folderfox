@@ -11,141 +11,109 @@ macro_rules! prof_scope {
 }
 
 mod about;
+#[cfg(test)]
+use folderfox_core::bench;
 mod parent_columns;
-mod recent_files;
 mod semantic_ui;
 mod signals;
 #[cfg(test)]
 mod test_support;
-mod trash;
-#[cfg(target_os = "linux")]
-mod clipboard_serve;
 mod api;
 mod apps;
-mod catalog_http;
 mod cloud_ui;
-mod cloud_vfs;
-#[cfg(feature = "dev")]
-mod collections_ui;
 mod archive_dialog;
 mod askpass;
 mod columns;
 mod commands;
-mod folder_sizes;
-mod convert_craft;
+use folderfox_index::folder_sizes;
 mod convert_photo_ui;
 mod convert_ui;
 mod compare_ui;
-mod content_search;
 mod file_compare_ui;
-mod custom_actions_ui;
-mod time_machine_ui;
-mod defaultfm;
-mod deps;
 mod design;
 mod connect;
 #[cfg(feature = "dev")]
 mod devdata;
-mod devtools;
-mod disk_tree;
 mod disk_usage;
-mod download_list;
 mod downloads;
 mod downloads_ui;
-mod dragout;
 mod dupes;
-mod everything;
-mod fs;
+mod engine_hooks;
+use folderfox_engine::{
+    cloud_store, cloud_vfs, disk_cleanup, dupes as dupe_scan, fs, gvfs, history, hooks, location, netcache, new_file, ops,
+    recent_files, sshconfig, sshfs, trash,
+};
+#[cfg(target_os = "linux")]
+use folderfox_engine::{clipboard_serve, linux_ext};
+#[cfg(target_os = "macos")]
+use folderfox_engine::macos;
+use folderfox_convert::{convert, convert_craft};
+use folderfox_media::{content_search, model3d, photo_codecs, preview_client, viewers};
+#[cfg(not(windows))]
+use folderfox_media::portable_props;
 mod gesture;
-mod git_data;
+use folderfox_git::{git_data, gitcmd};
+use folderfox_services::{
+    catalog_http, defaultfm, deps, devtools, disk_tree, download_list, everything, index, instance, lang_store, mft_build,
+    player, report, rotate, ui_stall, util, wsl,
+};
+#[cfg(target_os = "linux")]
+use folderfox_services::portal;
 mod git_ui;
-mod gitcmd;
 mod glass;
-mod gvfs;
 mod hash;
-mod history;
 mod i18n;
 mod icon_fd;
 mod icon_store;
 mod icon_theme;
-#[cfg(any(windows, test))]
-mod change_owner;
+mod fluent_icons;
 mod ui_icons;
 mod icons;
-mod index;
-mod index_changes;
-mod instance;
 mod keymap;
-mod lang_store;
 mod likes_store;
-#[cfg(target_os = "linux")]
-mod linux_ext;
-mod linux_vault;
 mod localsend_ui;
-mod location;
 mod look;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(any(target_os = "macos", test))]
-mod macos_vault;
 mod menu;
-mod mft_build;
-mod new_file;
-mod model3d;
 mod motion;
-mod netcache;
-mod ops;
-mod organizer;
+mod ops_ui;
 mod pane;
-mod photo_codecs;
 mod picker;
-mod place_names;
-#[cfg(target_os = "linux")]
-mod portal;
 mod palette;
 mod perf;
 mod plugin_updates;
 mod plugins;
 mod plugins_ui;
 mod programs_ui;
-mod portable_props;
 mod prop_chooser;
 mod props;
-mod player;
-mod prevhandler;
 mod preview;
-mod preview_client;
-mod report;
-mod rotate;
 mod session;
 mod settings;
 mod settings_file;
-mod shelf;
-mod sysaccent;
-mod wsl;
 mod workspace_tools;
-mod convert;
 mod convert_radial_ui;
-mod disk_cleanup;
-mod file_progress;
-mod speedtest;
-mod tags;
 mod theme_store;
-mod themes;
+// Palettes and design tokens, from `folderfox-theme`.
+use folderfox_theme::themes;
 mod tree;
-mod ui;
-mod ui_stall;
 mod updater;
 mod updater_ui;
-mod util;
-mod wallpaper;
 #[cfg(windows)]
-mod winutil;
-mod shellmenu;
-mod sshconfig;
-mod sshfs;
-mod viewers;
+use folderfox_win::winutil;
 mod workspace;
+// The shared look and the small windows.
+use folderfox_ui::ui;
+#[cfg(feature = "dev")]
+use folderfox_panels::collections_ui;
+use folderfox_panels::{
+    custom_actions_ui, file_progress, organizer, place_names, shelf, speedtest, tags, time_machine_ui,
+};
+// Desktop integration, from `folderfox-shell`.
+#[cfg(windows)]
+use folderfox_shell::change_owner;
+use folderfox_shell::{dragout, prevhandler, shellmenu, sysaccent, wallpaper};
+
+pub(crate) use folderfox_core::debug_log;
 
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,9 +123,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn main() {
+    engine_hooks::init();
+    index::init();
     // Headless file conversion: `folderfox convert --to <ext> [--out <dir>] <files...>`.
     if std::env::args_os().nth(1).is_some_and(|a| a == "convert" || a == "--convert") {
         std::process::exit(convert::run_cli(std::env::args_os().skip(2)));
+    }
+    // The optional background indexer: no window, no GPUI.
+    if std::env::args_os().nth(1).is_some_and(|a| a == folderfox_index::agent::ARGUMENT) {
+        folderfox_index::agent::run();
+        return;
     }
     // One-shot elevated index build from the NTFS MFT: exit before GPUI starts.
     let mut args = std::env::args_os().skip(1);
@@ -289,6 +264,7 @@ fn main() {
             workspace::open_main_window(cx);
         }
         // A day-old own index is rebuilt in the background.
+        folderfox_index::agent::app_started();
         index::refresh_if_stale();
 
         #[cfg(windows)]
@@ -397,6 +373,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             linux_ext::stop_tray();
             index::flush();
+            folderfox_index::agent::app_quitting();
             settings::flush_general_save();
             instance::release();
         })
@@ -622,95 +599,6 @@ fn wait_for_jobs_then_quit(cx: &mut App, force: bool) {
     .detach();
 }
 
-/// Every line is kept in memory for a problem report (`report::note`). With
-/// FOLDERFOX_DEBUG=1: a line to stderr and, since a Windows release build has
-/// no console, also to `%TEMP%\\folderfox-debug.log`.
-pub(crate) fn debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("FOLDERFOX_DEBUG").is_some())
-}
-
-/// Replaces the current user's home folder in a log line with `~` (Unix) or
-/// `%USERPROFILE%` (Windows) so debug logs carry no personal path.
-pub(crate) fn redact_home(text: &str) -> String {
-    let Some(home) = dirs::home_dir() else { return text.to_string() };
-    let home = home.to_string_lossy();
-    let home = home.trim_end_matches(['/', '\\']);
-    let replacement = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
-    redact_home_with(text, home, replacement)
-}
-
-fn redact_home_with(text: &str, home: &str, replacement: &str) -> String {
-    let mut out = redact_path_prefix(text, home, replacement);
-    if home.contains('\\') {
-        let escaped = home.replace('\\', "\\\\");
-        out = redact_path_prefix(&out, &escaped, replacement);
-    }
-    out
-}
-
-/// Replaces `prefix` when it appears as a whole path prefix (not inside a
-/// longer name such as `/home/alice2`). Windows paths match ASCII-insensitively.
-fn redact_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
-    if prefix.is_empty() {
-        return text.to_string();
-    }
-    let case_insensitive = cfg!(windows) || prefix.contains('\\');
-    let bytes = text.as_bytes();
-    let pbytes = prefix.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let matched = if case_insensitive {
-            text.get(i..i + prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-        } else {
-            bytes[i..].starts_with(pbytes)
-        };
-        if matched {
-            let before = text[..i].chars().next_back();
-            let after = text[i + prefix.len()..].chars().next();
-            let before_ok = before.is_none_or(|c| !c.is_alphanumeric() && c != '_');
-            let after_ok = after.is_none_or(|c| {
-                matches!(c, '/' | '\\') || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | ':')
-            });
-            if before_ok && after_ok {
-                out.push_str(replacement);
-                i += prefix.len();
-                continue;
-            }
-        }
-        let Some(ch) = text[i..].chars().next() else { break };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-pub(crate) fn write_debug_log(line: std::fmt::Arguments) {
-    let line = redact_home(&line.to_string());
-    report::note(line.clone());
-    if !debug_enabled() {
-        return;
-    }
-    eprintln!("[folderfox] {line}");
-    if cfg!(windows) {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("folderfox-debug.log"))
-        {
-            let _ = writeln!(f, "{line}");
-        }
-    }
-}
-
-/// `debug_log!("...", args)`: see `write_debug_log`.
-macro_rules! debug_log {
-    ($($arg:tt)*) => { $crate::write_debug_log(format_args!($($arg)*)) };
-}
-pub(crate) use debug_log;
-
 /// 0 on success; the error goes to stderr.
 fn exit_code(result: Result<(), String>) -> i32 {
     match result {
@@ -732,6 +620,7 @@ gpui_kit::assets::icon_assets!(
         ArrowRightLeft,
         ArrowUp,
         ArrowUpDown,
+        Binary,
         CalendarClock,
         ChartPie,
         CirclePlus,
@@ -751,17 +640,22 @@ gpui_kit::assets::icon_assets!(
         Eye,
         EyeOff,
         File,
+        FileDiff,
         FilePlus,
         FileText,
         Files,
         Folder,
+        FolderArchive,
+        FolderGit2,
         FolderInput,
         FolderPlus,
         FolderSearch,
+        FolderSync,
         FolderTree,
         Gauge,
         GitBranch,
         GitCommitHorizontal,
+        GitCompare,
         HardDrive,
         House,
         Image,
@@ -776,14 +670,17 @@ gpui_kit::assets::icon_assets!(
         ListChecks,
         ListFilter,
         Lock,
+        LockOpen,
         Monitor,
         Music,
         Package,
         PackageOpen,
+        PackagePlus,
         Pencil,
         PencilLine,
         Pin,
         PinOff,
+        Plug,
         Puzzle,
         Redo2,
         RefreshCw,
@@ -795,6 +692,7 @@ gpui_kit::assets::icon_assets!(
         Send,
         Shapes,
         Share2,
+        Shield,
         ShieldCheck,
         SlidersHorizontal,
         SquareArrowOutUpRight,
@@ -858,6 +756,16 @@ mod asset_tests {
             Lucide::ChevronLeft,
             Lucide::ChevronRight,
             Lucide::Check,
+            Lucide::Binary,
+            Lucide::FileDiff,
+            Lucide::FolderArchive,
+            Lucide::FolderGit2,
+            Lucide::FolderSync,
+            Lucide::GitCompare,
+            Lucide::LockOpen,
+            Lucide::PackagePlus,
+            Lucide::Plug,
+            Lucide::Shield,
         ];
         for icon in icons {
             let path = icon.path();
@@ -960,11 +868,11 @@ fn open_about_dialog(cx: &mut App) {
         use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex};
         let _ = window.open_centered(cx, |dialog, _, cx| {
             dialog
-                .title(i18n::tr("О программе"))
+                .title(crate::ui::dialog_title(i18n::tr("О программе")))
                 .w(ui::s(420.))
                 .child(about::header(cx))
                 .footer(
-                    h_flex().w_full().justify_end().child(
+                crate::ui::Commands::default().child(
                         Button::new("mac-about-close")
                             .small()
                             .label(i18n::tr("Закрыть"))
@@ -1020,7 +928,7 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
 #[cfg(test)]
 mod tests {
     use super::{
-        QuitDecision, QuitWait, WaitAction, any_active_job, redact_home_with, redact_path_prefix, tray_quit_decision,
+        QuitDecision, QuitWait, WaitAction, any_active_job, tray_quit_decision,
         waiting_quit_action, window_closed_decision,
     };
 
@@ -1076,43 +984,5 @@ mod tests {
         let second = wait.begin(false).unwrap();
         assert_eq!(wait.force_of(first), None);
         assert_eq!(wait.force_of(second), Some(false));
-    }
-
-    #[test]
-    fn debug_log_redacts_home_paths() {
-        assert_eq!(
-            redact_path_prefix("open /home/alice/Documents/report.txt failed", "/home/alice", "~"),
-            "open ~/Documents/report.txt failed"
-        );
-        assert_eq!(redact_path_prefix("at /home/alice", "/home/alice", "~"), "at ~");
-        assert_eq!(
-            redact_home_with(r"open C:\Users\Alice\Documents\report.txt failed", r"C:\Users\Alice", "%USERPROFILE%"),
-            r"open %USERPROFILE%\Documents\report.txt failed"
-        );
-        // Debug-formatted Windows PathBufs double every backslash.
-        assert_eq!(
-            redact_home_with(
-                r#"open "C:\\Users\\Alice\\Documents\\report.txt" failed"#,
-                r"C:\Users\Alice",
-                "%USERPROFILE%",
-            ),
-            r#"open "%USERPROFILE%\\Documents\\report.txt" failed"#
-        );
-        assert_eq!(
-            redact_home_with(r#"at "C:\\Users\\Alice""#, r"C:\Users\Alice", "%USERPROFILE%"),
-            r#"at "%USERPROFILE%""#
-        );
-        // Lowercased Windows paths (e.g. index keys) are also redacted.
-        assert_eq!(
-            redact_home_with(r"open c:\users\alice\docs\a.txt", r"C:\Users\Alice", "%USERPROFILE%"),
-            r"open %USERPROFILE%\docs\a.txt"
-        );
-        // A longer user name or unrelated folder is left alone.
-        assert_eq!(redact_path_prefix("at /home/alice2/x", "/home/alice", "~"), "at /home/alice2/x");
-        assert_eq!(redact_path_prefix("at /srv/home/alice/x", "/home/alice", "~"), "at /srv/home/alice/x");
-        // URIs contain the home path after slashes and are still redacted.
-        assert_eq!(redact_path_prefix("in file:///home/alice/a", "/home/alice", "~"), "in file://~/a");
-        // Empty home leaves the line untouched.
-        assert_eq!(redact_path_prefix("at /x", "", "~"), "at /x");
     }
 }

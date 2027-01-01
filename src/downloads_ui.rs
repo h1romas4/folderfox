@@ -24,13 +24,11 @@ use crate::i18n::{tr, trf};
 use crate::pane::{self, FilePane};
 use crate::settings::General;
 
-pub const URI: &str = "downloads:///";
+#[allow(unused_imports)]
+pub use folderfox_core::vpath::downloads_page::{URI, is_page};
+
 /// Rows drawn at first and added by "Показать ещё".
 const PAGE: usize = 60;
-
-pub fn is_page(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| s.trim_end_matches('/') == "downloads:")
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -66,6 +64,8 @@ pub struct DownloadsView {
     sums: HashMap<Key, Sum>,
     /// Finished files that are no longer there.
     missing: HashSet<Key>,
+    /// Finished downloads with no file to hash: a folder, or gone.
+    not_file: HashSet<Key>,
     /// Rows with expanded details panel.
     expanded: HashSet<Key>,
     /// Row whose source link was just copied (short visual confirmation).
@@ -83,10 +83,11 @@ impl DownloadsView {
             for turn in 0u64.. {
                 // Off the UI thread: a file may be on a drive that does not answer.
                 if turn % 8 == 0 {
-                    let missing = cx.background_spawn(async { missing_files() }).await;
+                    let (missing, not_file) = cx.background_spawn(async { missing_files() }).await;
                     let set = this.update(cx, |this, cx| {
-                        if this.missing != missing {
+                        if this.missing != missing || this.not_file != not_file {
                             this.missing = missing;
+                            this.not_file = not_file;
                             cx.notify();
                         }
                     });
@@ -112,6 +113,7 @@ impl DownloadsView {
             most: PAGE,
             sums: HashMap::new(),
             missing: HashSet::new(),
+            not_file: HashSet::new(),
             expanded: HashSet::new(),
             copied_link: None,
             _copy_flash_task: None,
@@ -150,24 +152,42 @@ impl DownloadsView {
     }
 
     fn open_file(&self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if !file.exists() {
-            window.push_notification(tr("Файла там больше нет"), cx);
-        } else if file.is_dir() {
-            self.with_pane(window, cx, move |p, window, cx| p.navigate(file, window, cx));
-        } else {
-            self.with_pane(window, cx, move |p, window, cx| p.open_with_system(file, window, cx));
-        }
+        // Off this thread: the download may lie on a drive that does not answer.
+        cx.spawn_in(window, async move |this, cx| {
+            let looked = file.clone();
+            let is_dir = cx.background_spawn(async move { std::fs::metadata(&looked).ok().map(|m| m.is_dir()) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match is_dir {
+                None => window.push_notification(tr("Файла там больше нет"), cx),
+                Some(true) => this.with_pane(window, cx, move |p, window, cx| p.navigate(file, window, cx)),
+                Some(false) => this.with_pane(window, cx, move |p, window, cx| p.open_with_system(file, window, cx)),
+            });
+        })
+        .detach();
     }
 
     fn show(&self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         let dest = row.dest.clone();
-        match row.file.as_ref().and_then(|f| Some((f.parent()?.to_path_buf(), f.file_name()?.to_string_lossy().into_owned()))) {
-            Some((dir, name)) if dir.is_dir() => {
-                self.with_pane(window, cx, move |p, window, cx| p.navigate_to_item(dir, name, window, cx))
-            }
-            _ if dest.is_dir() => self.with_pane(window, cx, move |p, window, cx| p.navigate(dest, window, cx)),
-            _ => window.push_notification(tr("Папки больше нет"), cx),
-        }
+        let item = row
+            .file
+            .as_ref()
+            .and_then(|f| Some((f.parent()?.to_path_buf(), f.file_name()?.to_string_lossy().into_owned())));
+        cx.spawn_in(window, async move |this, cx| {
+            let (item, dest) = cx
+                .background_spawn(async move {
+                    let item = item.filter(|(dir, _)| dir.is_dir());
+                    let dest = (item.is_none() && dest.is_dir()).then_some(dest);
+                    (item, dest)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match (item, dest) {
+                (Some((dir, name)), _) => {
+                    this.with_pane(window, cx, move |p, window, cx| p.navigate_to_item(dir, name, window, cx))
+                }
+                (None, Some(dest)) => this.with_pane(window, cx, move |p, window, cx| p.navigate(dest, window, cx)),
+                (None, None) => window.push_notification(tr("Папки больше нет"), cx),
+            });
+        })
+        .detach();
     }
 
     fn again(&mut self, key: Key, link: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -615,7 +635,7 @@ impl DownloadsView {
             out = out.child(
                 button("stream", Icon::new(Lucide::Play), "Смотреть")
                     .label(tr("Смотреть"))
-                    .on_click(move |_, window, cx| crate::ops::open_reporting(open.clone(), window, cx)),
+                    .on_click(move |_, window, cx| crate::ops_ui::open_reporting(open.clone(), window, cx)),
             );
         }
         let shown = row.clone();
@@ -623,6 +643,8 @@ impl DownloadsView {
             button("folder", Icon::new(Lucide::Folder), "Показать в папке")
                 .on_click(cx.listener(move |this, _, window, cx| this.show(&shown, window, cx))),
         );
+        // From the last background look: nothing is read while drawing.
+        let has_file = !self.not_file.contains(&row.key());
         let (view, row) = (cx.entity().downgrade(), row.clone());
         out.child(button("more", Icon::new(Lucide::Ellipsis), "Ещё").dropdown_menu_with_anchor(
             Anchor::TopRight,
@@ -635,7 +657,7 @@ impl DownloadsView {
                         },
                     ));
                 }
-                if let Some(file) = row.file.clone().filter(|f| row.phase == Phase::Done && f.is_file()) {
+                if let Some(file) = row.file.clone().filter(|_| row.phase == Phase::Done && has_file) {
                     let (view, key) = (view.clone(), row.key());
                     menu = menu.item(PopupMenuItem::new(tr("Посчитать SHA-256")).icon(Lucide::ShieldCheck).on_click(
                         move |_, _, cx| {
@@ -712,9 +734,20 @@ pub fn offered(cx: &App) -> bool {
     General::get(cx).ui.downloads_tab && (link_action(cx).is_some() || !list::is_empty())
 }
 
-fn missing_files() -> HashSet<Key> {
-    let gone = |r: &Arc<Row>| r.phase == Phase::Done && r.file.as_ref().is_some_and(|f| !f.exists());
-    list::all().iter().filter(|r| gone(r)).map(|r| r.key()).collect()
+/// The finished downloads that are gone, and those that are not plain files.
+fn missing_files() -> (HashSet<Key>, HashSet<Key>) {
+    let (mut gone, mut not_file) = (HashSet::new(), HashSet::new());
+    for r in list::all().iter().filter(|r| r.phase == Phase::Done) {
+        let Some(file) = r.file.as_ref() else { continue };
+        let meta = std::fs::metadata(file);
+        if meta.is_err() {
+            gone.insert(r.key());
+        }
+        if !meta.is_ok_and(|m| m.is_file()) {
+            not_file.insert(r.key());
+        }
+    }
+    (gone, not_file)
 }
 
 /// The line under the name.

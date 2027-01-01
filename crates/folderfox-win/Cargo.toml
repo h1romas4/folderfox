@@ -1,17 +1,18 @@
 [package]
 name = "folderfox-win"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 publish = false
 
 # Only the cfg(windows) modules use these.
 [target.'cfg(windows)'.dependencies]
-crc32fast = "1"
+crc32fast.workspace = true
 folderfox-core = { path = "../folderfox-core" }
-windows-core = "0.101"
+windows-core.workspace = true
 windows-collections = "0.101"
-windows = { version = "0.101", features = [
+windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "Foundation",
     "Foundation_Collections",

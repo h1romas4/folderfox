@@ -1,11 +1,11 @@
-//! 3-stage Duplicate File Finder modal: groups by size, head+tail hash, and full SHA-256.
+//! Duplicate finder view. The search itself is in `folderfox_engine::dupes`.
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -14,14 +14,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
-use crate::{fs, hash, ops};
-
-#[derive(Clone, Debug)]
-pub struct DupeGroup {
-    pub size: u64,
-    pub sha256: [u8; 32],
-    pub files: Vec<PathBuf>,
-}
+use crate::dupe_scan::{DupeGroup, scan_dupes};
+use crate::{fs, ops};
 
 #[derive(Default)]
 struct ScanProgress {
@@ -31,7 +25,8 @@ struct ScanProgress {
     candidates: u64,
     hashed: u64,
     done: bool,
-    groups: Vec<DupeGroup>,
+    /// Shared so that a frame does not copy every path.
+    groups: Arc<Vec<DupeGroup>>,
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -39,108 +34,6 @@ impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
-}
-
-/// 3-stage duplicate scan under `root`:
-/// 1) exact size (> 0, skipping symlinks)
-/// 2) fast 4 KiB head + 4 KiB tail pre-hash for large files (> 8 KiB)
-/// 3) full SHA-256 verification
-pub fn scan_dupes(
-    root: &Path,
-    cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u8, u64, u64, u64, u64),
-) -> Vec<DupeGroup> {
-    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut dirs = 0u64;
-    let mut files = 0u64;
-
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return Vec::new();
-        }
-        dirs += 1;
-        if let Ok(entries) = fs::list_dir(&dir) {
-            for e in entries {
-                if e.link {
-                    continue;
-                }
-                if e.is_dir {
-                    stack.push(dir.join(&e.name));
-                } else if e.size > 0 {
-                    files += 1;
-                    by_size.entry(e.size).or_default().push(dir.join(&e.name));
-                    if files.is_multiple_of(256) {
-                        on_progress(1, dirs, files, 0, 0);
-                    }
-                }
-            }
-        }
-    }
-    on_progress(1, dirs, files, 0, 0);
-
-    let size_buckets: Vec<(u64, Vec<PathBuf>)> = by_size.into_iter().filter(|(_, v)| v.len() >= 2).collect();
-    let ht_total: u64 = size_buckets.iter().map(|(_, v)| v.len() as u64).sum();
-    let mut ht_done = 0u64;
-    let mut by_ht: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    on_progress(2, dirs, files, ht_total, 0);
-
-    for (size, paths) in size_buckets {
-        for p in paths {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            if let Ok(h) = hash::head_tail_hash(&p, size) {
-                by_ht.entry((size, h)).or_default().push(p);
-            }
-            ht_done += 1;
-            if ht_done.is_multiple_of(32) || ht_done == ht_total {
-                on_progress(2, dirs, files, ht_total, ht_done);
-            }
-        }
-    }
-
-    let ht_buckets: Vec<(u64, Vec<PathBuf>)> =
-        by_ht.into_iter().filter(|(_, v)| v.len() >= 2).map(|((size, _), v)| (size, v)).collect();
-    let sha_total: u64 = ht_buckets.iter().map(|(_, v)| v.len() as u64).sum();
-    let mut sha_done = 0u64;
-    let mut by_sha: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
-    on_progress(3, dirs, files, sha_total, 0);
-
-    for (size, paths) in ht_buckets {
-        for p in paths {
-            if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
-            }
-            if let Ok(digest) = hash::sha256_file(&p, cancel) {
-                by_sha.entry((size, digest)).or_default().push(p);
-            }
-            sha_done += 1;
-            if sha_done.is_multiple_of(8) || sha_done == sha_total {
-                on_progress(3, dirs, files, sha_total, sha_done);
-            }
-        }
-    }
-
-    let mut groups: Vec<DupeGroup> = by_sha
-        .into_iter()
-        .filter(|(_, v)| v.len() >= 2)
-        .map(|((size, sha256), mut files)| {
-            files.sort_by_cached_key(|p| {
-                let mtime = std::fs::symlink_metadata(p)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                (mtime, p.clone())
-            });
-            DupeGroup { size, sha256, files }
-        })
-        .collect();
-    groups.sort_by(|a, b| {
-        let wa = a.size.saturating_mul((a.files.len() - 1) as u64);
-        let wb = b.size.saturating_mul((b.files.len() - 1) as u64);
-        wb.cmp(&wa).then_with(|| a.sha256.cmp(&b.sha256))
-    });
-    groups
 }
 
 fn short_hex(bytes: &[u8; 32]) -> String {
@@ -196,7 +89,7 @@ impl DupesView {
                     p.hashed = hashed;
                 });
                 let mut p = scan_prog.lock().unwrap_or_else(|e| e.into_inner());
-                p.groups = groups;
+                p.groups = Arc::new(groups);
                 p.done = true;
             })
             .is_err()
@@ -229,7 +122,7 @@ impl DupesView {
     fn select_copies(&mut self, cx: &mut Context<Self>) {
         let p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         self.selected.clear();
-        for g in &p.groups {
+        for g in p.groups.iter() {
             for f in g.files.iter().skip(1) {
                 self.selected.insert(f.clone());
             }
@@ -246,45 +139,60 @@ impl DupesView {
         if self.deleting || self.selected.is_empty() {
             return;
         }
-        // Every group keeps at least one file that is still there with the
-        // scanned size: a fully checked group is refused, not emptied.
-        let orphaned = {
-            let p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-            p.groups.iter().any(|g| {
-                g.files.iter().any(|f| self.selected.contains(f))
-                    && !g.files.iter().any(|f| {
-                        !self.selected.contains(f) && std::fs::metadata(f).is_ok_and(|m| m.len() == g.size)
-                    })
-            })
-        };
-        if orphaned {
-            window.push_notification(tr("Оставьте хотя бы один файл в каждой группе"), cx);
-            return;
-        }
+        let selected = self.selected.clone();
+        let progress = self.progress.clone();
         let paths: Vec<PathBuf> = self.selected.iter().cloned().collect();
         self.deleting = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let sent = paths.clone();
-            let res = cx.background_spawn(async move { ops::trash_paths(&sent) }).await;
+            // Checks and deletion both read the disk, which may not answer.
+            // `None`: refused; otherwise the result and the files now missing.
+            let res = cx
+                .background_spawn(async move {
+                    let groups = progress.lock().unwrap_or_else(|e| e.into_inner()).groups.clone();
+                    // Every group keeps at least one file that is still there
+                    // with the scanned size: a fully checked group is refused,
+                    // not emptied.
+                    let orphaned = groups.iter().any(|g| {
+                        g.files.iter().any(|f| selected.contains(f))
+                            && !g.files.iter().any(|f| {
+                                !selected.contains(f) && std::fs::metadata(f).is_ok_and(|m| m.len() == g.size)
+                            })
+                    });
+                    if orphaned {
+                        return None;
+                    }
+                    Some(ops::trash_paths(&sent).map(|()| {
+                        groups
+                            .iter()
+                            .flat_map(|g| g.files.iter())
+                            .filter(|f| std::fs::symlink_metadata(f).is_err())
+                            .cloned()
+                            .collect::<HashSet<PathBuf>>()
+                    }))
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.deleting = false;
                 match res {
-                    Ok(()) => {
+                    None => window.push_notification(tr("Оставьте хотя бы один файл в каждой группе"), cx),
+                    Some(Ok(gone)) => {
                         let count = paths.len();
                         let trashed: HashSet<PathBuf> = paths.into_iter().collect();
                         {
                             let mut p = this.progress.lock().unwrap_or_else(|e| e.into_inner());
-                            for g in &mut p.groups {
-                                g.files.retain(|f| !trashed.contains(f) && std::fs::symlink_metadata(f).is_ok());
+                            let groups = Arc::make_mut(&mut p.groups);
+                            for g in groups.iter_mut() {
+                                g.files.retain(|f| !trashed.contains(f) && !gone.contains(f));
                             }
-                            p.groups.retain(|g| g.files.len() >= 2);
+                            groups.retain(|g| g.files.len() >= 2);
                         }
                         this.selected.retain(|f| !trashed.contains(f));
                         (this.on_changed)(window, cx);
                         window.push_notification(trf("Копии отправлены в корзину ({})", &[&count]), cx);
                     }
-                    Err(e) => window.push_notification(crate::i18n::say(&e), cx),
+                    Some(Err(e)) => window.push_notification(crate::i18n::say(&e), cx),
                 }
                 cx.notify();
             });
@@ -307,7 +215,7 @@ impl Render for DupesView {
         let status = if !done {
             match stage {
                 2 => trf("Этап 2/3 · быстрая проверка ({}/{})", &[&hashed, &cand]),
-                3 => trf("Этап 3/3 · SHA-256 ({}/{})", &[&hashed, &cand]),
+                3 => trf("Этап 3/3 · полное содержимое ({}/{})", &[&hashed, &cand]),
                 _ => trf("Этап 1/3 · обход папок (папок {}, файлов {})", &[&dirs, &files]),
             }
         } else if groups.is_empty() {
@@ -363,11 +271,11 @@ impl Render for DupesView {
                     .when(groups.is_empty() && !done, |d| {
                         d.child(div().py_6().text_sm().text_color(muted).child(tr("Сканирование…")))
                     })
-                    .children(groups.into_iter().enumerate().map(|(gi, g)| {
+                    .children(groups.iter().enumerate().map(|(gi, g)| {
                         let wasted = g.size.saturating_mul((g.files.len() - 1) as u64);
                         let header = trf(
                             "{} × {} (потери: {}) · {}",
-                            &[&g.files.len(), &fs::format_size(g.size), &fs::format_size(wasted), &short_hex(&g.sha256)],
+                            &[&g.files.len(), &fs::format_size(g.size), &fs::format_size(wasted), &short_hex(&g.digest)],
                         );
                         v_flex()
                             .id(("dupe-group", gi))
@@ -377,7 +285,7 @@ impl Render for DupesView {
                             .border_1()
                             .border_color(border)
                             .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(header))
-                            .children(g.files.into_iter().enumerate().map(|(fi, path)| {
+                            .children(g.files.iter().cloned().enumerate().map(|(fi, path)| {
                                 let checked = self.selected.contains(&path);
                                 let rel = path
                                     .strip_prefix(&dir)
@@ -423,76 +331,5 @@ impl Render for DupesView {
                             }))
                     })),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::prelude::v1::test;
-
-    #[test]
-    fn finds_true_duplicates_and_rejects_same_size_different_content() {
-        let dir = std::env::temp_dir().join(format!("folderfox-dupes-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-
-        let payload = vec![b'A'; 4096];
-        let mut alt = payload.clone();
-        alt[2048] = b'B'; // same size and same head/tail, differs in middle -> caught by Stage 3!
-
-        std::fs::write(dir.join("a.bin"), &payload).unwrap();
-        std::fs::write(dir.join("sub/b.bin"), &payload).unwrap();
-        std::fs::write(dir.join("c_diff_mid.bin"), &alt).unwrap();
-        std::fs::write(dir.join("empty.txt"), b"").unwrap();
-        std::fs::write(dir.join("empty2.txt"), b"").unwrap();
-
-        let cancel = AtomicBool::new(false);
-        let groups = scan_dupes(&dir, &cancel, |_, _, _, _, _| {});
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].size, 4096);
-        assert_eq!(groups[0].files.len(), 2);
-        assert!(groups[0].files.iter().all(|p| !p.ends_with("c_diff_mid.bin")));
-    }
-
-    #[test]
-    fn large_files_use_head_tail_prehash_and_full_hash() {
-        let dir = std::env::temp_dir().join(format!("folderfox-dupes-large-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        const SIZE: usize = 64 * 1024;
-        let base = vec![b'Q'; SIZE];
-        let mut tail_diff = base.clone();
-        tail_diff[SIZE - 100] = b'Z'; // inside the last 4 KiB -> rejected by stage 2
-        let mut middle_diff = base.clone();
-        middle_diff[SIZE / 2] = b'Z'; // outside head/tail -> rejected only by full SHA-256
-
-        let a = dir.join("a.bin");
-        let b = dir.join("b.bin");
-        let tail = dir.join("tail_diff.bin");
-        let middle = dir.join("middle_diff.bin");
-        std::fs::write(&a, &base).unwrap();
-        std::fs::write(&b, &base).unwrap();
-        std::fs::write(&tail, &tail_diff).unwrap();
-        std::fs::write(&middle, &middle_diff).unwrap();
-
-        // Stage 2 fingerprint: equal head and tail survive, tail diff is rejected.
-        let ha = hash::head_tail_hash(&a, SIZE as u64).unwrap();
-        assert_eq!(ha, hash::head_tail_hash(&b, SIZE as u64).unwrap());
-        assert_eq!(ha, hash::head_tail_hash(&middle, SIZE as u64).unwrap());
-        assert_ne!(ha, hash::head_tail_hash(&tail, SIZE as u64).unwrap());
-
-        let cancel = AtomicBool::new(false);
-        let groups = scan_dupes(&dir, &cancel, |_, _, _, _, _| {});
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].size, SIZE as u64);
-        let mut files = groups[0].files.clone();
-        files.sort();
-        assert_eq!(files, vec![a, b]);
     }
 }

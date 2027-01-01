@@ -11,7 +11,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
+use crate::design::style::SelectionStyle;
 use crate::keymap;
+use crate::pane::selection_indicator;
 use crate::workspace::Workspace;
 
 const RECENT_MAX: usize = 10;
@@ -229,8 +231,15 @@ impl Render for Palette {
         let list_h = ((raw_h / PALETTE_ROW_H).floor() * PALETTE_ROW_H).max(PALETTE_ROW_H * 3.);
         let matches = self.matches(cx);
         self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        // Indicator style: list rows' subtle fill and accent pill, and a text
+        // box marked by an accent bottom line instead of a focus ring.
+        let indicator = design.selection_style == SelectionStyle::Indicator;
+        let input_focused = self.input.focus_handle(cx).is_focused(window);
         let theme = cx.theme();
-        let (active, hover, muted) = (theme.list_active, theme.list_hover, theme.muted_foreground);
+        let (hover, muted, primary) = (theme.list_hover, theme.muted_foreground, theme.primary);
+        let active = if indicator { hover } else { theme.list_active };
+        let input_radius = theme.radius;
         let count = matches.len();
         let path_is_primary = path_jump.is_some() && count == 0;
         v_flex()
@@ -250,7 +259,27 @@ impl Render for Palette {
                 }
                 _ => {}
             }))
-            .child(Input::new(&self.input))
+            .child(if indicator {
+                div()
+                    .relative()
+                    .child(Input::new(&self.input).focus_bordered(false))
+                    .when(input_focused, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .rounded_bl(input_radius)
+                                .rounded_br(input_radius)
+                                .bg(primary),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                Input::new(&self.input).into_any_element()
+            })
             .when_some(path_jump, |d, target| {
                 let go = target.clone();
                 d.child(
@@ -260,6 +289,7 @@ impl Render for Palette {
                         .py_1()
                         .rounded_md()
                         .when(path_is_primary, |r| r.bg(active))
+                        .when(path_is_primary && indicator, |r| r.relative().child(selection_indicator(primary)))
                         .when(!path_is_primary, |r| r.hover(move |s| s.bg(hover)))
                         .cursor_pointer()
                         .child(div().text_sm().child(trf("Перейти к пути: {}", &[&target])))
@@ -305,6 +335,7 @@ impl Render for Palette {
                             .when(!disabled, |d| d.cursor_pointer())
                             .when(disabled, |d| d.opacity(0.55))
                             .when(is_sel, |d| d.bg(active))
+                            .when(is_sel && indicator, |d| d.relative().child(selection_indicator(primary)))
                             .when(!is_sel && !disabled, |d| d.hover(move |s| s.bg(hover)))
                             .child(
                                 div()

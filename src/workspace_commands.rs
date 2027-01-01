@@ -197,8 +197,12 @@ impl Workspace {
             return;
         };
         let active = self.pane().clone();
-        let archives = active.read(cx).selected_paths();
-        if archives.is_empty() || !archives.iter().all(|p| archive_file_on_disk(p)) {
+        let (archives, all_files) = {
+            let pane = active.read(cx);
+            // Kind comes from the listing: no disk access on this thread.
+            (pane.selected_paths(), pane.selected_entries().iter().all(|e| !e.is_dir))
+        };
+        if archives.is_empty() || !all_files || !archives.iter().all(|p| archive_file_on_disk(p)) {
             window.push_notification(tr("Выделите архивы на диске"), cx);
             return;
         }
@@ -266,9 +270,9 @@ impl Workspace {
             return;
         };
         let active = self.pane().clone();
-        let (sources, active_dir) = {
+        let (sources, active_dir, first_is_dir) = {
             let pane = active.read(cx);
-            (pane.selected_paths(), pane.path.clone())
+            (pane.selected_paths(), pane.path.clone(), pane.selected_entries().first().is_some_and(|e| e.is_dir))
         };
         if sources.is_empty() {
             window.push_notification(tr("Ничего не выделено"), cx);
@@ -281,7 +285,7 @@ impl Workspace {
             return;
         }
         let base = match sources.as_slice() {
-            [one] if one.is_dir() => fs::display_name(one),
+            [one] if first_is_dir => fs::display_name(one),
             [one] => one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             _ => fs::display_name(&active_dir),
         };
@@ -296,15 +300,16 @@ fn local_pane_dest(pane: &Entity<FilePane>, cx: &App) -> Option<PathBuf> {
     let ok = matches!(pane.location(), crate::location::Location::Local(_))
         && pane.location().caps().has(crate::location::LocationCaps::PASTE)
         && !fs::archive::is_inside(&pane.path)
-        && pane.path.is_dir();
+        // A share that stopped answering must not hang the window: the job
+        // reports a folder that is gone.
+        && (fs::is_network(&pane.path) || pane.path.is_dir());
     ok.then(|| pane.path.clone())
 }
 
-/// An archive file on disk (not an entry inside another archive).
+/// An archive name on disk (not an entry inside another archive).
 fn archive_file_on_disk(path: &Path) -> bool {
     crate::location::Location::parse(path).is_on_disk()
         && !fs::archive::is_inside(path)
-        && path.is_file()
         && path
             .file_name()
             .is_some_and(|n| fs::archive::is_archive_name(&n.to_string_lossy().to_lowercase()))

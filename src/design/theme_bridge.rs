@@ -77,6 +77,20 @@ pub fn apply_palette(t: &mut Theme, a: &Appearance, accent: Option<u32>) {
             color.opacity(0.18)
         };
     }
+    // Presets with a design of their own also bring semantic colours.
+    if let Some((design, states)) = builtin.and_then(|p| p.design.as_ref().zip(p.states)) {
+        if !own_panel {
+            t.popover = themes::color(states.raised);
+        }
+        t.danger = themes::color(states.danger);
+        t.success = themes::color(design.success);
+        t.warning = themes::color(design.warning);
+        if accent.is_none() {
+            let ink = themes::color(design.on_accent);
+            t.primary_foreground = ink;
+            t.button_primary_foreground = ink;
+        }
+    }
     if let Some(states) = user.and_then(|u| u.states) {
         if !own_panel {
             t.popover = themes::color(states.raised);
@@ -113,6 +127,35 @@ mod tests {
         assert_eq!(t.popover, t.sidebar);
         assert_eq!(t.list_hover, t.accent);
         assert_eq!(rgb_u32(t.danger), DesignTokens::CARBON.danger);
+    }
+
+    #[test]
+    fn winui_lists_tell_selection_from_hover_and_states_apply() {
+        for (key, mode, selection, popover, on_accent) in [
+            ("winui-dark", ThemeMode::Dark, 0x353535, 0x2c2c2c, 0x000000),
+            ("winui-light", ThemeMode::Light, 0xeaeaea, 0xf9f9f9, 0xffffff),
+        ] {
+            let a = Appearance { dark_preset: Some(key.into()), light_preset: Some(key.into()), ..Default::default() };
+            let p = themes::preset(key).unwrap();
+            for accent in [None, Some(0x8b5cf6)] {
+                let mut t = Theme::default();
+                t.mode = mode;
+                apply_palette(&mut t, &a, accent);
+                // The file pane's neutral fill is the hover colour; other
+                // lists keep the accent tint, or they could not be told apart.
+                assert_eq!(rgb_u32(t.list_hover), selection);
+                assert_eq!(p.states.unwrap().selection, selection);
+                assert_eq!(t.list_active, t.primary.opacity(0.18));
+                assert_eq!(rgb_u32(t.popover), popover);
+                assert_eq!(rgb_u32(t.danger), p.states.unwrap().danger);
+                assert_eq!(rgb_u32(t.success), p.design.as_ref().unwrap().success);
+                assert_eq!(rgb_u32(t.warning), p.design.as_ref().unwrap().warning);
+                assert_eq!(rgb_u32(t.primary), accent.or(p.accent).unwrap());
+                if accent.is_none() {
+                    assert_eq!(rgb_u32(t.primary_foreground), on_accent);
+                }
+            }
+        }
     }
 
     #[test]

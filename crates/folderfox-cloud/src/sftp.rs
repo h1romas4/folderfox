@@ -34,6 +34,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const POOL_TTL: Duration = Duration::from_secs(60);
 const POOL_MAX: usize = 6;
 const CHUNK: usize = 128 * 1024;
+/// Writes in flight, as many as OpenSSH's own client keeps: 2 MiB of 32 KiB
+/// packets. The library's 16 make uploads wait for the line. Packets stay at
+/// 32 KiB, which every server must take.
+const WRITES_IN_FLIGHT: usize = 64;
 
 // ------------------------------------------------------------- host / URI
 
@@ -457,7 +461,8 @@ async fn open(p: &CloudProfile) -> Result<Conn, String> {
     let h = log_in(to, hops.last()).await?;
     let chan = h.channel_open_session().await.map_err(|e| format!("SFTP: {e}"))?;
     chan.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP: {e}"))?;
-    let sftp = SftpSession::new(chan.into_stream()).await.map_err(|e| format!("SFTP: {e}"))?;
+    let config = russh_sftp::client::Config { max_concurrent_writes: WRITES_IN_FLIGHT, ..Default::default() };
+    let sftp = SftpSession::new_with_config(chan.into_stream(), config).await.map_err(|e| format!("SFTP: {e}"))?;
     sftp.set_timeout(IO_TIMEOUT.as_secs());
     Ok(Conn { handle: h, sftp: Arc::new(sftp), _hops: hops })
 }

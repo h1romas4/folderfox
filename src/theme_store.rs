@@ -450,6 +450,7 @@ mod tests {
                 border_style: crate::design::style::BorderStyle::Crisp,
                 selection_style: crate::design::style::SelectionStyle::Pill,
                 tab_style: crate::design::style::DesignTabStyle::Underline,
+                overlay_radius: None,
             }),
         };
         let ok = SubmitRequest {

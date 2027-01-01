@@ -1,5 +1,7 @@
 //! Colored tags assigned to files and folders (persisted as JSON).
 
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -402,6 +404,23 @@ impl QueryParser {
             _ => Err(()),
         }
     }
+}
+
+/// Batches of finished moves/renames `(from, to)` waiting for the UI thread to
+/// re-key the tags. Filled from background job threads and from undo/redo.
+static PENDING_MOVES: Mutex<Vec<Vec<(PathBuf, PathBuf)>>> = Mutex::new(Vec::new());
+
+/// Queues one batch of `(from, to)` pairs that really moved on disk.
+pub fn queue_moves(pairs: &[(PathBuf, PathBuf)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    PENDING_MOVES.lock().unwrap_or_else(|e| e.into_inner()).push(pairs.to_vec());
+}
+
+/// Takes every queued batch.
+pub fn take_pending() -> Vec<Vec<(PathBuf, PathBuf)>> {
+    std::mem::take(&mut *PENDING_MOVES.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]

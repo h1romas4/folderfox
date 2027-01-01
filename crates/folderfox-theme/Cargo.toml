@@ -1,0 +1,28 @@
+[package]
+name = "folderfox-theme"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[features]
+# The gallery of design components.
+dev = []
+
+[dependencies]
+tempfile.workspace = true
+zip.workspace = true
+serde_json.workspace = true
+serde = { workspace = true, features = ["derive"] }
+folderfox-core = { path = "../folderfox-core" }
+folderfox-ui = { path = "../folderfox-ui" }
+gpui-kit.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }

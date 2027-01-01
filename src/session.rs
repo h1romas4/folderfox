@@ -919,3 +919,8 @@ mod tests {
         assert!(empty.workspaces.is_empty());
     }
 }
+
+// Ignored benchmarks, see docs/DEVELOPING.md.
+#[cfg(test)]
+#[path = "session_bench.rs"]
+mod bench;

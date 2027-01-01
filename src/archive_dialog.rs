@@ -111,6 +111,9 @@ struct Form {
     password: Entity<InputState>,
     part: Entity<InputState>,
     choice: Choice,
+    /// The latest press of «Создать»; an earlier one still looking the name
+    /// up gives way to it.
+    request: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -124,30 +127,7 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let saved = General::get(cx).archives;
-    let ext = formats().into_iter().find(|f| *f == saved.format).unwrap_or(".zip");
-    let choice = Choice { ext, level: saved.level, dict: saved.dict };
-    let form = cx.new(|cx| {
-        let name = cx.new(|cx| InputState::new(window, cx).default_value(format!("{base}{}", choice.ext)));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Без пароля")).masked(true));
-        let part = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Одним файлом")));
-        let mut subs = Vec::new();
-        for input in [&name, &password, &part] {
-            subs.push(cx.subscribe_in(input, window, |this: &mut Form, input, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.commit(window, cx),
-                InputEvent::Change => {
-                    if input == &this.name
-                        && let Some(ext) = format_of(&this.name.read(cx).value())
-                    {
-                        this.choice.ext = ext;
-                    }
-                    cx.notify();
-                }
-                _ => {}
-            }));
-        }
-        Form { pane, dir, sources, name, password, part, choice, _subs: subs }
-    });
+    let form = Form::new(pane, dir, sources, base, window, cx);
     let first = std::cell::Cell::new(true);
     window.open_centered(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -185,6 +165,40 @@ pub fn open(
 }
 
 impl Form {
+    fn new(
+        pane: WeakEntity<FilePane>,
+        dir: PathBuf,
+        sources: Vec<PathBuf>,
+        base: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let saved = General::get(cx).archives;
+        let ext = formats().into_iter().find(|f| *f == saved.format).unwrap_or(".zip");
+        let choice = Choice { ext, level: saved.level, dict: saved.dict };
+        cx.new(|cx| {
+            let name = cx.new(|cx| InputState::new(window, cx).default_value(format!("{base}{}", choice.ext)));
+            let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Без пароля")).masked(true));
+            let part = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Одним файлом")));
+            let mut subs = Vec::new();
+            for input in [&name, &password, &part] {
+                subs.push(cx.subscribe_in(input, window, |this: &mut Form, input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => this.commit(window, cx),
+                    InputEvent::Change => {
+                        if input == &this.name
+                            && let Some(ext) = format_of(&this.name.read(cx).value())
+                        {
+                            this.choice.ext = ext;
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }));
+            }
+            Form { pane, dir, sources, name, password, part, choice, request: 0, _subs: subs }
+        })
+    }
+
     fn set_format(&mut self, ext: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.name.read(cx).value().to_string();
         let base = if format_of(&typed).is_some() { archive::stem(Path::new(&typed)) } else { typed };
@@ -213,10 +227,45 @@ impl Form {
                 return;
             }
         };
-        if std::fs::symlink_metadata(self.dir.join(&name)).is_ok() {
-            window.push_notification(trf("«{}» уже существует", &[&name]), cx);
-            return;
-        }
+        // Looked up off this thread: the folder may be on a share that does
+        // not answer.
+        self.request += 1;
+        let (request, typed) = (self.request, self.typed(cx));
+        let target = self.dir.join(&name);
+        cx.spawn_in(window, async move |this, cx| {
+            let taken = cx.background_spawn(async move { std::fs::symlink_metadata(target).is_ok() }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.request != request {
+                    return;
+                }
+                if this.typed(cx) != typed {
+                    // A password typed meanwhile must not be left out.
+                    window.push_notification(tr("Настройки архива изменились: нажмите «Создать» ещё раз"), cx);
+                } else if taken {
+                    window.push_notification(trf("«{}» уже существует", &[&name]), cx);
+                } else {
+                    this.create(name, password, volume, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Everything the archive is made from, as it stands in the form.
+    fn typed(&self, cx: &App) -> (String, String, String, &'static str, Level, Option<u32>) {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let Choice { ext, level, dict } = self.choice;
+        (text(&self.name), text(&self.password), text(&self.part), ext, level, dict)
+    }
+
+    fn create(
+        &mut self,
+        name: String,
+        password: Option<String>,
+        volume: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut g = General::get(cx);
         (g.archives.format, g.archives.level, g.archives.dict) =
             (self.choice.ext.into(), self.choice.level, self.choice.dict);
@@ -309,8 +358,8 @@ impl Render for Form {
             .child(row("Формат", format_row, cx))
             .child(row(
                 "Сжатие",
-                v_flex().child(level_row).when(lower.ends_with(".tar.zst") && level != Level::Store, |d| {
-                    d.child(note(tr("zstd здесь только с быстрым уровнем").into()))
+                v_flex().child(level_row).when(lower.ends_with(".tar.zst") && level == Level::Store, |d| {
+                    d.child(note(tr("zstd не хранит без сжатия: берётся самый быстрый уровень").into()))
                 }),
                 cx,
             ))
@@ -343,6 +392,42 @@ impl Render for Form {
 #[cfg(test)]
 mod tests {
     use super::{format_of, full_name, part_size};
+    use gpui_kit::{AppContext as _, Entity};
+
+    #[gpui_kit::test]
+    fn a_password_typed_while_the_name_is_looked_up_is_not_dropped(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        // Creating saves the settings, and saving applies their language to
+        // the whole test process.
+        cx.update(|cx| cx.set_global(crate::settings::General { language: "ru".into(), ..Default::default() }));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.txt");
+        std::fs::write(&source, "secret").unwrap();
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<super::Form>>>> = Default::default();
+        let (out, base) = (slot.clone(), dir.path().to_path_buf());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| crate::pane::FilePane::new(base.clone(), window, cx));
+            // Nothing to pack into: only what the form decides matters here.
+            let nobody = gpui_kit::WeakEntity::new_invalid();
+            let sources = vec![source];
+            *out.borrow_mut() = Some(super::Form::new(nobody, base, sources, "x".into(), window, cx));
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let form = slot.borrow().clone().unwrap();
+        vcx.update(|window, cx| {
+            form.update(cx, |f, cx| {
+                f.set_format(".zip", window, cx);
+                f.commit(window, cx);
+                // Before the lookup has answered.
+                f.password.update(cx, |i, cx| i.set_value("pw", window, cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(form.read_with(vcx, |f, _| !f.sources.is_empty()), "packed without the password");
+        vcx.update(|window, cx| form.update(cx, |f, cx| f.commit(window, cx)));
+        vcx.run_until_parked();
+        assert!(form.read_with(vcx, |f, _| f.sources.is_empty()), "the second press packs");
+    }
 
     #[test]
     fn the_extension_picks_the_format() {

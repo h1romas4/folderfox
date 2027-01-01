@@ -4,8 +4,6 @@
 use std::io;
 use std::path::Path;
 
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 /// Compression algorithm wrapping a tar or single-file stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,92 +15,25 @@ pub enum Comp {
     Bz2,
 }
 
-/// Decodes every concatenated Zstandard frame of a stream. `ruzstd`'s
-/// `StreamingDecoder` stops after the first frame, dropping later frames of
-/// multi-frame `.zst` archives.
-struct MultiFrameZstd<R: io::BufRead> {
-    source: R,
-    decoder: FrameDecoder,
-    active: bool,
-}
-
-impl<R: io::BufRead> MultiFrameZstd<R> {
-    fn new(source: R) -> io::Result<Self> {
-        let mut this = Self { source, decoder: FrameDecoder::new(), active: false };
-        if !this.next_frame()? {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty zstd stream"));
-        }
-        this.active = true;
-        Ok(this)
-    }
-
-    /// Initializes the next zstd frame, skipping skippable frames. Returns
-    /// `false` when the stream ends cleanly at a frame boundary.
-    fn next_frame(&mut self) -> io::Result<bool> {
-        loop {
-            if self.source.fill_buf()?.is_empty() {
-                return Ok(false);
-            }
-            match self.decoder.init(&mut self.source) {
-                Ok(()) => return Ok(true),
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    let want = u64::from(length);
-                    let mut limited = io::Read::take(&mut self.source, want);
-                    let copied = io::copy(&mut limited, &mut io::sink())?;
-                    if copied != want {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "truncated skippable zstd frame",
-                        ));
-                    }
-                }
-                Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-            }
-        }
+/// The zstd level for the 0-9 scale the other formats use. zstd has no
+/// "stored" level: its fastest negative one stands in for 0.
+fn zstd_level(level: u32) -> i32 {
+    match level {
+        0 => -7,
+        1 => 1,
+        2..=6 => 3,
+        7..=8 => 9,
+        _ => 15,
     }
 }
 
-impl<R: io::BufRead> io::Read for MultiFrameZstd<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if !self.active {
-                if !self.next_frame()? {
-                    return Ok(0);
-                }
-                self.active = true;
-            }
-            if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-                self.active = false;
-                continue;
-            }
-            if self.decoder.can_collect() == 0 {
-                self.decoder
-                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                continue;
-            }
-            match self.decoder.read(buf) {
-                Ok(0) => {
-                    if self.decoder.is_finished() {
-                        self.active = false;
-                        continue;
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "zstd decoder made no progress",
-                    ));
-                }
-                Ok(n) => return Ok(n),
-                Err(e) => return Err(e),
-            }
-        }
+/// A decoder of every frame of `source`, skippable ones included. An empty
+/// stream is not an empty archive but a broken one.
+fn zstd_decoder<R: io::BufRead>(mut source: R) -> io::Result<zstd::stream::read::Decoder<'static, R>> {
+    if source.fill_buf()?.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty zstd stream"));
     }
+    zstd::stream::read::Decoder::with_buffer(source)
 }
 
 /// Opens a bounded-memory streaming decoder over `arc`.
@@ -111,7 +42,7 @@ pub fn open_stream(arc: &Path, comp: Comp) -> Result<Box<dyn io::Read>, String> 
     Ok(match comp {
         Comp::Plain => Box::new(file),
         Comp::Gz => Box::new(flate2::read::MultiGzDecoder::new(file)),
-        Comp::Zst => Box::new(MultiFrameZstd::new(file).map_err(|e| e.to_string())?),
+        Comp::Zst => Box::new(zstd_decoder(file).map_err(|e| e.to_string())?),
         // 512 MiB at most for the LZMA dictionary.
         Comp::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(file, true, 512 * 1024)),
         Comp::Bz2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
@@ -149,11 +80,7 @@ pub fn compress_file_observed(
     let out = io::BufWriter::new(file);
     let built = (move || -> Result<(), String> {
         let mut out = match comp {
-            Comp::Gz => {
-                let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(level));
-                io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
-                enc.finish().map_err(|e| e.to_string())?
-            }
+            Comp::Gz => gzip_parallel(&mut input, out, level)?,
             Comp::Bz2 => {
                 // bzip2 has no "stored" level: 1 is the lightest.
                 let mut enc =
@@ -168,24 +95,10 @@ pub fn compress_file_observed(
                 enc.finish().map_err(|e| e.to_string())?
             }
             Comp::Zst => {
-                let mut out = out;
-                let zl = if level == 0 {
-                    ruzstd::encoding::CompressionLevel::Uncompressed
-                } else {
-                    ruzstd::encoding::CompressionLevel::Fastest
-                };
-                // `ruzstd::encoding::compress` unwraps on I/O errors (e.g. ENOSPC).
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    ruzstd::encoding::compress(&mut input, &mut out, zl);
-                    out
-                }));
-                res.map_err(|_| {
-                    if obs.cancelled() {
-                        crate::CANCELLED.to_string()
-                    } else {
-                        "zstd compression failed (I/O error)".to_string()
-                    }
-                })?
+                let mut enc = zstd::stream::write::Encoder::new(out, zstd_level(level)).map_err(|e| e.to_string())?;
+                enc.include_checksum(true).map_err(|e| e.to_string())?;
+                io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())?
             }
             Comp::Plain => out,
         };
@@ -199,6 +112,32 @@ pub fn compress_file_observed(
             Err(e)
         }
     }
+}
+
+/// Writes `input` as one gzip member, deflating blocks on all cores (as pigz does).
+fn gzip_parallel<W: io::Write + Send + 'static>(input: &mut impl io::Read, out: W, level: u32) -> Result<W, String> {
+    use gzp::{ZWriter, deflate::Gzip, par::compress::ParCompressBuilder};
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut enc = ParCompressBuilder::<Gzip>::new()
+        .num_threads(threads)
+        .map_err(|e| e.to_string())?
+        .compression_level(flate2::Compression::new(level))
+        .from_writer(out);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match input.read(&mut buf) {
+            Ok(0) => break,
+            // A failed write has already shut the encoder down.
+            Ok(n) => io::Write::write_all(&mut enc, &buf[..n]).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                // Finish by hand: dropping an unfinished encoder unwraps the result.
+                let _ = enc.finish();
+                return Err(e.to_string());
+            }
+        }
+    }
+    enc.finish().map_err(|e| e.to_string())
 }
 
 /// Decompresses gzip bytes with an explicit output byte cap.
@@ -239,15 +178,10 @@ pub fn compress_bytes(mut data: &[u8], comp: Comp, level: u32) -> Result<Vec<u8>
             enc.finish().map_err(|e| e.to_string())?;
         }
         Comp::Zst => {
-            let zl = if level == 0 {
-                ruzstd::encoding::CompressionLevel::Uncompressed
-            } else {
-                ruzstd::encoding::CompressionLevel::Fastest
-            };
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ruzstd::encoding::compress(&mut data, &mut out, zl);
-            }))
-            .map_err(|_| "zstd compression failed".to_string())?;
+            let mut enc = zstd::stream::write::Encoder::new(&mut out, zstd_level(level)).map_err(|e| e.to_string())?;
+            enc.include_checksum(true).map_err(|e| e.to_string())?;
+            io::copy(&mut data, &mut enc).map_err(|e| e.to_string())?;
+            enc.finish().map_err(|e| e.to_string())?;
         }
     }
     Ok(out)

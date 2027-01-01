@@ -27,3 +27,10 @@ pub fn trim_working_set() {
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
+
+/// Lets everything else run before this process (the background indexer).
+pub fn lower_priority() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, IDLE_PRIORITY_CLASS, SetPriorityClass};
+    // SAFETY: the pseudo handle of the current process is always valid.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
+}

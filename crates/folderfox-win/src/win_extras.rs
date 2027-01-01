@@ -150,6 +150,29 @@ pub fn animations_off() -> bool {
     asked.is_ok() && !on.as_bool()
 }
 
+/// "Transparency effects" in the Windows personalisation settings; on unless
+/// switched off there.
+pub fn transparency_effects() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = wide("EnableTransparency");
+    let mut data = 1u32;
+    let mut size = 4u32;
+    // SAFETY: `size` is the size of `data` in bytes; the strings end in 0.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_err() || data != 0
+}
+
 /// The build number of Windows (22621 = Windows 11 22H2); 0 when unknown.
 pub fn windows_build() -> u32 {
     use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};

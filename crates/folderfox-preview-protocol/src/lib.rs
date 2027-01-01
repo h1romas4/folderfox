@@ -120,7 +120,7 @@ pub enum ErrorCode {
 }
 
 /// Structured audio metadata from the isolated worker. Display labels and
-/// localized units are added by the host (`src/viewers/audio.rs`).
+/// localized units are added by the host (`crates/folderfox-media/src/viewers/audio.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioMeta {
     pub duration_secs: Option<u64>,
@@ -155,7 +155,7 @@ pub enum PeSubsystem {
 }
 
 /// Structured PE metadata from the isolated worker. Display labels are added
-/// by the host (`src/viewers/exe.rs`).
+/// by the host (`crates/folderfox-media/src/viewers/exe.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeMeta {
     pub arch: String,

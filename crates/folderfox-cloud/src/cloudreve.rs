@@ -757,6 +757,11 @@ pub fn delete(p: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
     api(p, Method::Delete, "/file", &[], Some(&body)).map(|_| ())
 }
 
+// Ignored benchmarks, see docs/DEVELOPING.md.
+#[cfg(test)]
+#[path = "cloudreve_bench.rs"]
+mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;

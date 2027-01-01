@@ -46,6 +46,61 @@ Kanagawa, Everforest, Solarized, Monokai Pro, Ayu, GitHub, Flexoki, Vesper,
 …). Built-in tests enforce WCAG contrast for text and accents (the `contrast`
 preset targets AAA 7:1 for accents).
 
+`winui-dark` and `winui-light` ("WinUI") are also built in. Unlike the other
+presets they carry a design (4 px controls, 8 px overlays, 32 px rows, the
+`indicator` selection, their own status colours and tab strip), which applies
+only while they are selected. The **WinUI** button on the same page selects both.
+While either mode uses a WinUI preset, your own corner radius, style, accent and
+colours are set aside (`set_aside` in `appearance.json`), so the preset shows as
+designed. Radius, style and accent are shared by both modes and return when
+neither uses WinUI; own colours return with their mode. When both modes are on
+WinUI, picking another preset for one of them also returns the other to the
+preset it had before. Changes made to these
+settings while on WinUI are dropped at that point. Setting a radius of your own
+also replaces the preset's 8 px overlay radius.
+
+The `indicator` selection, in WinUI or in your own theme, also insets each row's
+fill by 1 px at the top and bottom, outlines the cursor row only after keyboard
+input (a click hides the outline), and styles the command palette to match: the
+same selection, and an accent line under the text box in place of a focus ring.
+
+A WinUI preset takes the operating system's accent unless you pick a colour
+yourself. Windows gives its own shades (`AccentPalette` in the registry: Light2
+on the dark theme, Dark1 on the light one); elsewhere the shade is mixed from
+the accent (KDE, the desktop portal or GNOME). It is pushed lighter or darker
+only while it reads worse than 4.5:1 on the preset's surfaces, and it is asked
+again when the window gets the focus back. Without a system accent the preset's
+blue is used.
+
+The sidebar and the settings list follow NavigationView (36 px items, 4 px
+corners, a 3 x 16 accent mark, semibold group headers in the text colour), the
+folder tree uses 32 px rows.
+
+Motion uses the WinUI control durations (83 / 167 / 250 ms) and
+`cubic-bezier(0, 0, 0, 1)`; reduced motion still switches it off. Dialogs get
+24 px padding, a fade and WinUI's smoke layer; those built with `ui::Commands`
+(simple confirmations and forms) also get the ContentDialog command area, the
+primary action first, and a 20 px title (`ui::dialog_title`). Larger dialogs
+with their own header and footer keep their layout. Menus the program opens
+itself (files, tabs, history, drives, path) have 8 px corners and 4 px items
+(`design::fluent_ui::menu_scope`); drop-down menus of toolbar buttons and the
+library's own context menus keep 4 px corners, and menu row height is the
+widget library's (26 px).
+
+On Windows 11 22H2 and later a WinUI preset also uses Mica (`glass::winui_surface`):
+the window is tinted with the theme background (60 % or more, as far as text
+contrast needs) over the system backdrop and the files stay opaque. Without it
+(older Windows, other systems, transparency effects off, theme mode different
+from the system's, or your own glass material or surface) the window is opaque
+or shows your material.
+
+An exported WinUI theme keeps the layout and the `raised`, `selection` and
+`danger` states as currently shown. Success and warning colours, the text colour
+on the accent and the tab strip colour are not part of the format and are not
+exported. Colours follow the MIT-licensed
+WinUI theme resources; no Microsoft fonts or logos are bundled. The presets'
+interface icons are Fluent System Icons (MIT), see [ICONS.md](ICONS.md#interface-icons).
+
 Select a theme in **Settings → Appearance → Theme and palette** (`Тема и
 палитра`). User themes are shown under "User" (`Пользовательские`) with the
 key `user:<name>`. `appearance.json` stores `dark_preset` and `light_preset`
@@ -95,7 +150,7 @@ the later one is skipped. Invalid files produce short error lines in Settings.
 Add `"design_version": 2` to a palette with `name`, `mode`, `colors` and optional `author`. Omit `schema_version`, which selects the separate v1 parser. Older clients can still use the palette. Names are limited to 40 characters. The following optional objects control the design.
 
 - `surface` accepts a mode of `solid`, `blur`, `mica` or `wallpaper`, opacity and rim from 0 to 1, hex colors for `tint_top` and `tint_bottom`, a boolean `solid_files`, and a `contrast_policy` of `warn`, `protect` or `high_contrast`.
-- `layout` accepts a radius from 0 to 14, `islands_gap` from 0 to 12, density (`compact`, `normal`, `cozy`), `border_style` (`none`, `hairline`, `crisp`), `selection_style` (`fill`, `outline`, `left_bar`, `pill`) and `tab_style` (`attached`, `underline`, `pill`).
+- `layout` accepts a radius from 0 to 14, `islands_gap` from 0 to 12, density (`compact`, `normal`, `cozy`, `spacious`), `border_style` (`none`, `hairline`, `crisp`), `selection_style` (`fill`, `outline`, `left_bar`, `pill`, `indicator`), `tab_style` (`attached`, `underline`, `pill`) and an optional `overlay_radius` from 0 to 20 for dialogs and other large surfaces (default: 1.5 x `radius`). `spacious` gives 32 px rows; `indicator` is a subtle fill with a short accent bar at the left edge. Versions up to 0.10.1 reject a theme that uses `spacious`, `indicator` or `overlay_radius`.
 - `states` requires all three colors `raised`, `selection` and `danger`.
 
 See the [Dense Pro theme](https://github.com/kitsuneorg/folderfox-community/blob/main/themes/dense-pro.json) for a complete example. Unknown v2 fields are rejected.

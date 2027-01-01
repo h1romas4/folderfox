@@ -83,12 +83,12 @@ fn open_whats_new_dialog(window: &mut Window, cx: &mut App) {
             body = body.child(div().text_sm().child(env!("CARGO_PKG_VERSION")));
         }
         dialog
-            .title(tr("Что нового в FolderFox"))
+            .title(crate::ui::dialog_title(tr("Что нового в FolderFox")))
             .w(crate::ui::s(620.))
             .on_ok(|_, _, _| true)
             .child(body)
             .footer(
-                h_flex().w_full().justify_end().child(
+                crate::ui::Commands::default().child(
                     Button::new("whats-new-close")
                         .small()
                         .label(tr("Закрыть"))
@@ -103,7 +103,7 @@ fn open_default_fm_prompt(window: &mut Window, cx: &mut App) {
     window.open_centered(cx, move |dialog, _, cx| {
         let muted = cx.theme().muted_foreground;
         dialog
-            .title(tr("Открывать папки в FolderFox?"))
+            .title(crate::ui::dialog_title(tr("Открывать папки в FolderFox?")))
             .w(crate::ui::s(520.))
             .on_ok(|_, _, _| false)
             .child(
@@ -114,10 +114,7 @@ fn open_default_fm_prompt(window: &mut Window, cx: &mut App) {
                 ),
             )
             .footer(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
+                crate::ui::Commands::default()
                     .child(
                         Button::new("default-fm-later")
                             .small()

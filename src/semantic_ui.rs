@@ -183,9 +183,10 @@ impl SemanticSearchView {
         }
         self.loading = true;
         self.error.clear();
-        let root = self.scope_here.then(|| self.root.clone()).filter(|p| p.is_dir());
+        let scope = self.scope_here.then(|| self.root.clone());
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(200)).await;
+            let root = cx.background_spawn(async move { scope.filter(|p| p.is_dir()) }).await;
             let rx = match crate::plugins::search_async(&query, root, 40, Duration::from_secs(20)) {
                 Ok(rx) => rx,
                 Err(err) => {
@@ -258,7 +259,7 @@ impl SemanticSearchView {
         let visible = self.visible_hits();
         let Some(hit) = visible.get(self.selected).cloned() else { return };
         window.close_dialog(cx);
-        crate::ops::open_reporting(hit.path, window, cx);
+        crate::ops_ui::open_reporting(hit.path, window, cx);
     }
 
     fn reveal_selected(&mut self, in_split: bool, window: &mut Window, cx: &mut Context<Self>) {

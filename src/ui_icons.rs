@@ -7,6 +7,8 @@ use std::sync::{LazyLock, RwLock};
 
 const PREFIX: &str = "folderfox-ui/";
 const MAX_BYTES: u64 = 16 * 1024;
+/// `Selection::name` of the bundled Fluent set; no folder can be called this.
+const FLUENT: &str = "\0fluent";
 type Assets = HashMap<String, Vec<u8>>;
 static ASSETS: LazyLock<RwLock<Assets>> = LazyLock::new(Default::default);
 
@@ -195,8 +197,19 @@ fn publish(masks: Assets, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// A WinUI preset brings Fluent icons unless an icon set was chosen: a pack,
+/// or "Built-in" for the interface or (with the interface following) the files.
+fn wanted(files: &str, ui: &str, fluent: bool) -> String {
+    let builtin = ui == "builtin" || (ui.is_empty() && files == "builtin");
+    selected(files, ui).unwrap_or_else(|| if fluent && !builtin { FLUENT.into() } else { String::new() })
+}
+
+fn fluent_masks() -> Assets {
+    crate::fluent_icons::ICONS.iter().map(|&(name, bytes)| (name.to_string(), bytes.to_vec())).collect()
+}
+
 pub fn apply(files: &str, ui: &str, force: bool, cx: &mut App) {
-    let name = selected(files, ui).unwrap_or_default();
+    let name = wanted(files, ui, crate::ui::fluent());
     if !force && cx.try_global::<Selection>().is_some_and(|s| s.name == name) {
         return;
     }
@@ -210,6 +223,10 @@ pub fn apply(files: &str, ui: &str, force: bool, cx: &mut App) {
     });
     if name.is_empty() {
         publish(Assets::new(), cx);
+        return;
+    }
+    if name == FLUENT {
+        publish(fluent_masks(), cx);
         return;
     }
     cx.spawn(async move |cx| {
@@ -252,6 +269,26 @@ mod tests {
             assert_eq!(resolve_icon_path("icons/search.svg".into(), cx), "icons/search.svg");
             assert!(crate::FolderFoxAssets.load("stock/icons/file.svg").unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn fluent_set_only_where_nothing_else_was_chosen() {
+        assert_eq!(wanted("", "", true), FLUENT);
+        assert_eq!(wanted("system", "", true), FLUENT);
+        assert_eq!(wanted("", "", false), "");
+        assert_eq!(wanted("builtin", "", true), "");
+        assert_eq!(wanted("", "builtin", true), "");
+        assert_eq!(wanted("a", "", true), "a");
+        assert_eq!(wanted("", "b", true), "b");
+    }
+
+    #[test]
+    fn bundled_fluent_icons_are_valid_masks() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, bytes) in crate::fluent_icons::ICONS {
+            assert!(seen.insert(name), "{name} twice");
+            assert!(valid_mask(bytes), "{name}");
+        }
     }
 
     #[test]

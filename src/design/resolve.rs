@@ -8,7 +8,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::{App, Hsla, px, transparent_black};
 
 use super::style::{
-    BorderStyle, Density, DesignSpec, DesignTabStyle, MAX_ISLANDS_GAP, MAX_RADIUS, SelectionStyle,
+    BorderStyle, Density, DesignSpec, DesignTabStyle, MAX_ISLANDS_GAP, MAX_OVERLAY_RADIUS, MAX_RADIUS, SelectionStyle,
 };
 use crate::settings::Appearance;
 
@@ -36,6 +36,10 @@ pub struct ResolvedDesign {
     pub selection_style: SelectionStyle,
     /// Top-tab visual style.
     pub tab_style: DesignTabStyle,
+    /// Tab strip colour of the preset; None = derived from the background.
+    pub tab_strip: Option<u32>,
+    /// A WinUI preset is selected: Fluent metrics, menus, dialogs and motion.
+    pub fluent: bool,
 }
 
 impl Default for ResolvedDesign {
@@ -50,6 +54,8 @@ impl Default for ResolvedDesign {
             border_alpha: 0.72,
             selection_style: SelectionStyle::Fill,
             tab_style: DesignTabStyle::Attached,
+            tab_strip: None,
+            fluent: false,
         }
     }
 }
@@ -70,17 +76,25 @@ impl ResolvedDesign {
         let layout = spec.layout.unwrap_or_default();
         let radius = layout.radius.clamp(0.0, MAX_RADIUS);
         let islands_gap = layout.islands_gap.clamp(0.0, MAX_ISLANDS_GAP);
-        let radius_lg = (radius * 1.5).clamp(0.0, 20.0);
+        let radius_lg = layout.overlay_radius.unwrap_or(radius * 1.5).clamp(0.0, MAX_OVERLAY_RADIUS);
         let row_height_scale = match layout.density {
             Density::Compact => 0.86,
             Density::Normal => 1.0,
             Density::Cozy => 1.16,
+            // 32 px rows from the 26 px default: WinUI's compact list row.
+            Density::Spacious => 32.0 / 26.0,
         };
         let border_alpha = match layout.border_style {
             BorderStyle::None => 0.0,
             BorderStyle::Hairline => 0.72,
             BorderStyle::Crisp => 1.0,
         };
+        // An own background colour drops the preset's strip: it would not match.
+        let mode = if dark { "dark" } else { "light" };
+        let tab_strip = a
+            .preset_design(dark)
+            .filter(|_| !a.colors.contains_key(&format!("{mode}.bg")))
+            .map(|d| d.tab_strip);
         Self {
             radius,
             radius_lg,
@@ -91,6 +105,8 @@ impl ResolvedDesign {
             border_alpha,
             selection_style: layout.selection_style,
             tab_style: layout.tab_style,
+            tab_strip,
+            fluent: a.preset_design(dark).is_some(),
         }
     }
 
@@ -164,7 +180,7 @@ mod tests {
 
     #[test]
     fn density_scales_row_height() {
-        for (density, expected) in [(Density::Compact, 0.86), (Density::Normal, 1.0), (Density::Cozy, 1.16)] {
+        for (density, expected) in [(Density::Compact, 0.86), (Density::Normal, 1.0), (Density::Cozy, 1.16), (Density::Spacious, 32.0 / 26.0)] {
             let d = ResolvedDesign::from_appearance(
                 &with_layout(DesignLayout { density, ..Default::default() }),
                 true,
@@ -210,6 +226,47 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ResolvedDesign::from_appearance(&both, true).radius, 4.0);
+    }
+
+    fn preset(key: &str) -> Appearance {
+        Appearance {
+            dark_preset: Some(key.into()),
+            light_preset: Some(key.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_winui_presets_resolve_a_design() {
+        for (key, dark, strip) in [("winui-dark", true, 0x202020), ("winui-light", false, 0xe8e8e8)] {
+            let d = ResolvedDesign::from_appearance(&preset(key), dark);
+            assert_eq!((d.radius, d.radius_lg), (4.0, 8.0));
+            assert_eq!(d.density, Density::Spacious);
+            assert!((26.0 * d.row_height_scale - 32.0).abs() < 0.001);
+            assert_eq!(d.selection_style, SelectionStyle::Indicator);
+            assert_eq!(d.tab_style, DesignTabStyle::Attached);
+            assert_eq!(d.tab_strip, Some(strip));
+            // A preset of the other mode brings nothing.
+            assert_eq!(ResolvedDesign::from_appearance(&preset(key), !dark), ResolvedDesign::default());
+        }
+        for p in crate::themes::PRESETS.iter().filter(|p| !p.key.starts_with("winui-")) {
+            assert_eq!(ResolvedDesign::from_appearance(&preset(p.key), p.dark), ResolvedDesign::default(), "{}", p.key);
+        }
+        assert_eq!(ResolvedDesign::from_appearance(&Appearance::default(), true), ResolvedDesign::default());
+    }
+
+    #[test]
+    fn own_layout_and_colours_override_the_preset() {
+        let mut a = preset("winui-dark");
+        a.design = Some(DesignSpec {
+            surface: None,
+            layout: Some(DesignLayout { density: Density::Compact, radius: 10.0, ..Default::default() }),
+        });
+        let d = ResolvedDesign::from_appearance(&a, true);
+        // An own radius also drops the preset's overlay radius.
+        assert_eq!((d.radius, d.radius_lg, d.density), (10.0, 15.0, Density::Compact));
+        a.colors.insert("dark.bg".into(), "101010".into());
+        assert_eq!(ResolvedDesign::from_appearance(&a, true).tab_strip, None);
     }
 
     #[test]

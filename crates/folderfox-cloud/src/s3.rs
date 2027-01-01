@@ -799,6 +799,11 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
     Ok(())
 }
 
+// Ignored benchmarks, see docs/DEVELOPING.md.
+#[cfg(test)]
+#[path = "s3_bench.rs"]
+mod bench;
+
 #[cfg(test)]
 mod tests {
     use super::*;

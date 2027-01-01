@@ -169,7 +169,7 @@ Built-in languages are maintained in this repository:
 ## Community language catalog
 
 FolderFox includes a built-in online language catalog client in
-`src/lang_store.rs` for `kitsuneorg/folderfox-community` (`languages/`), mirroring the
+`crates/folderfox-services/src/lang_store.rs` for `kitsuneorg/folderfox-community` (`languages/`), mirroring the
 `theme_store`/`icon_store` trust model: user-initiated downloads only, HTTPS,
 size limits, SHA-256 verification before parsing, and atomic install into the
 local language folder.

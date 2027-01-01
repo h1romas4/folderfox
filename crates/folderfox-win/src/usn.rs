@@ -69,6 +69,10 @@ fn open_attr_handle(path: &Path) -> Option<OwnedHandle> {
 /// Queries the USN journal state of the volume containing `path`.
 pub fn query(path: &Path) -> Option<JournalPos> {
     let h = open_attr_handle(path)?;
+    query_handle(&h).ok()
+}
+
+fn query_handle(h: &OwnedHandle) -> windows::core::Result<JournalPos> {
     let mut jd = USN_JOURNAL_DATA_V0::default();
     let mut got = 0u32;
     unsafe {
@@ -82,9 +86,8 @@ pub fn query(path: &Path) -> Option<JournalPos> {
             Some(&mut got),
             None,
         )
-    }
-    .ok()?;
-    Some(JournalPos {
+    }?;
+    Ok(JournalPos {
         id: jd.UsnJournalID,
         first: jd.FirstUsn,
         next: jd.NextUsn,
@@ -103,17 +106,35 @@ pub fn file_id(path: &Path) -> Option<u64> {
 /// the volume of `volume_path` (no admin rights; `None` when it is gone or
 /// not accessible).
 pub fn path_of_id(volume_path: &Path, frn: u64) -> Option<std::path::PathBuf> {
+    resolve_id(volume_path, frn).ok().flatten()
+}
+
+/// Why a lookup gave no answer; asking again later may succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unresolved {
+    /// Closed to us, for a while or for good.
+    Denied,
+    /// A passing failure.
+    Failed,
+}
+
+/// [`path_of_id`] that tells a folder that has no path for us (deleted, not
+/// on a drive letter: `Ok(None)`) from one that cannot be asked about now.
+pub fn resolve_id(volume_path: &Path, frn: u64) -> Result<Option<std::path::PathBuf>, Unresolved> {
     use windows::Win32::Storage::FileSystem::{
         FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FileIdType, GetFinalPathNameByHandleW,
         OpenFileById,
     };
-    let hint = open_attr_handle(volume_path)?;
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
+    };
+    let hint = open_attr_handle(volume_path).ok_or(Unresolved::Failed)?;
     let desc = FILE_ID_DESCRIPTOR {
         dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
         Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: frn as i64 },
     };
-    let h = unsafe {
+    let opened = unsafe {
         OpenFileById(
             hint.0,
             &desc,
@@ -122,9 +143,20 @@ pub fn path_of_id(volume_path: &Path, frn: u64) -> Option<std::path::PathBuf> {
             None,
             FILE_FLAG_BACKUP_SEMANTICS,
         )
-    }
-    .ok()
-    .map(OwnedHandle)?;
+    };
+    let h = match opened {
+        Ok(h) => OwnedHandle(h),
+        // These answers do not change by asking again.
+        Err(e)
+            if [ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND]
+                .iter()
+                .any(|gone| e.code() == gone.to_hresult()) =>
+        {
+            return Ok(None);
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Err(Unresolved::Denied),
+        Err(_) => return Err(Unresolved::Failed),
+    };
     let mut buf = vec![0u16; 1024];
     let mut n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
     if n >= buf.len() {
@@ -132,26 +164,37 @@ pub fn path_of_id(volume_path: &Path, frn: u64) -> Option<std::path::PathBuf> {
         n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
     }
     if n == 0 || n >= buf.len() {
-        return None;
+        return Err(Unresolved::Failed);
     }
     let text = String::from_utf16_lossy(&buf[..n]);
     // "\\?\C:\dir" -> "C:\dir"; other forms (UNC, volumes without a
     // letter: "\\?\Volume{...}") are left out.
-    let plain = text.strip_prefix(r"\\?\")?;
+    let Some(plain) = text.strip_prefix(r"\\?\") else { return Ok(None) };
     let b = plain.as_bytes();
     if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
-        return None;
+        return Ok(None);
     }
-    Some(std::path::PathBuf::from(plain))
+    Ok(Some(std::path::PathBuf::from(plain)))
 }
 
-/// Returns `(changed_parent_frns, new_next_usn)` since `(journal_id, from_usn)`.
+/// Reference numbers read from the journal.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct JournalChanges {
+    /// Folders with any change inside (names or file contents).
+    pub all: HashSet<u64>,
+    /// Of those, folders where names changed.
+    pub named: HashSet<u64>,
+    /// Folders created or renamed into place.
+    pub moved_in: HashSet<u64>,
+}
+
+/// Returns what changed since `(journal_id, from_usn)` and the new next USN.
 pub fn changed_folders(
     path: &Path,
     journal_id: u64,
     from_usn: i64,
     max_folders: usize,
-) -> Result<(HashSet<u64>, i64), JournalGap> {
+) -> Result<(JournalChanges, i64), JournalGap> {
     let h = open_attr_handle(path).ok_or(JournalGap::Unreadable)?;
     let j = query(path).ok_or(JournalGap::Unreadable)?;
     if j.id != journal_id || from_usn < j.first || from_usn > j.next {
@@ -168,7 +211,7 @@ pub fn changed_folders(
         MaxMajorVersion: 2,
     };
     let mut buf = vec![0u8; 1024 * 1024];
-    let mut folders = HashSet::new();
+    let mut changes = JournalChanges::default();
     let mut at = from_usn;
 
     while at < j.next {
@@ -203,8 +246,14 @@ pub fn changed_folders(
                 break;
             }
             if rec.MajorVersion == 2 {
-                folders.insert(rec.ParentFileReferenceNumber);
-                if folders.len() > max_folders {
+                changes.all.insert(rec.ParentFileReferenceNumber);
+                if crate::usn_reason::names_changed(rec.Reason) {
+                    changes.named.insert(rec.ParentFileReferenceNumber);
+                }
+                if crate::usn_reason::folder_moved_in(rec.Reason, rec.FileAttributes) {
+                    changes.moved_in.insert(rec.FileReferenceNumber);
+                }
+                if changes.all.len() > max_folders || changes.moved_in.len() > max_folders {
                     return Err(JournalGap::Lost);
                 }
             }
@@ -216,7 +265,7 @@ pub fn changed_folders(
         at = next;
         req.StartUsn = next;
     }
-    Ok((folders, at))
+    Ok((changes, at))
 }
 
 #[cfg(test)]
@@ -228,15 +277,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("folderfox-usn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let Some(j) = query(&dir) else {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
+        // Skip only where the volume has no journal; any other failure is a bug.
+        let h = open_attr_handle(&dir).expect("open the temp folder");
+        let j = match query_handle(&h) {
+            Ok(j) => j,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                let none = crate::usn_reason::NO_JOURNAL.contains(&(e.code().0 as u32 & 0xFFFF));
+                assert!(none, "journal query failed: {e}");
+                return;
+            }
         };
         std::fs::write(dir.join("probe.txt"), b"ok").unwrap();
-        let (folders, next) = changed_folders(&dir, j.id, j.next, 100_000).unwrap();
+        std::fs::create_dir(dir.join("old")).unwrap();
+        std::fs::rename(dir.join("old"), dir.join("new")).unwrap();
+        let (changes, next) = changed_folders(&dir, j.id, j.next, 100_000).unwrap();
         assert!(next >= j.next);
-        if let Some(fid) = file_id(&dir) {
-            assert!(folders.contains(&fid));
+        assert!(changes.moved_in.contains(&file_id(&dir.join("new")).expect("folder id")));
+        {
+            let fid = file_id(&dir).expect("folder id");
+            assert!(changes.all.contains(&fid) && changes.named.contains(&fid));
             let back = path_of_id(&dir, fid).expect("path of the folder id");
             assert!(back.to_string_lossy().eq_ignore_ascii_case(&dir.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string()), "{back:?}");
         }

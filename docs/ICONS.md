@@ -61,6 +61,14 @@ references. The reader accepts up to 512 UI masks per pack, 16 KiB per SVG.
 Names use lowercase ASCII letters, digits and hyphens. See
 [the catalog list](https://github.com/kitsuneorg/folderfox-community/blob/main/scripts/ui-icons.txt).
 
+While a WinUI preset is selected, **Match file icons** (with no file pack and
+not **Built-in**) uses the bundled [Fluent System
+Icons](https://github.com/microsoft/fluentui-system-icons) (MIT, notice in
+`src/fluent_icons/LICENSE`): 20 px regular SVGs in `src/fluent_icons/`, mapped
+to the built-in names in `src/fluent_icons.rs`. To cover a new icon, add the SVG
+and its line there; names without one keep the built-in icon. The same masks
+replace the built-in file and folder drawings where those are shown.
+
 ## Linux freedesktop themes
 
 Search roots (`icon_fd::icon_roots`), in priority order:
@@ -182,7 +190,7 @@ instead of a strip.
 
 ## Community icon catalog
 
-FolderFox includes a built-in online icon catalog client in `src/icon_store.rs`
+FolderFox includes a built-in online icon catalog client in `crates/folderfox-services/src/icon_store.rs`
 for `kitsuneorg/folderfox-community` (`icons/`), mirroring the `theme_store` trust model:
 user-initiated downloads only, HTTPS, size limits, SHA-256 verification before
 opening an archive, and bounded safe extraction.

@@ -527,9 +527,7 @@ pub fn reset_all(cx: &mut App) {
 fn save(cx: &App) {
     let overrides = &cx.global::<Keymap>().overrides;
     let Some(path) = file() else { return };
-    if let Err(e) = crate::util::write_json_atomic(&path, overrides, false) {
-        eprintln!("saving keymap failed: {e}");
-    }
+    crate::util::write_json_later(&path, overrides);
 }
 
 /// The binding string of a pressed key ("ctrl-shift-n"), or None for a lone

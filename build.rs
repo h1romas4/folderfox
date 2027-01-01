@@ -3,10 +3,23 @@
 
 use std::path::{Path, PathBuf};
 
+/// Crates that hold code of the program itself: what they use is used directly.
+const PARTS: [&str; 6] = [
+    "folderfox-convert",
+    "folderfox-engine",
+    "folderfox-git",
+    "folderfox-index",
+    "folderfox-media",
+    "folderfox-services",
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    for part in PARTS {
+        println!("cargo:rerun-if-changed=crates/{part}/Cargo.toml");
+    }
     write_about();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -83,16 +96,68 @@ END
     embed_resource::compile(&out, embed_resource::NONE).manifest_optional().unwrap();
 }
 
-/// Direct dependencies (all `*dependencies` tables but dev/build) with the
-/// locked version and the license from the crate's own manifest. Best effort:
-/// anything not found is left empty, the build never fails here.
+/// Direct dependencies of the program and its `PARTS` (all `*dependencies`
+/// tables but dev/build) with the locked version and the license from the
+/// crate's own manifest. Best effort: anything not found is left empty, the
+/// build never fails here.
 fn write_about() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("about.rs");
-    let manifest = std::fs::read_to_string("Cargo.toml").unwrap_or_default();
     let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
 
-    // Crates not in this program: build/dev-only ones, other platforms'
-    // ones and optional ones whose feature is off.
+    // Cargo.lock packages: (name, version, source); the own block of a crate
+    // lists its dependencies as "name" or "name version" when ambiguous.
+    let mut locked: Vec<(String, String, String)> = Vec::new();
+    let mut direct: Vec<String> = Vec::new();
+    let root = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+    for block in lock.split("[[package]]").skip(1) {
+        let field = |k: &str| {
+            block.lines().find_map(|l| l.strip_prefix(&format!("{k} = \"")).map(|v| v.trim_end_matches('"').to_string()))
+        };
+        if let (Some(n), Some(v)) = (field("name"), field("version")) {
+            if (n == root || PARTS.contains(&n.as_str()))
+                && field("source").is_none()
+                && let Some(list) = block.split("dependencies = [").nth(1)
+            {
+                let list = list.split(']').next().unwrap_or("");
+                let manifest = if n == root { "Cargo.toml".to_string() } else { format!("crates/{n}/Cargo.toml") };
+                let skipped = not_in_program(&std::fs::read_to_string(manifest).unwrap_or_default());
+                let name_of = |dep: &str| dep.split(' ').next().unwrap_or_default().to_string();
+                direct.extend(
+                    list.split('"').skip(1).step_by(2).filter(|d| !skipped.contains(&name_of(d))).map(str::to_string),
+                );
+            }
+            locked.push((n, v, field("source").unwrap_or_default()));
+        }
+    }
+    let total = locked.len().saturating_sub(1);
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")));
+    let mut rows = Vec::new();
+    direct.sort();
+    direct.dedup();
+    for dep in &direct {
+        let mut parts = dep.split(' ');
+        let name = parts.next().unwrap_or_default();
+        let want = parts.next();
+        let Some((_, version, source)) =
+            locked.iter().find(|(n, v, _)| n == name && want.is_none_or(|w| w == v))
+        else {
+            continue;
+        };
+        let license = home.as_deref().and_then(|h| license_of(h, name, version, source)).unwrap_or_default();
+        rows.push(format!("    ({name:?}, {version:?}, {license:?}),"));
+    }
+    let code = format!(
+        "/// (crate, version, license) of every direct dependency.\npub const DEPS: &[(&str, &str, &str)] = &[\n{}\n];\n/// Packages in Cargo.lock (all platforms).\npub const TOTAL: usize = {total};\n",
+        rows.join("\n")
+    );
+    let _ = std::fs::write(out, code);
+}
+
+/// Dependencies of a manifest that are not in this program: build/dev-only ones,
+/// other platforms' ones and optional ones whose feature is off.
+fn not_in_program(manifest: &str) -> Vec<String> {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let unix = std::env::var_os("CARGO_CFG_UNIX").is_some();
     let section_on = |t: &str| {
@@ -147,53 +212,7 @@ fn write_about() {
             tooling.push(name);
         }
     }
-
-    // Cargo.lock packages: (name, version, source); the root's own block
-    // lists its dependencies as "name" or "name version" when ambiguous.
-    let mut locked: Vec<(String, String, String)> = Vec::new();
-    let mut root_deps: Vec<String> = Vec::new();
-    let root = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
-    for block in lock.split("[[package]]").skip(1) {
-        let field = |k: &str| {
-            block.lines().find_map(|l| l.strip_prefix(&format!("{k} = \"")).map(|v| v.trim_end_matches('"').to_string()))
-        };
-        if let (Some(n), Some(v)) = (field("name"), field("version")) {
-            if n == root
-                && field("source").is_none()
-                && let Some(list) = block.split("dependencies = [").nth(1)
-            {
-                let list = list.split(']').next().unwrap_or("");
-                root_deps = list.split('"').skip(1).step_by(2).map(str::to_string).collect();
-            }
-            locked.push((n, v, field("source").unwrap_or_default()));
-        }
-    }
-    let total = locked.len().saturating_sub(1);
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo")));
-    let mut rows = Vec::new();
-    root_deps.sort();
-    for dep in &root_deps {
-        let mut parts = dep.split(' ');
-        let name = parts.next().unwrap_or_default();
-        let want = parts.next();
-        if tooling.iter().any(|t| t == name) {
-            continue;
-        }
-        let Some((_, version, source)) =
-            locked.iter().find(|(n, v, _)| n == name && want.is_none_or(|w| w == v))
-        else {
-            continue;
-        };
-        let license = home.as_deref().and_then(|h| license_of(h, name, version, source)).unwrap_or_default();
-        rows.push(format!("    ({name:?}, {version:?}, {license:?}),"));
-    }
-    let code = format!(
-        "/// (crate, version, license) of every direct dependency.\npub const DEPS: &[(&str, &str, &str)] = &[\n{}\n];\n/// Packages in Cargo.lock (all platforms).\npub const TOTAL: usize = {total};\n",
-        rows.join("\n")
-    );
-    let _ = std::fs::write(out, code);
+    tooling
 }
 
 /// `license` of a crate from the registry sources or a git checkout.

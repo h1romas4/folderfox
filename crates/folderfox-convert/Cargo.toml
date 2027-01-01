@@ -1,0 +1,40 @@
+[package]
+name = "folderfox-convert"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[dependencies]
+folderfox-core = { path = "../folderfox-core" }
+folderfox-media = { path = "../folderfox-media" }
+craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-doc-binary = { git = "https://github.com/storytold/craft-libs", package = "craft-doc-binary", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-docx = { git = "https://github.com/storytold/craft-libs", package = "craft-docx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft-epub", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-html = { git = "https://github.com/storytold/craft-libs", package = "craft-html", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["flow"] }
+craft-markdown = { git = "https://github.com/storytold/craft-libs", package = "craft-markdown", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-odf = { git = "https://github.com/storytold/craft-libs", package = "craft-odf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["text"] }
+craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-rtf = { git = "https://github.com/storytold/craft-libs", package = "craft-rtf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["doc"] }
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", package = "craft-wordmodel", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
+image = { workspace = true, features = ["tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+moxcms = "0.9"
+png = "0.18"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }
+folderfox-media = { path = "../folderfox-media", features = ["test-util"] }

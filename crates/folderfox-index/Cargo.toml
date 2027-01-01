@@ -1,0 +1,32 @@
+[package]
+name = "folderfox-index"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[dependencies]
+crc32fast.workspace = true
+dirs = "7"
+folderfox-core = { path = "../folderfox-core" }
+memchr = "2"
+memmap2 = "0.9"
+notify = "9"
+ruzstd = "0.9.1"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+folderfox-win = { path = "../folderfox-win" }
+
+[dev-dependencies]
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }
+tempfile.workspace = true

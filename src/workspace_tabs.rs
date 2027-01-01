@@ -323,7 +323,7 @@ impl Workspace {
             if first_render.replace(false) {
                 input_focus.update(cx, |s, cx| s.focus(window, cx));
             }
-            d.title(tr("Переименовать вкладку"))
+            d.title(crate::ui::dialog_title(tr("Переименовать вкладку")))
                 .w(crate::ui::s(400.))
                 .on_ok(move |_, w, cx| {
                     let raw = input_dialog.read(cx).value().trim().to_string();
@@ -359,9 +359,7 @@ impl Workspace {
                         }),
                 )
                 .footer(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
+                crate::ui::Commands::default()
                         .child(
                             Button::new("tab-ren-cancel")
                                 .label(tr("Отмена"))
@@ -639,7 +637,10 @@ impl Workspace {
             theme.background,
             theme.secondary,
         );
-        let chrome = chrome_bg(toolbar_bg);
+        let chrome = chrome_bg(toolbar_bg, design.tab_strip);
+        // A preset's own strip is close to the hover colour: hover half-way to
+        // the active tab instead, so it never outshines it.
+        let tab_hover = if design.tab_strip.is_some() { toolbar_bg.opacity(0.5) } else { hover_bg.opacity(0.6) };
         let sheet = crate::glass::tab(cx);
         let gapped = pills || underlined;
         let layout = tab_strip_layout(window.viewport_size().width, self.tabs.len(), gapped);
@@ -807,7 +808,7 @@ impl Workspace {
                         let tip_ws = ws_handle.clone();
                         let tip_path = hover_path;
                         let tip_title = hover_title;
-                        d.hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
+                        d.hover(move |s| s.bg(tab_hover).text_color(fg))
                             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                                 if *over {
                                     this.prefetch_folder_summary(prefetch_path.clone(), cx);
@@ -981,7 +982,7 @@ impl Workspace {
                     })
                     .with_animation(
                         ("tab-in", tab.layout.first().entity_id()),
-                        Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
+                        Animation::new(crate::motion::slow()).with_easing(crate::motion::ease),
                         move |d, t| {
                             if t >= 1. {
                                 return d;

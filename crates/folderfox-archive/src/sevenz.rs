@@ -178,6 +178,12 @@ fn chunk_of(dict: u64) -> u64 {
     (dict * 2).max(8 << 20)
 }
 
+/// The piece each thread packs: smaller than [`chunk_of`] when there is too
+/// little data to keep all threads busy with full ones.
+fn chunk_for(total: u64, dict: u64, threads: u32) -> u64 {
+    total.div_ceil(u64::from(threads.max(1))).clamp(dict.max(1 << 20), chunk_of(dict))
+}
+
 /// More threads are not started when they would need more memory than this.
 const MEMORY: u64 = 2 << 30;
 
@@ -245,8 +251,35 @@ fn entry_of(src: &Path, name: &str) -> sevenz_rust2::ArchiveEntry {
     entry
 }
 
+/// Bytes of each sample of [`incompressible`].
+const SAMPLE: usize = 32 << 10;
+
+/// Data LZMA cannot shrink (photos, video, other archives): it would still run
+/// it at a few MB/s. Judged by packing a sample from the start and, for bigger
+/// files, one from the middle. Very small files are not worth a look, and an
+/// unreadable file is left to the packing to report.
+fn incompressible(path: &Path, len: u64) -> bool {
+    use std::io::{Read as _, Seek as _};
+    if len < 1024 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut buf = Vec::with_capacity(SAMPLE);
+    let mut at = vec![0];
+    if len >= 3 * SAMPLE as u64 {
+        at.push(len / 2);
+    }
+    at.into_iter().all(|offset| {
+        buf.clear();
+        file.seek(io::SeekFrom::Start(offset)).is_ok()
+            && (&mut file).take(SAMPLE as u64).read_to_end(&mut buf).is_ok_and(|n| n > 0)
+            && zstd::bulk::compress(&buf, 1).is_ok_and(|packed| packed.len() * 100 >= buf.len() * 97)
+    })
+}
+
 /// Writes the new archive `dest` from `plan` (file on disk, name inside; names
-/// of folders end in '/'). Files are packed in solid blocks by type. Stops with
+/// of folders end in '/'). Files are packed in solid blocks by type, those that
+/// do not compress are stored in blocks of their own. Stops with
 /// [`crate::CANCELLED`] when `obs` asks to. Returns the temp file actually
 /// created (it may carry a suffix when `dest` was already taken); on failure
 /// that temp file is removed.
@@ -283,52 +316,69 @@ pub fn create_observed(
                 files.push((src, name, len));
             }
         }
-        let total: u64 = files.iter().map(|f| f.2).sum();
+        // Files of one type next to each other compress better.
+        let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        files.sort_by_cached_key(|(_, name, _)| (ext(name), name.to_string()));
+        let (mut packed, mut stored) = (Vec::new(), Vec::new());
+        for file in files {
+            if obs.cancelled() {
+                return Err(crate::CANCELLED.into());
+            }
+            if how.level > 0 && incompressible(file.0, file.2) {
+                stored.push(file);
+            } else {
+                packed.push(file);
+            }
+        }
+        let total: u64 = packed.iter().map(|f| f.2).sum();
         let wanted = how.dict.unwrap_or_else(|| level_dict(how.level));
         // A dictionary larger than the data only costs memory.
         let dict = u64::from(wanted).min(total.max(1 << 16).next_power_of_two()) as u32;
 
-        let mut methods: Vec<EncoderConfiguration> = Vec::new();
-        if let Some(pw) = how.password.filter(|p| !p.is_empty()) {
-            let mut aes = AesEncoderOptions::new(sevenz_rust2::Password::from(pw));
-            // 2^19 rounds, as 7-Zip does; the library's 2^8 is quick to guess.
-            aes.num_cycles_power = 19;
-            methods.push(aes.into());
-        }
-        if how.level == 0 {
-            methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
-        } else {
-            let mut lzma = match threads_for(u64::from(dict)) {
-                1 => Lzma2Options::from_level(how.level),
-                n => Lzma2Options::from_level_mt(how.level, n, chunk_of(u64::from(dict))),
-            };
-            lzma.set_dictionary_size(dict);
-            methods.push(lzma.into());
-        }
-        w.set_content_methods(methods);
+        // A new set for each block: every block gets its own AES salt and IV.
+        let methods = |store: bool| {
+            let mut methods: Vec<EncoderConfiguration> = Vec::new();
+            if let Some(pw) = how.password.filter(|p| !p.is_empty()) {
+                let mut aes = AesEncoderOptions::new(sevenz_rust2::Password::from(pw));
+                // 2^19 rounds, as 7-Zip does; the library's 2^8 is quick to guess.
+                aes.num_cycles_power = 19;
+                methods.push(aes.into());
+            }
+            if store || how.level == 0 {
+                methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
+            } else {
+                let mut lzma = match threads_for(u64::from(dict)) {
+                    1 => Lzma2Options::from_level(how.level),
+                    n => Lzma2Options::from_level_mt(how.level, n, chunk_for(total, u64::from(dict), n)),
+                };
+                lzma.set_dictionary_size(dict);
+                methods.push(lzma.into());
+            }
+            methods
+        };
 
-        // Files of one type next to each other compress better.
-        let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
-        files.sort_by_cached_key(|(_, name, _)| (ext(name), name.to_string()));
         // One file is read by unpacking its block up to it: blocks stay small
         // enough to open a file from the archive quickly.
         let block = (u64::from(dict) * 4).max(64 << 20);
-        let mut rest = files.as_slice();
-        while !rest.is_empty() {
-            let mut size = 0u64;
-            let full = |f: &(&Path, &str, u64)| {
-                size = size.saturating_add(f.2);
-                size >= block
-            };
-            let n = rest.iter().position(full).map_or(rest.len(), |i| i + 1);
-            let (now, later) = rest.split_at(n);
-            rest = later;
-            let entries = now.iter().map(|(src, name, _)| entry_of(src, name)).collect();
-            let readers = now
-                .iter()
-                .map(|&(path, name, _)| LazyFile { path, name, file: None, done: false, obs }.into())
-                .collect::<Vec<sevenz_rust2::SourceReader<_>>>();
-            w.push_archive_entries(entries, readers).map_err(fail)?;
+        for (group, store) in [(&packed, false), (&stored, true)] {
+            let mut rest = group.as_slice();
+            while !rest.is_empty() {
+                let mut size = 0u64;
+                let full = |f: &(&Path, &str, u64)| {
+                    size = size.saturating_add(f.2);
+                    size >= block
+                };
+                let n = rest.iter().position(full).map_or(rest.len(), |i| i + 1);
+                let (now, later) = rest.split_at(n);
+                rest = later;
+                let entries = now.iter().map(|(src, name, _)| entry_of(src, name)).collect();
+                let readers = now
+                    .iter()
+                    .map(|&(path, name, _)| LazyFile { path, name, file: None, done: false, obs }.into())
+                    .collect::<Vec<sevenz_rust2::SourceReader<_>>>();
+                w.set_content_methods(methods(store));
+                w.push_archive_entries(entries, readers).map_err(fail)?;
+            }
         }
         let file = w.finish().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())
@@ -446,5 +496,66 @@ mod tests {
         assert_eq!(run(200_000).unwrap().len(), 200_000);
         let err = run(100_000).unwrap_err();
         assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "limit"), "{err}");
+    }
+
+    #[test]
+    fn little_data_is_cut_so_every_thread_gets_a_piece() {
+        let mib = 1u64 << 20;
+        assert_eq!(chunk_for(20 * mib, 8 * mib, 3), 8 * mib);
+        assert_eq!(chunk_for(36 * mib, 8 * mib, 3), 12 * mib);
+        assert_eq!(chunk_for(1000 * mib, 8 * mib, 3), chunk_of(8 * mib));
+    }
+
+    #[test]
+    fn incompressible_files_are_stored_and_come_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: Vec<u8> = b"folderfox ".iter().copied().cycle().take(200_000).collect();
+        // Xorshift: nothing for any packer to find.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let mut plan = Vec::new();
+        for (name, data) in [("a.txt", &text), ("b.jpg", &noise)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data).unwrap();
+            plan.push((path, name.to_string()));
+        }
+        assert!(!incompressible(&plan[0].0, 200_000));
+        assert!(incompressible(&plan[1].0, 200_000));
+        for (i, password) in [None, Some("pw")].into_iter().enumerate() {
+            let arc = create_observed(
+                &dir.path().join(format!("m{i}.7z")),
+                &plan,
+                Packing { level: 5, dict: None, password },
+                &crate::NoObserver,
+            )
+            .unwrap();
+            let size = std::fs::metadata(&arc).unwrap().len();
+            assert!((200_000..220_000).contains(&size), "size {size}");
+            let read = sevenz_rust2::Archive::read(
+                &mut std::fs::File::open(&arc).unwrap(),
+                &sevenz_rust2::Password::empty(),
+            )
+            .unwrap();
+            assert_eq!(read.blocks.len(), 2);
+            let pw = password.map_or_else(sevenz_rust2::Password::empty, sevenz_rust2::Password::from);
+            let mut got = std::collections::BTreeMap::new();
+            sevenz_rust2::ArchiveReader::new(std::fs::File::open(&arc).unwrap(), pw)
+                .unwrap()
+                .for_each_entries(|entry, reader| {
+                    let mut data = Vec::new();
+                    reader.read_to_end(&mut data)?;
+                    got.insert(entry.name.clone(), data);
+                    Ok(true)
+                })
+                .unwrap();
+            assert!(got["a.txt"] == text && got["b.jpg"] == noise);
+        }
     }
 }

@@ -252,7 +252,7 @@ impl RenamePlanCache {
 /// Batch rename (F2 with several items selected): a name pattern or a rename
 /// by example, find and replace (optionally regex), case, with a live preview.
 pub struct BatchRename {
-    items: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    items: Vec<RenameItem>,
     pattern: Entity<InputState>,
     find: Entity<InputState>,
     replace: Entity<InputState>,
@@ -270,8 +270,12 @@ pub struct BatchRename {
     _subs: Vec<Subscription>,
 }
 
+/// A selected file: its path, modification time and whether it is a folder,
+/// all taken from the listing so that typing a pattern never reads the disk.
+pub(super) type RenameItem = (PathBuf, Option<std::time::SystemTime>, bool);
+
 pub(super) fn build_rename_plan(
-    items: &[(PathBuf, Option<std::time::SystemTime>)],
+    items: &[RenameItem],
     pattern: &str,
     find: &str,
     replace: &str,
@@ -290,10 +294,10 @@ pub(super) fn build_rename_plan(
         None
     };
     let mut out = Vec::new();
-    for (i, (path, modified)) in items.iter().enumerate() {
+    for (i, (path, modified, is_dir)) in items.iter().enumerate() {
         let name = fs::display_name(path);
         let (stem, ext) = match name.rfind('.') {
-            Some(k) if k > 0 && !path.is_dir() => (&name[..k], &name[k..]),
+            Some(k) if k > 0 && !is_dir => (&name[..k], &name[k..]),
             _ => (&name[..], ""),
         };
         let mut new = TOKEN_RE
@@ -327,13 +331,15 @@ pub(super) fn build_rename_plan(
         };
         out.push((path.clone(), new));
     }
-    let error = validate_rename_targets(&out);
+    let error = validate_rename_targets(&out, true);
     (out, error)
 }
 
 /// Checks a planned list of new names for empty/invalid names, duplicates in a
 /// folder, and clashes with existing items that are not renamed in this batch.
-fn validate_rename_targets(out: &[(PathBuf, String)]) -> Option<String> {
+/// `skip_network` leaves network targets unchecked, for the preview on the
+/// window's thread; submitting checks them in the background.
+fn validate_rename_targets(out: &[(PathBuf, String)], skip_network: bool) -> Option<String> {
     let mut seen_by_dir: HashMap<Option<&Path>, HashSet<String>> = HashMap::new();
     let mut renamed_by_dir: HashMap<Option<&Path>, HashSet<String>> = HashMap::new();
     for (p, _) in out {
@@ -353,7 +359,10 @@ fn validate_rename_targets(out: &[(PathBuf, String)]) -> Option<String> {
         }
         let target = path.with_file_name(new);
         let is_source = renamed_by_dir.get(&dir).is_some_and(|s| s.contains(&key));
-        if !is_source && std::fs::symlink_metadata(&target).is_ok() {
+        if !is_source
+            && !(skip_network && fs::is_network(&target))
+            && std::fs::symlink_metadata(&target).is_ok()
+        {
             return Some(trf("«{}» уже существует", &[&new]));
         }
     }
@@ -362,7 +371,7 @@ fn validate_rename_targets(out: &[(PathBuf, String)]) -> Option<String> {
 
 impl BatchRename {
     pub(super) fn new(
-        items: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+        items: Vec<RenameItem>,
         pane: WeakEntity<FilePane>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -417,7 +426,7 @@ impl BatchRename {
             return None;
         }
         let second = (!example_1.trim().is_empty()).then(|| example_1.to_string());
-        let names: Vec<String> = self.items.iter().map(|(p, _)| fs::display_name(p)).collect();
+        let names: Vec<String> = self.items.iter().map(|(p, ..)| fs::display_name(p)).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         Some(folderfox_core::batch_rename::infer_from_example(
             &refs,
@@ -443,7 +452,7 @@ impl BatchRename {
             let plan = self
                 .items
                 .iter()
-                .map(|(path, _)| (path.clone(), fs::display_name(path)))
+                .map(|(path, ..)| (path.clone(), fs::display_name(path)))
                 .collect();
             return CachedRenamePlan { plan, error: None, confidence: None };
         };
@@ -451,9 +460,9 @@ impl BatchRename {
             .items
             .iter()
             .zip(&predictions)
-            .map(|((path, _), prediction)| (path.clone(), prediction.new_name.clone()))
+            .map(|((path, ..), prediction)| (path.clone(), prediction.new_name.clone()))
             .collect();
-        let error = validate_rename_targets(&plan);
+        let error = validate_rename_targets(&plan, true);
         let confidence = Some(predictions.into_iter().map(|p| p.confident).collect());
         CachedRenamePlan { plan, error, confidence }
     }
@@ -483,6 +492,7 @@ impl BatchRename {
             window.push_notification(crate::i18n::say(&e), cx);
             return;
         }
+        let full = plan.plan.clone();
         let todo: Vec<(PathBuf, String)> =
             plan.plan.into_iter().filter(|(p, new)| fs::display_name(p) != *new).collect();
         if todo.is_empty() {
@@ -497,6 +507,10 @@ impl BatchRename {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    // The preview does not look for clashes on the network.
+                    if let Some(e) = validate_rename_targets(&full, false) {
+                        return RenameOutcome { error: Some(e), ..Default::default() };
+                    }
                     let _guard = ActiveBatchRenameGuard::enter();
                     run_batch_rename(&todo)
                 })
@@ -573,9 +587,9 @@ impl Render for BatchRename {
         let toggle = |id: &'static str, label: &'static str, on: bool| {
             Button::new(id).xsmall().label(label).selected(on).when(!on, |b| b.ghost())
         };
-        let first_name = self.items.first().map(|(path, _)| fs::display_name(path));
+        let first_name = self.items.first().map(|(path, ..)| fs::display_name(path));
         let second_name = if self.items.len() >= 2 {
-            self.items.get(1).map(|(path, _)| fs::display_name(path))
+            self.items.get(1).map(|(path, ..)| fs::display_name(path))
         } else {
             None
         };

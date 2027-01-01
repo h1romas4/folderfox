@@ -195,6 +195,23 @@ pub fn is_rotational_path(path: &Path) -> bool {
     }
 }
 
+/// True for a location parallel reads do not speed up: a rotational volume, a
+/// mapped network drive or a UNC share.
+pub fn is_slow_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) => {
+                let letter = char::from(c.to_ascii_uppercase());
+                matches!(probe_drive(letter), Drive::Hdd | Drive::Network)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn batch_workers(jobs: &[CopyJob]) -> usize {
     use std::path::{Component, Prefix};
     // Cache per batch so remapped drives are detected on the next transfer.
@@ -219,6 +236,56 @@ fn batch_workers(jobs: &[CopyJob]) -> usize {
     }
     kind.workers(std::thread::available_parallelism().map_or(4, |n| n.get()))
         .min(jobs.len())
+}
+
+/// Copies one file to a new `dst` (never over an existing one) with
+/// `CopyFile2`. `progress` gets the bytes transferred so far; it may block to
+/// pause, and returning `false` cancels and removes the partial copy. Alternate
+/// streams and attributes are copied, the security descriptor is not.
+pub fn copy_new(src: &Path, dst: &Path, unbuffered: bool, progress: &dyn Fn(u64) -> bool) -> std::io::Result<()> {
+    struct Ctx<'a> {
+        progress: &'a dyn Fn(u64) -> bool,
+        total: std::cell::Cell<u64>,
+    }
+    unsafe extern "system" fn callback(
+        msg: *const COPYFILE2_MESSAGE,
+        ctx: *const std::ffi::c_void,
+    ) -> COPYFILE2_MESSAGE_ACTION {
+        if msg.is_null() || ctx.is_null() {
+            return COPYFILE2_PROGRESS_CONTINUE;
+        }
+        // SAFETY: both pointers come from `CopyFile2` and the `Ctx` below.
+        let (message, ctx) = unsafe { (&*msg, &*ctx.cast::<Ctx<'_>>()) };
+        if message.Type == COPYFILE2_CALLBACK_CHUNK_FINISHED {
+            // SAFETY: the union member matches the message type.
+            ctx.total.set(unsafe { message.Info.ChunkFinished.uliTotalBytesTransferred });
+        }
+        if (ctx.progress)(ctx.total.get()) { COPYFILE2_PROGRESS_CONTINUE } else { COPYFILE2_PROGRESS_CANCEL }
+    }
+    let ctx = Ctx { progress, total: std::cell::Cell::new(0) };
+    let mut flags = COPY_FILE_FAIL_IF_EXISTS;
+    if unbuffered {
+        flags |= COPY_FILE_NO_BUFFERING;
+    }
+    let params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: flags,
+        pfCancel: std::ptr::null_mut(),
+        pProgressRoutine: Some(callback),
+        pvCallbackContext: (&raw const ctx).cast_mut().cast(),
+    };
+    let src = long_path(src);
+    let dst = long_path(dst);
+    // SAFETY: the paths, parameters and context live through the synchronous call.
+    unsafe { CopyFile2(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()), Some(&params)) }.map_err(|e| {
+        let code = e.code().0 as u32;
+        // HRESULT_FROM_WIN32 keeps the Win32 code in the low word.
+        if code >> 16 == 0x8007 {
+            std::io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+        } else {
+            std::io::Error::other(e.message())
+        }
+    })
 }
 
 /// Executes a batch of planned file copies/moves in parallel using `CopyFile2`.

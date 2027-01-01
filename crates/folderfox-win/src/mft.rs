@@ -1,6 +1,7 @@
-//! Direct NTFS Master File Table (MFT) enumerator.
+//! NTFS volumes for the Master File Table build.
 //!
-//! Reads `FSCTL_ENUM_USN_DATA` on local fixed NTFS volumes (`\\.\C:`, `\\.\D:`, ...)
+//! [`open_raw`] gives the bytes of a volume, which the index parses itself
+//! (`folderfox-index`, `ntfs_scan`). The fallback reads `FSCTL_ENUM_USN_DATA` on local fixed NTFS volumes (`\\.\C:`, `\\.\D:`, ...)
 //! to build the initial name index in ~1–3 seconds (run via one-shot UAC
 //! `folderfox --mft-build`).
 
@@ -54,6 +55,18 @@ fn open_volume(drive: char) -> Result<OwnedHandle, String> {
     }
     .map(OwnedHandle)
     .map_err(|e| format!("{path}: {e}"))
+}
+
+/// Writes the cached changes of `drive` to the disk (needs admin rights).
+pub fn flush_volume(drive: char) -> std::io::Result<()> {
+    let volume = format!("\\\\.\\{}:", drive.to_ascii_uppercase());
+    std::fs::OpenOptions::new().read(true).write(true).open(volume)?.sync_all()
+}
+
+/// The volume of `drive` for reading its bytes (needs admin rights). An
+/// unlocked BitLocker volume reads decrypted; a locked one fails.
+pub fn open_raw(drive: char) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(format!("\\\\.\\{}:", drive.to_ascii_uppercase()))
 }
 
 /// Returns uppercase drive letters of all local fixed NTFS volumes (e.g. `['C', 'D', 'F']`).
@@ -171,7 +184,14 @@ impl MftVolume {
                     None,
                 )
             };
-            if ok.is_err() || got <= 8 {
+            if let Err(e) = ok {
+                // Anything but the end would publish a truncated index.
+                if crate::usn_reason::enumeration_ended(e.code().0 as u32 & 0xFFFF) {
+                    break;
+                }
+                return Err(format!("FSCTL_ENUM_USN_DATA: {e}"));
+            }
+            if got < 8 {
                 break;
             }
             let next_frn = u64::from_le_bytes(buf[..8].try_into().unwrap());

@@ -265,57 +265,7 @@ fn expand_args(args: &[String], app: &DesktopApp, files: &[PathBuf]) -> Vec<OsSt
 
 // ---- MIME -----------------------------------------------------------------
 
-pub(crate) fn ext_mime(ext: &str) -> Option<&'static str> {
-    Some(match ext.to_ascii_lowercase().as_str() {
-        "txt" | "log" | "md" | "ini" | "cfg" | "conf" => "text/plain",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "csv" => "text/csv",
-        "xml" => "application/xml",
-        "json" => "application/json",
-        "js" => "text/javascript",
-        "rs" => "text/rust",
-        "py" => "text/x-python",
-        "c" => "text/x-csrc",
-        "h" => "text/x-chdr",
-        "cpp" | "cc" => "text/x-c++src",
-        "java" => "text/x-java",
-        "sh" => "application/x-shellscript",
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "tif" | "tiff" => "image/tiff",
-        "avif" => "image/avif",
-        "jxl" => "image/jxl",
-        "jp2" => "image/jp2",
-        "mp3" => "audio/mpeg",
-        "flac" => "audio/flac",
-        "ogg" | "oga" | "opus" => "audio/ogg",
-        "wav" => "audio/x-wav",
-        "m4a" => "audio/mp4",
-        "mp4" | "m4v" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "mov" => "video/quicktime",
-        "zip" => "application/zip",
-        "7z" => "application/x-7z-compressed",
-        "tar" => "application/x-tar",
-        "gz" => "application/gzip",
-        "xz" => "application/x-xz",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "odt" => "application/vnd.oasis.opendocument.text",
-        "epub" => "application/epub+zip",
-        _ => return None,
-    })
-}
+pub(crate) use folderfox_core::mime::ext_mime;
 
 /// MIME type of a file: `xdg-mime` (2 s limit), else by extension. Results are
 /// cached per path and mtime (content sniffing differs between files).
@@ -565,13 +515,44 @@ fn ranked(db: &Db, mime: &str) -> Vec<DesktopApp> {
     out
 }
 
+#[cfg(target_os = "macos")]
+/// Ask Launch Services which bundles handle this particular document. Pass
+/// the absolute bundle path back to open(1), even for duplicate app names.
+fn launch_services_apps(path: &Path) -> Vec<DesktopApp> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSURL;
+    objc2::rc::autoreleasepool(|_| {
+        let Some(url) = NSURL::from_file_path(path) else {
+            return Vec::new();
+        };
+        let apps = NSWorkspace::sharedWorkspace().URLsForApplicationsToOpenURL(&url);
+        apps.iter()
+            .filter_map(|url| {
+                let path = url.to_file_path()?;
+                if !path.is_absolute() || !path.extension()?.eq_ignore_ascii_case("app") {
+                    return None;
+                }
+                Some(DesktopApp {
+                    id: path.to_str()?.to_owned(),
+                    name: path.file_stem()?.to_str()?.to_owned(),
+                    path,
+                    exec: String::new(),
+                    mime: Vec::new(),
+                    terminal: false,
+                    icon: String::new(),
+                })
+            })
+            .collect()
+    })
+}
+
 /// Applications that can open `path`, best first. May run `xdg-mime`; call
 /// from a background thread.
 pub fn apps_for(path: &Path) -> Vec<DesktopApp> {
     #[cfg(windows)]
     return registered(&extension(path));
     #[cfg(target_os = "macos")]
-    return crate::macos::apps_for(path);
+    return launch_services_apps(path);
     #[cfg(all(not(windows), not(target_os = "macos")))]
     apps_for_mime(&mime_of(path))
 }

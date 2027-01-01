@@ -17,12 +17,15 @@ use windows::core::{PCWSTR, PWSTR};
 use crate::localized::{expand_env, resolve_indirect};
 use crate::wide::{from_wide, wide};
 
+// The online-only test lives in core, for code that cannot depend on this crate.
+pub use folderfox_core::cloud_attr::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, is_cloud_placeholder,
+    is_placeholder_path,
+};
+
 // Windows Cloud Files placeholder & pin attributes.
-pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
-pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
 pub const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
-pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
 /// Sync state of an item inside a Windows Cloud Files sync root (OneDrive, etc.),
 /// decoded purely from Win32 file attributes without triggering cloud recall.
@@ -68,23 +71,6 @@ pub fn cloud_sync_state_in_root(win32_attrs: u32, reparse_tag: u32, in_sync_root
 /// Classifies `win32_attrs` into [`CloudSyncState`] without triggering recall.
 pub fn cloud_sync_state(win32_attrs: u32) -> CloudSyncState {
     cloud_sync_state_in_root(win32_attrs, 0, false)
-}
-
-/// True when reading file contents would trigger an unwanted cloud download
-/// (OneDrive / Proton Drive / iCloud / Dropbox online-only placeholder).
-pub fn is_cloud_placeholder(win32_attrs: u32) -> bool {
-    win32_attrs
-        & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-        != 0
-}
-
-/// Checks via `symlink_metadata` (never triggers recall) whether `path` is an
-/// online-only cloud placeholder.
-pub fn is_placeholder_path(path: &Path) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    std::fs::symlink_metadata(path)
-        .map(|m| is_cloud_placeholder(m.file_attributes()))
-        .unwrap_or(false)
 }
 
 // Windows Cloud Files API (`CfSetPinState`) pin state and flag values.

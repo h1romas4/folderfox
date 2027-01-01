@@ -1,0 +1,24 @@
+[package]
+name = "folderfox-git"
+version = "0.11.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lints.clippy]
+string_slice = "warn"
+disallowed_methods = "deny"
+
+[features]
+# Repositories for the tests of the app (`gitcmd::submodule_trap`); only ever
+# enabled from dev-dependencies.
+test-util = ["dep:tempfile"]
+
+[dependencies]
+folderfox-core = { path = "../folderfox-core" }
+tempfile = { workspace = true, optional = true }
+
+[dev-dependencies]
+folderfox-core = { path = "../folderfox-core", features = ["test-util"] }
+tempfile.workspace = true

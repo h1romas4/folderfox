@@ -154,6 +154,7 @@ impl ParentColumns {
         let (active, hover, muted, primary) =
             (theme.list_active, theme.list_hover, theme.muted_foreground, theme.primary);
         let extensions = General::get(cx).show_extensions;
+        let row_h = ROW_H * crate::design::resolve::ResolvedDesign::get(cx).row_height_scale;
         range
             .filter_map(|i| {
                 let e = col.items.get(i)?;
@@ -171,7 +172,7 @@ impl ParentColumns {
                     h_flex()
                         .id(("parent-row", i))
                         .w_full()
-                        .h(crate::ui::s(ROW_H))
+                        .h(crate::ui::s(row_h))
                         .px_2()
                         .gap_2()
                         .rounded_sm()

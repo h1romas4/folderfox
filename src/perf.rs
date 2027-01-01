@@ -2,29 +2,22 @@
 //! per second, time spent building the window's element tree, `fs::list_dir`
 //! calls per second and the memory in use. Counting is cheap and always on;
 //! only the dev build shows it.
+//!
+//! In every build `FOLDERFOX_PERF_LOG=1` also logs how long operations took
+//! (`span`). Those lines hold no names, paths or addresses.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static LIST_DIRS: AtomicU64 = AtomicU64::new(0);
+use folderfox_core::perf::log_enabled;
+pub use folderfox_core::perf::*;
 
 /// FOLDERFOX_PERF_SPIN: "pane" (the active pane asks for every frame, as row
 /// hover does) or any other value (the whole window). Read once.
 pub fn spin() -> Option<&'static str> {
     static SPIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SPIN.get_or_init(|| std::env::var("FOLDERFOX_PERF_SPIN").ok()).as_deref()
-}
-
-fn log_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FOLDERFOX_PERF_LOG").is_some())
-}
-
-/// Called by `fs::list_dir`.
-pub fn count_list_dir() {
-    LIST_DIRS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -82,7 +75,7 @@ pub fn frame() -> FrameGuard {
         while s.frames.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
             s.frames.pop_front();
         }
-        let calls = LIST_DIRS.load(Ordering::Relaxed);
+        let calls = list_dir_count();
         match s.rate_mark {
             Some((at, n)) if now.duration_since(at) >= Duration::from_secs(1) => {
                 s.rate = (calls - n) as f64 / now.duration_since(at).as_secs_f64();
@@ -212,9 +205,9 @@ mod tests {
 
     #[test]
     fn counts_frames_and_calls() {
-        let before = LIST_DIRS.load(Ordering::Relaxed);
+        let before = list_dir_count();
         count_list_dir();
-        assert!(LIST_DIRS.load(Ordering::Relaxed) > before);
+        assert!(list_dir_count() > before);
         drop(frame());
         drop(frame());
         let text = badge();

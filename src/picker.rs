@@ -803,7 +803,7 @@ fn ask_overwrite(text: String, window: &mut Window, cx: &mut App, answer: impl F
     window.open_centered(cx, move |dialog, _, _| {
         let (yes, no, esc, closed) = (answer.clone(), answer.clone(), answer.clone(), answer.clone());
         dialog
-            .title(tr("Файл уже существует"))
+            .title(crate::ui::dialog_title(tr("Файл уже существует")))
             .w(crate::ui::s(480.))
             .close_button(false)
             .overlay_closable(false)
@@ -816,9 +816,7 @@ fn ask_overwrite(text: String, window: &mut Window, cx: &mut App, answer: impl F
             .on_close(move |_, _, cx| closed(false, cx))
             .child(text.clone())
             .footer(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
+                crate::ui::Commands::default()
                     .child(Button::new("ow-no").small().label(tr("Отмена")).on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         no(false, cx);
@@ -1059,6 +1057,7 @@ fn run_request(req: PickRequest) -> i32 {
         .detach();
         cx.activate(true);
     });
+    crate::settings::flush_general_save();
     0
 }
 

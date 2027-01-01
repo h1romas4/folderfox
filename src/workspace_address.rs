@@ -414,7 +414,7 @@ impl Workspace {
                                 if crate::picker::try_activate(vec![p.clone()], window, cx) {
                                     return;
                                 }
-                                ops::open_reporting(p, window, cx);
+                                crate::ops_ui::open_reporting(p, window, cx);
                                 let pane = ws.pane().clone();
                                 pane.update(cx, |pane, cx| pane.focus(window, cx));
                             }

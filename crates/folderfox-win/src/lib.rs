@@ -21,6 +21,8 @@ mod copy_workers;
 #[cfg(windows)]
 pub mod fastdelete;
 #[cfg(windows)]
+pub mod identity;
+#[cfg(windows)]
 pub mod journal;
 #[cfg(windows)]
 pub mod localized;
@@ -54,6 +56,7 @@ pub mod toast;
 pub mod tray;
 #[cfg(windows)]
 pub mod usn;
+pub mod usn_reason;
 #[cfg(windows)]
 pub mod vault;
 #[cfg(windows)]
@@ -65,6 +68,8 @@ pub mod wallpaper;
 pub mod wide;
 #[cfg(windows)]
 pub mod win_extras;
+#[cfg(windows)]
+pub mod winutil;
 
 #[cfg(not(windows))]
 pub mod win_extras {

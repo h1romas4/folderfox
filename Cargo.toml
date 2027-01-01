@@ -3,6 +3,16 @@ resolver = "3"
 members = [
     ".",
     "crates/folderfox-core",
+    "crates/folderfox-theme",
+    "crates/folderfox-index",
+    "crates/folderfox-engine",
+    "crates/folderfox-git",
+    "crates/folderfox-media",
+    "crates/folderfox-convert",
+    "crates/folderfox-services",
+    "crates/folderfox-shell",
+    "crates/folderfox-ui",
+    "crates/folderfox-panels",
     "crates/folderfox-archive",
     "crates/folderfox-win",
     "crates/folderfox-dialog",
@@ -15,13 +25,42 @@ members = [
     "plugins/semantic",
 ]
 # Standalone workspace: `deckcraft` -> `craft-i18n` pins `icu_locale_core ~2.3`,
-# while `gpui-kit 1.1` -> `gpui-fast` requires `icu_locale_core ^2.4`.
+# while `gpui-kit` -> `gpui-fast` requires `icu_locale_core ^2.4`.
 exclude = ["crates/folderfox-preview-worker"]
+
+[workspace.package]
+# Highest `rust-version` among the locked dependencies.
+rust-version = "1.95"
+
+# Versions shared by the members. The preview worker is its own workspace
+# and keeps its versions in step by hand.
+[workspace.dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1"
+embed-resource = "3"
+flate2 = { version = "1.2", features = ["zlib-rs"] }
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+libc = "0.2"
+quick-xml = "0.43"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = "1.0.229"
+serde_json = "1.0.157"
+sha2 = "0.11"
+tar = "0.4.46"
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+windows = "0.101"
+windows-core = "0.101"
+zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [package]
 name = "folderfox"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
 default-run = "folderfox"
@@ -35,74 +74,39 @@ name = "folderfox-look"
 path = "src/bin/folderfox_look.rs"
 
 [dependencies]
-tempfile = "3"
-memchr = "2"
-zeroize = "1"
+tempfile.workspace = true
 folderfox-core = { path = "crates/folderfox-core" }
+folderfox-engine = { path = "crates/folderfox-engine" }
+folderfox-index = { path = "crates/folderfox-index" }
 folderfox-archive = { path = "crates/folderfox-archive" }
+folderfox-git = { path = "crates/folderfox-git" }
+folderfox-media = { path = "crates/folderfox-media" }
+folderfox-convert = { path = "crates/folderfox-convert" }
+folderfox-services = { path = "crates/folderfox-services" }
+folderfox-shell = { path = "crates/folderfox-shell" }
+folderfox-ui = { path = "crates/folderfox-ui" }
+folderfox-theme = { path = "crates/folderfox-theme" }
+folderfox-panels = { path = "crates/folderfox-panels" }
 folderfox-cloud = { path = "crates/folderfox-cloud" }
-craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
-# Format conversion backend (src/convert_craft.rs).
-craft-wordmodel = { git = "https://github.com/storytold/craft-libs", package = "craft-wordmodel", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-docx = { git = "https://github.com/storytold/craft-libs", package = "craft-docx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-markdown = { git = "https://github.com/storytold/craft-libs", package = "craft-markdown", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-html = { git = "https://github.com/storytold/craft-libs", package = "craft-html", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["flow"] }
-craft-rtf = { git = "https://github.com/storytold/craft-libs", package = "craft-rtf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["doc"] }
-craft-odf = { git = "https://github.com/storytold/craft-libs", package = "craft-odf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["text"] }
-craft-doc-binary = { git = "https://github.com/storytold/craft-libs", package = "craft-doc-binary", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft-epub", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
-craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["metadata"] }
-craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
 folderfox-localsend = { path = "crates/folderfox-localsend" }
-folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
 folderfox-plugin = { path = "crates/folderfox-plugin" }
-libloading = "0.9"
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-kit.workspace = true
 notify = "9"
 futures = "0.3"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono.workspace = true
 dirs = "7"
-regex = "1"
-# 3D model preview.
-stl_io = "0.11"
-tobj = "4"
-gltf = { version = "1", default-features = false, features = ["import", "utils"] }
-quick-xml = "0.42"
+regex.workspace = true
+rayon = "1"
+quick-xml.workspace = true
 # Same major as GPUI's, for RenderImage frames.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
-# More picture formats (src/photo_codecs.rs). No assembler code anywhere: it
-# would need NASM on every build machine.
-jxl-oxide = { version = "0.12", features = ["image"] }
-zune-jpegxl = "0.5"
-zune-core = "0.5"
-hayro-jpeg2000 = "0.6"
-avif-parse = "2.1"
-ravif = { version = "0.13", default-features = false, features = ["threading"] }
-libwebp-sys = "0.14"
-moxcms = "0.9"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.157"
-ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-minisign-verify = "0.3"
-# Linux self-update: reads the signed .tar.gz release package in memory.
-tar = "0.4.46"
-flate2 = "1.1.11"
-# Reads signed update packages (already in the tree via folderfox-archive).
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-sha2 = "0.11"
-# Preview: SVG (heavy PDF/Office/Figma/PSD/STEP/syntect decoders live in folderfox-preview-worker).
+image = { workspace = true, features = ["tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# Theme archives (already in the tree via folderfox-archive).
+zip.workspace = true
+sha2.workspace = true
+# SVG icons (preview readers live in folderfox-media and folderfox-preview-worker).
 resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
-# Lightweight format readers (src/viewers).
-pelite = "0.10"
-lofty = "0.26"
-ab_glyph = "0.2"
-ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
-ruzstd = "0.9.1"
-md-5 = "0.11"
 png = "0.18"
 # Optional: profiling (Tracy) and heap profiling (dhat); see docs/DEVELOPING.md.
 profiling = { version = "1", optional = true }
@@ -110,32 +114,25 @@ dhat = { version = "0.3", optional = true }
 
 [features]
 # Test-data generator (`folderfox --test-data`); not for releases.
-dev = []
+dev = ["folderfox-theme/dev"]
 # Zones for the Tracy profiler.
-profile = ["dep:profiling", "profiling/profile-with-tracy"]
+profile = ["dep:profiling", "profiling/profile-with-tracy", "folderfox-engine/profile"]
 # Heap profile written to dhat-heap.json on exit.
 dhat-heap = ["dep:dhat"]
 
 # Simulated windows and clicks for UI tests; never part of a release build.
 [dev-dependencies]
-# Signing packages in the tests of the plugins.
-base64 = "0.22"
-blake2 = "0.11"
-ed25519-dalek = "3"
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "test-support"] }
+folderfox-core = { path = "crates/folderfox-core", features = ["test-util"] }
+folderfox-engine = { path = "crates/folderfox-engine", features = ["test-util"] }
+folderfox-git = { path = "crates/folderfox-git", features = ["test-util"] }
+folderfox-media = { path = "crates/folderfox-media", features = ["test-util"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-# xdg-desktop-portal FileChooser backend (`folderfox --portal`), Linux only.
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = "6"
-# Clipboard owner serving several MIME types at once (`folderfox --clipboard-serve`).
-wl-clipboard-rs = "0.9"
-x11rb = "0.14"
+libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Finder Trash, file URLs on the pasteboard and profile secrets in Keychain.
+# Applications for a file (Launch Services) and the look of the system.
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std", "NSArray", "NSData", "NSEnumerator", "NSError", "NSFileManager", "NSString", "NSURL",
@@ -143,7 +140,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace",
 ] }
-security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
 folderfox-win = { path = "crates/folderfox-win" }
@@ -151,20 +147,18 @@ folderfox-dialog = { path = "crates/folderfox-dialog" }
 # The GPUI window's HWND, to parent Explorer preview handlers to it.
 raw-window-handle = "0.6"
 # The `implement` macro (own COM objects: the OLE drop source) refers to it by name.
-windows-core = "0.101"
-windows = { version = "0.101", features = [
+windows-core.workspace = true
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WNet",
-    "Win32_Networking_NetworkListManager",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
-    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -225,4 +219,4 @@ opt-level = "s"
 opt-level = "s"
 
 [build-dependencies]
-embed-resource = "3"
+embed-resource.workspace = true

@@ -52,6 +52,8 @@
   </tr>
 </table>
 
+**В FolderFox 0.11.0** появились светлая и тёмная темы WinUI. В разделе **Настройки → Поиск** можно включить быстрый индекс. Он сортирует все совпадения по размеру или дате до ограничения списка результатов. Размеры и даты берутся из последнего сканирования.
+
 ## Зачем FolderFox
 
 - **Интерфейс никогда не зависает.** Чтение папок, сортировка, иконки, миниатюры, индексация диска, Git и копирование файлов работают вне UI-потока. Медленная сетевая папка или каталог на 100 000 файлов не блокируют окно.
@@ -256,8 +258,8 @@ cargo build --release --locked --manifest-path crates/folderfox-preview-worker/C
 <details>
 <summary>Устройство кода и выпуск релизов</summary>
 
-- **Крейты workspace (`crates/`):** `folderfox-core` (доменная логика), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` и `folderfox-preview-protocol` (изолированный воркер декодеров), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
-- **Основной крейт (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
+- **Крейты workspace (`crates/`):** `folderfox-core` (доменная логика), `folderfox-index` (индекс имён файлов), `folderfox-engine` (файловые системы, архивы, очередь операций, отмена, облака), `folderfox-git` (защищённый вызов git и данные репозитория), `folderfox-media` (чтение форматов, клиент процесса предпросмотра, фотокодеки, 3D-модели, поиск текста в файлах), `folderfox-convert` (конвертация файлов), `folderfox-services` (плагины, загрузки, обновления, каталоги, файл настроек, отчёт о проблеме), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` и `folderfox-preview-protocol` (изолированный воркер декодеров), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
+- **Основной крейт (`src/`):** `main.rs`, `workspace.rs`, `pane.rs`, `preview.rs`, `git_ui.rs`, `disk_usage.rs`, `settings.rs`, `themes.rs`.
 - **Релизы:** поднять `version` в корневом `Cargo.toml`, всех крейтах workspace и отдельном `crates/folderfox-preview-worker/Cargo.toml`, обновить манифесты в `packaging/` (Flatpak, Nix, Winget, AppStream), добавить раздел `## [X.Y.Z]` в `CHANGELOG.md` / `CHANGELOG.ru.md`, закоммитить и выполнить `git tag vX.Y.Z && git push origin vX.Y.Z`. CI проверит совпадение тега с версией и опубликует сборки Windows и Linux с контрольными суммами SHA-256 и аттестациями сборки GitHub.
 
 </details>
@@ -301,3 +303,6 @@ SHA-256 и аттестациями происхождения сборки GitH
 ## Лицензия
 
 [MIT](LICENSE)
+
+Темы WinUI включают значки Fluent System Icons, Copyright (c) 2020 Microsoft
+Corporation, [MIT](src/fluent_icons/LICENSE).
