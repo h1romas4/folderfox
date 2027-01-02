@@ -119,6 +119,7 @@ dev = ["folderfox-theme/dev"]
 profile = ["dep:profiling", "profiling/profile-with-tracy", "folderfox-engine/profile"]
 # Heap profile written to dhat-heap.json on exit.
 dhat-heap = ["dep:dhat"]
+gstreamer-playback = ["folderfox-services/gstreamer-playback"]
 
 # Simulated windows and clicks for UI tests; never part of a release build.
 [dev-dependencies]
@@ -126,6 +127,7 @@ folderfox-core = { path = "crates/folderfox-core", features = ["test-util"] }
 folderfox-engine = { path = "crates/folderfox-engine", features = ["test-util"] }
 folderfox-git = { path = "crates/folderfox-git", features = ["test-util"] }
 folderfox-media = { path = "crates/folderfox-media", features = ["test-util"] }
+folderfox-services = { path = "crates/folderfox-services", features = ["test-util"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]

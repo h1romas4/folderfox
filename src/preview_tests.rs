@@ -5,6 +5,93 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    fn plugin_cover_is_loaded_only_for_chipstream_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("song.vgm");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+            .save(dir.path().join("cover.png"))
+            .unwrap();
+        assert!(plugin_preview_cover(&track, Some(folderfox_plugin::PreviewPlayback::Chipstream)).unwrap().is_some());
+        assert!(plugin_preview_cover(&track, None).unwrap().is_none());
+        assert!(plugin_preview_cover(&track, Some(folderfox_plugin::PreviewPlayback::Unknown)).unwrap().is_none());
+    }
+
+    #[gpui_kit::test]
+    fn plugin_cover_tracks_available_width_without_vertical_gap(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let (_, vcx) = cx.add_window_view(|window, cx| {
+            let preview = cx.new(|cx| {
+                let mut preview = Preview::new(cx);
+                preview.set_content(Content::Text {
+                    text: "Track".into(),
+                    truncated: false,
+                    spans: None,
+                    cover: to_image((4, 2, vec![255; 32])),
+                });
+                preview
+            });
+            gpui_kit::component::Root::new(preview, window, cx)
+        });
+        let mut previous_width = 0.;
+        for width in [400., 600.] {
+            vcx.simulate_resize(size(px(width), px(900.)));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+            let cover = vcx.debug_bounds("preview-text-cover").expect("cover is drawn");
+            let text = vcx.debug_bounds("preview-text").expect("caption is drawn");
+            let cover_width = f32::from(cover.size.width);
+            let cover_height = f32::from(cover.size.height);
+            assert!(cover_width > previous_width + 100.);
+            previous_width = cover_width;
+            assert!((cover_width / cover_height - 2.).abs() < 0.01);
+            let gap = f32::from(text.origin.y - cover.origin.y - cover.size.height);
+            assert!((10. ..=14.).contains(&gap), "unexpected gap: {gap}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn chipstream_cover_keeps_controls_directly_below_it(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        for (image_width, image_height) in [(4, 2), (2, 4)] {
+            let (_, vcx) = cx.add_window_view(move |window, cx| {
+                let preview = cx.new(|cx| {
+                    let mut preview = Preview::new(cx);
+                    preview.set_content(Content::Video(VideoState {
+                        player: crate::player::Player::for_preview_test(),
+                        audio: true,
+                        poster: to_image((image_width, image_height, vec![255; 32])),
+                        image: None,
+                        caption: Some(("Track".into(), false)),
+                        seen: 0,
+                        shown_state: ShownControls::default(),
+                        frame_box: Default::default(),
+                        bar_box: Default::default(),
+                        scrubbing: false,
+                        volume: 0.,
+                    }));
+                    preview
+                });
+                gpui_kit::component::Root::new(preview, window, cx)
+            });
+            let mut previous_width = 0.;
+            for width in [400., 600.] {
+                vcx.simulate_resize(size(px(width), px(1400.)));
+                vcx.run_until_parked();
+                vcx.update(|window, cx| window.draw(cx).clear(cx));
+                let cover = vcx.debug_bounds("preview-video-cover").expect("cover is drawn");
+                let controls = vcx.debug_bounds("preview-video-controls").expect("controls are drawn");
+                let cover_width = f32::from(cover.size.width);
+                assert!(cover_width > previous_width + 100.);
+                previous_width = cover_width;
+                let expected_ratio = image_width as f32 / image_height as f32;
+                assert!((cover_width / f32::from(cover.size.height) - expected_ratio).abs() < 0.01);
+                let gap = f32::from(controls.origin.y - cover.origin.y - cover.size.height);
+                assert!((10. ..=14.).contains(&gap), "unexpected gap: {gap}");
+            }
+        }
+    }
+
+    #[test]
     fn safe_web_url_allows_only_http_and_https() {
         assert!(is_safe_web_url("https://example.com/a"));
         assert!(is_safe_web_url("  HTTP://example.com "));

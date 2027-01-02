@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(all(target_os = "linux", feature = "gstreamer-playback"))]
+#[path = "gstreamer_player.rs"]
+mod gstreamer_player;
+
 type Handle = *mut c_void;
 
 #[repr(C)]
@@ -216,6 +220,22 @@ struct Shared {
 }
 
 impl Shared {
+    fn new(volume: f64) -> Self {
+        Self {
+            commands: Mutex::new(VecDeque::new()),
+            size: Mutex::new((640, 360)),
+            frame: Mutex::new(None),
+            frames: AtomicU64::new(0),
+            state: Mutex::new(State { paused: true, volume, ..Default::default() }),
+            error: Mutex::new(None),
+            redraw: AtomicBool::new(true),
+            resized: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            wake: Condvar::new(),
+            wake_lock: Mutex::new(()),
+        }
+    }
+
     fn poke(&self) {
         let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.wake.notify_one();
@@ -236,22 +256,15 @@ impl Drop for Player {
 }
 
 impl Player {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_preview_test() -> Self {
+        Self { shared: Arc::new(Shared::new(0.)) }
+    }
+
     /// Opens `path`; without `video` only the sound plays (no frames).
     pub fn open(path: &Path, volume: f64, video: bool) -> Result<Player, String> {
         let api = api().ok_or_else(|| crate::i18n::tr("Нужен mpv (libmpv) — см. Настройки → Программы").to_string())?;
-        let shared = Arc::new(Shared {
-            commands: Mutex::new(VecDeque::new()),
-            size: Mutex::new((640, 360)),
-            frame: Mutex::new(None),
-            frames: AtomicU64::new(0),
-            state: Mutex::new(State { paused: true, volume, ..Default::default() }),
-            error: Mutex::new(None),
-            redraw: AtomicBool::new(true),
-            resized: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-            wake: Condvar::new(),
-            wake_lock: Mutex::new(()),
-        });
+        let shared = Arc::new(Shared::new(volume));
         #[cfg(unix)]
         let raw_bytes = {
             use std::os::unix::ffi::OsStrExt as _;
@@ -273,6 +286,31 @@ impl Player {
             })
             .map_err(|e| e.to_string())?;
         Ok(Player { shared })
+    }
+
+    /// Opens a local file through the optional chipstream GStreamer source.
+    pub fn open_chipstream(path: &Path, volume: f64) -> Result<Player, String> {
+        #[cfg(all(target_os = "linux", feature = "gstreamer-playback"))]
+        {
+            let path = path.to_str().ok_or("GStreamer requires a UTF-8 file path")?.to_owned();
+            let shared = Arc::new(Shared::new(volume));
+            let thread_shared = shared.clone();
+            std::thread::Builder::new()
+                .name("folderfox-gstreamer".into())
+                .spawn(move || {
+                    if let Err(e) = gstreamer_player::run(&path, volume, &thread_shared) {
+                        *thread_shared.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                        thread_shared.frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(Player { shared })
+        }
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer-playback")))]
+        {
+            let _ = (path, volume);
+            Err("Chipstream playback requires a Linux build with the gstreamer-playback feature".into())
+        }
     }
 
     /// Frame size wanted, in device pixels. Capped to keep CPU software

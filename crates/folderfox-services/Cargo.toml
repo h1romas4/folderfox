@@ -6,6 +6,10 @@ rust-version.workspace = true
 license = "MIT"
 publish = false
 
+[features]
+gstreamer-playback = ["dep:gstreamer"]
+test-util = []
+
 [lints.clippy]
 string_slice = "warn"
 disallowed_methods = "deny"
@@ -41,6 +45,7 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # xdg-desktop-portal FileChooser backend (`folderfox --portal`).
 zbus = "6"
+gstreamer = { version = "0.25", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 folderfox-win = { path = "../folderfox-win" }

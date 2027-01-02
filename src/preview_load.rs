@@ -169,7 +169,7 @@ impl Preview {
     }
 
     /// Starts showing frames of `player`: a loop picks up new ones.
-    fn show_video(&mut self, player: crate::player::Player, poster: Option<Option<Arc<RenderImage>>>, cx: &mut Context<Self>) {
+    fn show_video(&mut self, player: crate::player::Player, poster: Option<Option<Arc<RenderImage>>>, caption: Option<(SharedString, bool)>, cx: &mut Context<Self>) {
         // `poster`: Some for music (with its cover, if any), None for video.
         if self.quick && PreviewSettings::get(cx).look_autoplay {
             player.toggle_pause();
@@ -179,6 +179,7 @@ impl Preview {
             audio: poster.is_some(),
             poster: poster.flatten(),
             image: None,
+            caption,
             seen: 0,
             shown_state: ShownControls::default(),
             frame_box: Default::default(),
@@ -212,7 +213,14 @@ impl Preview {
                         } else {
                             trf("Видео не воспроизводится: {}", &[&crate::i18n::say(&e)])
                         };
-                        this.set_content(Content::Note(msg.into()));
+                        if let Some((text, truncated)) = v.caption.clone() {
+                            let cover = v.poster.take();
+                            this.info.push((tr("Плеер").into(), msg));
+                            this.set_content(Content::Text { text, truncated, spans: None, cover });
+                            this.refresh_find(cx, false);
+                        } else {
+                            this.set_content(Content::Note(msg.into()));
+                        }
                         cx.notify();
                         return false;
                     }
@@ -658,7 +666,7 @@ impl Preview {
                         let cover = cover.and_then(to_image);
                         if play {
                             match crate::player::Player::open(&file, last_volume(), false) {
-                                Ok(player) => return this.show_video(player, Some(cover), cx),
+                                Ok(player) => return this.show_video(player, Some(cover), None, cx),
                                 Err(e) => this.info.push((tr("Плеер").into(), crate::i18n::say(&e))),
                             }
                         }
@@ -683,7 +691,7 @@ impl Preview {
                         cx.background_executor().timer(Duration::from_millis(150)).await;
                         let _ = this.update(cx, |this, cx| {
                             match crate::player::Player::open(&video, last_volume(), true) {
-                                Ok(player) => this.show_video(player, None, cx),
+                                Ok(player) => this.show_video(player, None, None, cx),
                                 Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                             }
                             cx.notify();
@@ -922,7 +930,7 @@ impl Preview {
                     this.refresh_find(cx, false);
                 }
                 Loaded::Text((text, truncated), spans) => {
-                    this.set_content(Content::Text { text: text.into(), truncated, spans });
+                    this.set_content(Content::Text { text: text.into(), truncated, spans, cover: None });
                     this.refresh_find(cx, false);
                 }
                 Loaded::Sheet(sheet) => {
@@ -950,14 +958,21 @@ impl Preview {
         let request_path = path.clone();
         self.load(
             true,
-            move || crate::plugins::request_preview(&request_path, PLUGIN_PREVIEW_BYTES, &prefs),
+            move || {
+                crate::plugins::request_preview(&request_path, PLUGIN_PREVIEW_BYTES, &prefs).map(|result| {
+                    result.map(|preview| {
+                        let cover = plugin_preview_cover(&request_path, preview.playback);
+                        (preview, cover)
+                    })
+                })
+            },
             move |this, loaded, cx| {
                 if this.shown != key {
                     return;
                 }
                 match loaded {
-                    Some(Ok(preview)) => {
-                        let crate::plugins::PluginPreview { plugin_name, title, body, properties, truncated } = preview;
+                    Some(Ok((preview, cover))) => {
+                        let crate::plugins::PluginPreview { plugin_name, title, body, properties, playback, truncated } = preview;
                         let mut text = String::new();
                         let title = title.trim();
                         if !title.is_empty() {
@@ -970,8 +985,24 @@ impl Preview {
                         if truncated {
                             info.push((tr("Примечание").into(), tr("Плагин показал только начало файла").into()));
                         }
+                        let cover = match cover {
+                            Ok(cover) => cover.and_then(to_image),
+                            Err(e) => {
+                                info.push((tr("Ошибка").into(), e));
+                                None
+                            }
+                        };
                         this.info = info;
-                        this.set_content(Content::Text { text: text.into(), truncated, spans: None });
+                        if PreviewSettings::get(cx).player && playback == Some(folderfox_plugin::PreviewPlayback::Chipstream) {
+                            match crate::player::Player::open_chipstream(&path, last_volume()) {
+                                Ok(player) => {
+                                    this.show_video(player, Some(cover), Some((text.into(), truncated)), cx);
+                                    return;
+                                }
+                                Err(e) => this.info.push((tr("Плеер").into(), crate::i18n::say(&e))),
+                            }
+                        }
+                        this.set_content(Content::Text { text: text.into(), truncated, spans: None, cover });
                         this.refresh_find(cx, false);
                     }
                     Some(Err(_)) | None => this.show_builtin_or_skip(path, entry, kind, cx),

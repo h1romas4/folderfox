@@ -27,6 +27,7 @@ impl Preview {
             (None, _) => div().text_sm().text_color(muted).child(tr("Загрузка…")).into_any_element(),
         };
         let (audio, bare) = (v.audio, v.audio && v.poster.is_none());
+        let cover_ratio = v.compact_cover().map(|cover| cover_aspect_ratio(cover));
         let frac = if s.duration > 0. { (s.pos / s.duration).clamp(0., 1.) as f32 } else { 0. };
         let duration = s.duration;
         let bar_box = v.bar_box.clone();
@@ -35,18 +36,21 @@ impl Preview {
         let volume = s.volume.clamp(0., 100.).max(0.);
         let _shown_vol = if v.scrubbing { s.volume } else { v.volume };
         v_flex()
-            .flex_1()
-            .min_h(crate::ui::s(160.))
+            .when(cover_ratio.is_none(), |d| d.flex_1().min_h(crate::ui::s(160.)))
             .gap_1()
+            .when(cover_ratio.is_some(), |d| d.pt_2())
             .child(
                 div()
                     .id("video")
+                    .debug_selector(|| "preview-video-cover".into())
                     .relative()
                     // Music without a cover: a note sign, not a whole black screen.
-                    .when(!bare, |d| d.flex_1())
+                    .when(!bare && cover_ratio.is_none(), |d| d.flex_1())
                     .when(bare, |d| d.h(crate::ui::s(140.)))
                     .w_full()
-                    .min_h(crate::ui::s(120.))
+                    .when_some(cover_ratio, |d, ratio| d.aspect_ratio(ratio).flex_shrink_0())
+                    .when(cover_ratio.is_some(), |d| d.mb_2())
+                    .when(cover_ratio.is_none(), |d| d.min_h(crate::ui::s(120.)))
                     .when(!audio, |d| d.bg(gpui_kit::black()))
                     .when(!self.quick, |d| d.rounded_md())
                     .overflow_hidden()
@@ -78,6 +82,7 @@ impl Preview {
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "preview-video-controls".into())
                     .gap_2()
                     .items_center()
                     .when(self.quick, |d| d.h(crate::ui::s(LOOK_BAR_H)).px_3())
@@ -196,6 +201,9 @@ impl Preview {
                             })),
                     ),
             )
+            .when_some(v.caption.clone(), |d, (text, _)| {
+                d.child(self.selectable_text(text, Vec::new(), cx))
+            })
             .when(hints, |d| {
                 d.child(div().text_xs().text_color(muted).child(if audio {
                     tr("Клик по обложке — пауза · колесо над громкостью — громче/тише")

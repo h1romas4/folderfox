@@ -2,7 +2,7 @@
 
 use crate::i18n::{tr, trf};
 use folderfox_preview_protocol::AudioMeta;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lofty::picture::PictureType;
 use lofty::prelude::*;
@@ -15,6 +15,46 @@ pub const EXTS: &[&str] = &[
 
 /// Covers larger than this are ignored (hostile or absurd tags).
 const MAX_COVER_BYTES: usize = 32 << 20;
+
+fn find_sibling_cover(path: &Path) -> Result<Option<PathBuf>, String> {
+    let dir = path.parent().ok_or_else(|| format!("{}: no parent directory", path.display()))?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let mut best = None;
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "tga"
+                | "dds" | "exr" | "ff" | "hdr" | "pnm" | "pbm" | "pgm" | "ppm" | "pam" | "qoi"
+        ) {
+            continue;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let priority = match stem.as_str() {
+            "cover" => 0,
+            "folder" => 1,
+            "front" => 2,
+            _ => 3,
+        };
+        let candidate = (priority, entry.file_name().to_string_lossy().to_lowercase(), path);
+        if best.as_ref().is_none_or(|current| candidate < *current) {
+            best = Some(candidate);
+        }
+    }
+    Ok(best.map(|(_, _, path)| path))
+}
+
+pub fn sibling_cover(path: &Path) -> Result<Option<Bgra>, String> {
+    let Some(cover) = find_sibling_cover(path)? else { return Ok(None) };
+    super::util::thumbnail_path(&cover, super::FULL_SIDE)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", cover.display()))
+}
 
 fn hms(secs: u64) -> String {
     format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
@@ -125,6 +165,43 @@ fn load_in_process(path: &Path) -> Result<(Info, Option<Bgra>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_cover_follows_nddrv_priority_and_stays_in_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("song.vgm");
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("cover.png"), b"image").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), b"image").unwrap();
+        assert_eq!(find_sibling_cover(&track).unwrap(), None);
+        for name in ["z.JPG", "A.png", "Front.webp", "FOLDER.gif", "cover.PNG", "cover.jpg"] {
+            std::fs::write(dir.path().join(name), b"image").unwrap();
+            let expected = match name {
+                "z.JPG" => "z.JPG",
+                "A.png" => "A.png",
+                "Front.webp" => "Front.webp",
+                "FOLDER.gif" => "FOLDER.gif",
+                "cover.PNG" => "cover.PNG",
+                _ => "cover.jpg",
+            };
+            assert_eq!(find_sibling_cover(&track).unwrap(), Some(dir.path().join(expected)));
+        }
+        assert!(find_sibling_cover(&nested.join("missing").join("song.vgm")).is_err());
+    }
+
+    #[test]
+    fn sibling_cover_decodes_image_and_reports_invalid_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("song.vgm");
+        let cover = dir.path().join("cover.png");
+        image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255])).save(&cover).unwrap();
+        let (w, h, pixels) = sibling_cover(&track).unwrap().unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(&pixels[..4], &[3, 2, 1, 255]);
+        std::fs::write(&cover, b"not an image").unwrap();
+        assert!(sibling_cover(&track).unwrap_err().contains("cover.png"));
+    }
 
     #[test]
     fn duration_format() {

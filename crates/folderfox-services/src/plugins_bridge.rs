@@ -12,6 +12,7 @@ pub struct PluginPreview {
     pub title: String,
     pub body: String,
     pub properties: Vec<(String, String)>,
+    pub playback: Option<folderfox_plugin::PreviewPlayback>,
     pub truncated: bool,
 }
 

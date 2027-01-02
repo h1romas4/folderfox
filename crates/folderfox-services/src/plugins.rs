@@ -928,7 +928,7 @@ fn read_loop(
                     let _ = tx.unbounded_send(Event::OpenUrl(url));
                 }
             }
-            Ok(FromPlugin::PreviewResult { id: req_id, title, body, properties, truncated, error }) => {
+            Ok(FromPlugin::PreviewResult { id: req_id, title, body, properties, playback, truncated, error }) => {
                 if caps.contains(&Capability::Preview)
                     && let Some(tx) = lock(&BRIDGE_WAITERS).remove(&(id.to_string(), serial, req_id))
                 {
@@ -950,6 +950,7 @@ fn read_loop(
                             title,
                             body,
                             properties,
+                            playback,
                             truncated: truncated || capped,
                         })
                     };

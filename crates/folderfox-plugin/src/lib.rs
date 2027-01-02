@@ -470,6 +470,15 @@ pub struct Job {
     pub again: String,
 }
 
+/// Audio playback requested for the file being previewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewPlayback {
+    Chipstream,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum FromPlugin {
@@ -504,6 +513,8 @@ pub enum FromPlugin {
         body: String,
         #[serde(default)]
         properties: Vec<(String, String)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playback: Option<PreviewPlayback>,
         #[serde(default)]
         truncated: bool,
         #[serde(default)]
@@ -904,6 +915,7 @@ mod tests {
                 title: "a.md".into(),
                 body: "# Hi".into(),
                 properties: vec![("Size".into(), "2 KiB".into())],
+                playback: Some(PreviewPlayback::Chipstream),
                 truncated: true,
                 error: String::new(),
             },
@@ -940,10 +952,13 @@ mod tests {
                 title: String::new(),
                 body: String::new(),
                 properties: Vec::new(),
+                playback: None,
                 truncated: false,
                 error: String::new(),
             }
         );
+        let future: FromPlugin = serde_json::from_str(r#"{"type":"previewresult","id":9,"playback":"future"}"#).unwrap();
+        assert!(matches!(future, FromPlugin::PreviewResult { playback: Some(PreviewPlayback::Unknown), .. }));
         let minimal: ToPlugin = serde_json::from_str(r#"{"type":"preview","id":9,"path":"/a"}"#).unwrap();
         assert_eq!(minimal, ToPlugin::Preview { id: 9, path: "/a".into(), max_bytes: 0 });
         let minimal: ToPlugin =

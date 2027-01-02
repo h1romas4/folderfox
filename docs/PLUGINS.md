@@ -195,7 +195,7 @@ FolderFox build: `search`, `jobs`, `forms`, `preview`, `columns`, `vfs`,
 | `refresh` | `path` | Ask FolderFox to refresh a folder view. Validated: non-empty path, no NUL. |
 | `copytext` | `text` | Put text in the clipboard. Validated: no NUL, at most 256 KiB. |
 | `openurl` | `url` | Open a link in the default browser. Validated: only `https://`, ≤ 2048 bytes, no whitespace/control chars. |
-| `previewresult` | `id`, `title`, `body`, `properties`, `truncated`, `error` | Reply to `preview`. `properties` is a list of `[label, value]` pairs. Host caps `body` at 256 KiB and `properties` at 64 entries. |
+| `previewresult` | `id`, `title`, `body`, `properties`, `playback`, `truncated`, `error` | Reply to `preview`. `properties` is a list of `[label, value]` pairs. Host caps `body` at 256 KiB and `properties` at 64 entries. |
 | `columnsresult` | `id`, `rows`, `error` | Reply to `columns`. `rows` maps path string → `{ column_id: value }`. |
 | `vfslistresult` | `id`, `entries`, `error` | Reply to `vfslist`; entries have `name`, `is_dir`, `size`, `modified?` (Unix seconds). |
 | `vfsopresult` | `id`, `ok`, `error` | Reply to `vfsdownload`, `vfsupload`, `vfsmkdir`, `vfsrename`, `vfsdelete`. |
@@ -203,6 +203,18 @@ FolderFox build: `search`, `jobs`, `forms`, `preview`, `columns`, `vfs`,
 Runtime bridge timeouts: preview 5 s, columns 3 s, VFS list/mkdir/rename/delete
 15 s, VFS download/upload 60 s. A timeout is reported as "plugin is not
 answering"; the host keeps working.
+
+For local audio previews, `playback` may be `"chipstream"` to request playback
+of the same file via the GStreamer `chipstreamsrc` element. It does not accept a
+path or pipeline from the plugin. Playback is available on Linux when FolderFox
+is built with `--features gstreamer-playback`, GStreamer audio plugins and
+`chipstreamsrc` are installed, and playback is enabled in preview settings.
+Without that build feature, FolderFox shows the text preview and a playback
+message. Unknown or absent playback values leave the normal preview unchanged.
+
+The chipstream preview plugin requests playback for VGM, VGZ, MDX, uncompressed
+S98, and XGM v1. XGM playback uses the first track. The installed `chipstreamsrc`
+must support the format being played.
 
 ### VFS walkthrough with `rclone`
 

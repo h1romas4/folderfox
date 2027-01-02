@@ -81,7 +81,7 @@ impl Render for Preview {
                 .py_4()
                 .child(img(image.clone()).size(crate::ui::s(64.)).object_fit(ObjectFit::Contain))
                 .into_any_element(),
-            Content::Text { text, truncated, spans } => {
+            Content::Text { text, truncated, spans, cover } => {
                 let spans: Vec<_> = spans
                     .iter()
                     .flat_map(|s| s.iter())
@@ -99,12 +99,23 @@ impl Render for Preview {
                     })
                     .collect();
                 let block = div()
+                    .debug_selector(|| "preview-text".into())
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs()
                     .text_color(fg)
                     .child(self.selectable_text(text.clone(), spans, cx));
                 v_flex()
                     .gap_1()
+                    .when(cover.is_some(), |d| d.pt_2().gap_3())
+                    .when_some(cover.as_ref(), |d, image| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "preview-text-cover".into())
+                                .w_full()
+                                .aspect_ratio(cover_aspect_ratio(image))
+                                .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)),
+                        )
+                    })
                     .child(block)
                     .when(*truncated, |d| d.child(note(tr("… показано начало файла"))))
                     .into_any_element()
@@ -624,7 +635,7 @@ impl Render for Preview {
                 })
                 .into_any_element(),
             Content::Video(v) => {
-                fills = true;
+                fills = v.compact_cover().is_none();
                 self.render_video(v, hints, window, cx)
             }
             Content::Pdf(p) => {

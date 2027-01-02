@@ -71,6 +71,7 @@ enum Content {
         truncated: bool,
         /// Syntax colours: byte range, RGB, bold, italic.
         spans: Option<Arc<Vec<viewers::code::Span>>>,
+        cover: Option<Arc<RenderImage>>,
     },
     Markdown { truncated: bool, state: Entity<TextViewState> },
     /// A large text file streamed through a virtual list.
@@ -124,6 +125,7 @@ impl Content {
     fn images(&self) -> Vec<Arc<RenderImage>> {
         match self {
             Content::Picture(i) | Content::Icon(i) => vec![i.clone()],
+            Content::Text { cover, .. } => cover.iter().cloned().collect(),
             Content::Model(m) => m.image.iter().cloned().collect(),
             Content::Pdf(p) => p.image.iter().cloned().collect(),
             Content::Video(v) => v.image.iter().chain(v.poster.iter()).cloned().collect(),
@@ -195,13 +197,14 @@ impl ShownControls {
     }
 }
 
-/// A video playing through libmpv and its newest frame.
+/// A playing video or audio preview and its newest frame.
 struct VideoState {
     player: crate::player::Player,
     /// Music: no frames; the cover (if any) is shown instead.
     audio: bool,
     poster: Option<Arc<RenderImage>>,
     image: Option<Arc<RenderImage>>,
+    caption: Option<(SharedString, bool)>,
     seen: u64,
     shown_state: ShownControls,
     /// The video box, to size the frames mpv draws.
@@ -209,6 +212,25 @@ struct VideoState {
     bar_box: Rc<std::cell::Cell<Bounds<Pixels>>>,
     scrubbing: bool,
     volume: f64,
+}
+
+impl VideoState {
+    fn compact_cover(&self) -> Option<&Arc<RenderImage>> {
+        if self.audio && self.caption.is_some() { self.poster.as_ref() } else { None }
+    }
+}
+
+fn cover_aspect_ratio(image: &RenderImage) -> f32 {
+    let size = image.size(0);
+    size.width.0.max(1) as f32 / size.height.0.max(1) as f32
+}
+
+fn plugin_preview_cover(path: &Path, playback: Option<folderfox_plugin::PreviewPlayback>) -> Result<Option<Bgra>, String> {
+    if playback == Some(folderfox_plugin::PreviewPlayback::Chipstream) {
+        viewers::audio::sibling_cover(path)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Unix timestamp from a `.torrent` creation date, within a safe calendar range.

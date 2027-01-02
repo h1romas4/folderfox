@@ -111,6 +111,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 - **Images**: PNG, JPEG, **animated GIF & WebP**, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — decoded in the isolated worker with zoomable magnifier.
 - **Documents & code**: **PDF** (`←`/`→` or `PgUp`/`PgDn` page navigation, `.ai`), **Word / PowerPoint / Excel / OpenDocument**, **Markdown**, **213+ syntax-highlighted languages** (worker-isolated), and streamed viewing for huge logs.
 - **Video, audio & 3D**: built-in **mpv** player (seek, volume, worker-isolated audio covers/tags), **STL, OBJ, PLY, 3MF, glTF/GLB, STEP** interactive 3D viewer, font specimens, EXE/DLL metadata, and live folder totals.
+- **Chipstream previews**: display artwork from the track's folder, preferring images named `cover`, `folder`, then `front`; otherwise the first image by name is used.
 
 ### Search, Clouds & Plugins
 - **Unified Search (`Ctrl+F` / `Ctrl+E`)**: switch between **Files**, **parallel Content search** (text, Office & cancellable PDF), and **Disk search** via the built-in trigram index, [Everything](https://www.voidtools.com/) (Windows), `plocate` (Linux), or `fzf`.
